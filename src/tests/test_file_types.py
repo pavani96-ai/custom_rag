@@ -5,7 +5,7 @@ from uuid import UUID
 import pytest
 
 from app.config.settings import Settings, get_settings
-from app.rag.document_storage import (
+from app.rag.storage.document_storage import (
     allowed_suffixes,
     file_suffix,
     original_key,

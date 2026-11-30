@@ -2,14 +2,24 @@
 
 import io
 import zipfile
+from pathlib import Path
 
+import pytest
+from llama_index.core import Document
+from llama_index.core.schema import TextNode
 from pypdf import PdfWriter
 
 from app.config.settings import get_settings
-from app.rag.pipeline import (
+from app.rag.services import pipeline
+from app.rag.services.pipeline import (
+    _docling_chunks,
+    _docling_page_count,
+    _first_page,
     build_chunks,
+    build_docling_chunks,
     chunk_id_for,
     extract_pages,
+    is_docling_suffix,
 )
 
 
@@ -70,3 +80,91 @@ def test_extract_pages_reads_word_documents() -> None:
     with zipfile.ZipFile(buffer, "w") as archive:
         archive.writestr("word/document.xml", xml)
     assert extract_pages(buffer.getvalue(), ".docx") == ["Quarterly revenue grew."]
+
+
+def _docling_node(text: str, page: int, headings: list[str] | None = None) -> TextNode:
+    """Build a node shaped like DoclingNodeParser output: provenance and headings in metadata."""
+    metadata = {"doc_items": [{"prov": [{"page_no": page}]}]}
+    if headings:
+        metadata["headings"] = headings
+    return TextNode(text=text, metadata=metadata)
+
+
+def test_docling_suffixes_are_case_insensitive() -> None:
+    """Layout-rich types route to Docling; plain text stays on the simple reader."""
+    assert is_docling_suffix(".PDF")
+    assert is_docling_suffix(".docx")
+    assert is_docling_suffix(".CSV")
+    assert is_docling_suffix(".xls")
+    assert is_docling_suffix(".md")
+    assert not is_docling_suffix(".txt")
+    assert not is_docling_suffix(".json")
+    assert not is_docling_suffix(".epub")
+
+
+def test_docling_chunks_keep_page_numbers_headings_and_stable_ids() -> None:
+    """Each chunk keeps its page and heading path, and its ID repeats for the same input."""
+    nodes = [
+        _docling_node("Revenue grew.", 2, ["Results", "Sales"]),
+        _docling_node("Costs fell.", 2),
+        _docling_node("Appendix.", 5),
+    ]
+    first = _docling_chunks("doc-1", nodes)
+    second = _docling_chunks("doc-1", nodes)
+    assert [chunk.page for chunk in first] == [2, 2, 5]
+    assert first[0].headings == "Results > Sales"
+    assert first[1].headings == ""
+    assert [chunk.chunk_id for chunk in first] == [chunk.chunk_id for chunk in second]
+
+
+def test_docling_chunks_skip_blank_text() -> None:
+    """A node with only whitespace produces no chunk."""
+    assert _docling_chunks("doc-1", [_docling_node("   ", 1)]) == []
+
+
+def test_first_page_falls_back_to_one_without_provenance() -> None:
+    """Nodes without page provenance, such as DOCX, are recorded on page 1."""
+    assert _first_page({}) == 1
+    assert _first_page({"doc_items": [{"prov": []}]}) == 1
+
+
+def test_first_page_uses_the_lowest_page_of_a_chunk() -> None:
+    """A chunk that spans pages is cited from its first page."""
+    metadata = {"doc_items": [{"prov": [{"page_no": 4}]}, {"prov": [{"page_no": 3}]}]}
+    assert _first_page(metadata) == 3
+
+
+def test_build_docling_chunks_reads_then_chunks_and_counts_pages(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The Docling path converts the file, parses nodes, and reports the highest chunk page."""
+    seen: dict[str, object] = {}
+
+    def fake_load(path: Path) -> list[Document]:
+        seen["suffix"] = path.suffix
+        seen["existed"] = path.exists()
+        return [Document(text='{"pages": {"1": {}, "2": {}, "3": {}}}')]
+
+    def fake_parse(documents: list[Document], settings: object) -> list[TextNode]:
+        seen["documents"] = len(documents)
+        return [_docling_node("First page.", 1), _docling_node("Third page.", 3)]
+
+    monkeypatch.setattr(pipeline, "_load_docling_documents", fake_load)
+    monkeypatch.setattr(pipeline, "_parse_docling_nodes", fake_parse)
+
+    pages, chunks = build_docling_chunks("doc-1", b"%PDF", ".PDF", get_settings())
+
+    assert seen == {"suffix": ".pdf", "existed": True, "documents": 1}
+    assert pages == 3
+    assert [chunk.page for chunk in chunks] == [1, 3]
+
+
+def test_docling_page_count_counts_blank_pages_from_the_page_table() -> None:
+    """Blank pages count toward the document's pages even though they produce no chunks."""
+    document = Document(text='{"pages": {"1": {}, "2": {}}}')
+    assert _docling_page_count([document]) == 2
+
+
+def test_docling_page_count_is_one_without_a_page_table() -> None:
+    """A DOCX or other file without a page table counts as one section, as before."""
+    assert _docling_page_count([Document(text='{"pages": {}}')]) == 1

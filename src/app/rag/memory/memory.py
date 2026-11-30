@@ -15,7 +15,7 @@ from llama_index.core.utils import get_tokenizer
 from psycopg.types.json import Jsonb
 
 from app.config.settings import Settings
-from app.rag.llm import build_llm
+from app.rag.providers.llm import build_llm
 
 SUMMARY_PROMPT = (
     "You summarize an earlier part of a chat so later answers stay consistent. Keep names, "

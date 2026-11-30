@@ -32,34 +32,26 @@ from app.db.conversations import (
     save_turn,
 )
 from app.exception_handling.exceptions import EmbeddingError, RerankError
-from app.rag.chat import (
-    build_contents,
-    citations_are_valid,
-    cited_ids,
-    cited_passages,
-    sse_frame,
-    stream_answer,
-)
-from app.rag.embedder import Embedder
-from app.rag.llm import JinaLlamaEmbedding, build_llm, make_messages
-from app.rag.memory import (
+from app.rag.memory.memory import (
     PostgresChatStore,
     record_turn,
     seed_memory,
     split_memory,
 )
-from app.rag.prompts import (
+from app.rag.prompts.prompts import (
     INSUFFICIENT_EVIDENCE,
     STREAM_INSTRUCTION,
     SYSTEM_INSTRUCTION,
     with_style,
 )
-from app.rag.retrieval import (
+from app.rag.providers.embedder import Embedder
+from app.rag.providers.llm import JinaLlamaEmbedding, build_llm, make_messages
+from app.rag.retrieval.retrieval import (
     fused_search,
     rerank_passages,
     to_passage,
 )
-from app.rag.vectorstore import build_vector_store
+from app.rag.storage.vectorstore import build_vector_store
 from app.schema.models import (
     Answer,
     ChatIn,
@@ -67,6 +59,16 @@ from app.schema.models import (
     GeneratedAnswer,
     Passage,
     SearchIn,
+)
+from app.utils.chat import (
+    CitationMarkerFilter,
+    build_contents,
+    citations_are_valid,
+    cited_ids,
+    cited_passages,
+    sse_frame,
+    stream_answer,
+    strip_citation_markers,
 )
 
 logger = structlog.stdlib.get_logger(__name__)
@@ -210,7 +212,7 @@ def answer_from_generated(
     if not generated.answer.strip() or not valid_sources:
         raise HTTPException(status_code=502, detail="Gemini returned an invalid cited answer.")
     return Answer(
-        answer=generated.answer,
+        answer=strip_citation_markers(generated.answer),
         sources=[sources[index - 1] for index in source_ids],
         retrieved_contexts=retrieved_contexts,
     )
@@ -322,7 +324,7 @@ def turn_events(
     except (errors.APIError, GoogleAuthError, RequestError):
         yield sse_frame("error", {"detail": GENERATION_UNAVAILABLE})
         return
-    yield from _finish_turn(settings, conversation_id, question, raw.strip(), sources)
+    yield from _finish_turn(settings, conversation_id, question, raw, sources)
 
 
 def _stream_deltas(
@@ -330,9 +332,15 @@ def _stream_deltas(
 ) -> Generator[str, None, str]:
     """Stream text deltas as SSE frames and return the full raw answer text."""
     parts: list[str] = []
+    marker_filter = CitationMarkerFilter()
     for delta in answer_deltas(llm, contents, sources, instruction):
         parts.append(delta)
-        yield sse_frame("delta", {"text": delta})
+        visible = marker_filter.feed(delta)
+        if visible:
+            yield sse_frame("delta", {"text": visible})
+    tail = marker_filter.flush()
+    if tail:
+        yield sse_frame("delta", {"text": tail})
     return "".join(parts)
 
 
@@ -340,14 +348,15 @@ def _finish_turn(
     settings: Settings,
     conversation_id: UUID,
     question: str,
-    answer: str,
+    raw_answer: str,
     sources: list[CitedPassage],
 ) -> Iterator[str]:
-    """Validate the citations, save the turn, and send the final event."""
-    ids = cited_ids(answer)
-    if not answer or not citations_are_valid(ids, len(sources)):
+    """Validate the citations on the raw answer, then save the cleaned text and send it."""
+    ids = cited_ids(raw_answer)
+    if not raw_answer.strip() or not citations_are_valid(ids, len(sources)):
         yield sse_frame("error", {"detail": INVALID_CITED_ANSWER})
         return
+    answer = strip_citation_markers(raw_answer)
     citations = [passage.model_dump(mode="json") for passage in cited_passages(sources, ids)]
     try:
         message_id = persist_turn(settings, conversation_id, question, answer, citations)

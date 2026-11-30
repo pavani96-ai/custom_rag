@@ -11,7 +11,7 @@ from fastapi import HTTPException, UploadFile
 
 from app.config.settings import Settings
 from app.exception_handling.exceptions import OriginalNotStoredError
-from app.rag.document_storage import (
+from app.rag.storage.document_storage import (
     ObjectStorage,
     store_original,
     validate_upload,

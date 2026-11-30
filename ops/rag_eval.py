@@ -41,7 +41,7 @@ from ragas.metrics.collections import (
 
 from app.api.routes import get_gemini_client
 from app.config.settings import Settings, get_settings
-from app.rag.pipeline import extract_pages, normalize
+from app.rag.services.pipeline import extract_pages, normalize
 
 # Judge calls write whole questions from long PDF pages, so they need more than the API's 30 s.
 JUDGE_TIMEOUT_MS = 180_000

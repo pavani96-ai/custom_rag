@@ -11,7 +11,7 @@ from app.api import routes as routes
 from app.api.main import app
 from app.config.settings import get_settings
 from app.exception_handling.exceptions import StorageError
-from app.rag.document_storage import LocalStorage
+from app.rag.storage.document_storage import LocalStorage
 
 PDF_BYTES = b"%PDF-1.4\n% test document\n"
 

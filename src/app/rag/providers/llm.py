@@ -8,7 +8,7 @@ from llama_index.llms.google_genai import GoogleGenAI
 from pydantic import PrivateAttr
 
 from app.config.settings import Settings
-from app.rag.embedder import Embedder
+from app.rag.providers.embedder import Embedder
 
 
 def build_llm(settings: Settings, model: str | None = None) -> GoogleGenAI:

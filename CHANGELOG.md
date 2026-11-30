@@ -4,9 +4,9 @@ Read at the start of every session. Each date has about 10 short lines, covering
 
 ## 2026-11-27
 
-- Chat memory: LlamaIndex `ChatSummaryMemoryBuffer` with `PostgresChatStore` (`rag/memory.py`, migration `0005`). The `messages` table stays the source of truth. Memory failures never fail a turn.
+- Chat memory: LlamaIndex `ChatSummaryMemoryBuffer` with `PostgresChatStore` (`rag/memory/memory.py`, migration `0005`). The `messages` table stays the source of truth. Memory failures never fail a turn.
 - Unverified: the chat-store SQL against real PostgreSQL, migration 0005 on a real database, and the Docker `make check` run.
-- Retrieval: BM25 keyword branch (`rag/keyword.py`) merged with vector search by weights (0.6 / 0.4). Weights are untuned. Next: tune on the milestone 1 frozen cases, then run the live search check.
+- Retrieval: BM25 keyword branch (`rag/ingestion/keyword.py`) merged with vector search by weights (0.6 / 0.4). Weights are untuned. Next: tune on the milestone 1 frozen cases, then run the live search check.
 - Answers are plain text (`PLAIN_TEXT_RULE`); the chat UI does not render markdown or math.
 - Milestone 2 is paused and uncommitted. Auth and Google token checks exist. Not done: `GET /me`, web sign-in, real-account test.
 - Redis is for a future semantic cache only. PostgreSQL holds chat history.

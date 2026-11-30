@@ -12,11 +12,11 @@ Build a private workspace that ingests documents, answers with verifiable citati
 | `src/app/config/` | Settings loaded from environment variables and `.env` (`settings.py`) |
 | `src/app/workers/` | Celery worker app (`celery_app.py`) |
 | `src/app/db/` | PostgreSQL migration runner (`migrate.py`) |
-| `src/app/rag/document_storage.py` | Original-file storage adapters (local folder now, cloud later) |
+| `src/app/rag/storage/document_storage.py` | Original-file storage adapters (local folder now, cloud later) |
 | `src/app/rag/` | Extraction and chunking (`pipeline.py`), indexing |
 | `src/app/workers/tasks.py` | Celery tasks: heartbeat and the per-document indexing job |
-| `src/app/rag/vectorstore.py` | OpenSearch chunk index: LlamaIndex vector store on the native client |
-| `src/app/rag/embedder.py` | Jina embedding client (reranking uses LlamaIndex's Jina package in `retrieval.py`) |
+| `src/app/rag/storage/vectorstore.py` | OpenSearch chunk index: LlamaIndex vector store on the native client |
+| `src/app/rag/providers/embedder.py` | Jina embedding client (reranking uses LlamaIndex's Jina package in `retrieval.py`) |
 | `src/app/observability/` | Structured JSON logging |
 | `src/app/db/migrations/` | PostgreSQL schema and migrations (run by `db/migrate.py`) |
 | `src/tests/` | Unit and integration fixtures, including synthetic PDFs and spreadsheets |

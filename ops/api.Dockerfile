@@ -5,6 +5,10 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PIP_NO_CACHE_DIR=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1
 WORKDIR /app
+# CPU-only PyTorch for Docling's layout models. Installing it first from the CPU index keeps
+# the CUDA wheels out of the image; the requirements install then finds torch already present.
+RUN pip install --extra-index-url https://download.pytorch.org/whl/cpu \
+    torch==2.14.1+cpu torchvision==0.29.1+cpu
 COPY requirements.txt ./
 RUN pip install -r requirements.txt
 COPY app ./app

@@ -91,7 +91,7 @@ def test_answer_resolves_citation_to_passage(monkeypatch) -> None:
         settings=Settings(jina_api_key="test"),
     )
 
-    assert result.answer == "Internal memos are generally sensitive [1]."
+    assert result.answer == "Internal memos are generally sensitive."
     assert result.sources[0].passage == passage
     assert result.sources[0].source_id == 1
     assert result.sources[0].rerank_score == 0.98

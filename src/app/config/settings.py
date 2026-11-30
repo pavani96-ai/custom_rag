@@ -75,6 +75,11 @@ class Settings(BaseSettings):
     chunk_chars: int = Field(800, validation_alias="CHUNK_CHARS")
     chunk_overlap_chars: int = Field(100, validation_alias="CHUNK_OVERLAP_CHARS")
     embed_batch_size: int = Field(32, validation_alias="EMBED_BATCH_SIZE")
+    # Docling HybridChunker: token budget per chunk and the tokenizer model that counts tokens
+    docling_max_tokens: int = Field(512, validation_alias="DOCLING_MAX_TOKENS")
+    docling_tokenizer: str = Field(
+        "sentence-transformers/all-MiniLM-L6-v2", validation_alias="DOCLING_TOKENIZER"
+    )
 
     # ---------------------------------------------------------------------------------------
     # Jina: API key, the embedding and rerank models, and the embedding vector size

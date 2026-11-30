@@ -6,7 +6,7 @@ from pydantic import SecretStr
 
 from app.config.settings import Settings
 from app.exception_handling.exceptions import EmbeddingError
-from app.rag.embedder import JinaEmbedder
+from app.rag.providers.embedder import JinaEmbedder
 
 
 class FakeResponse:
@@ -73,7 +73,7 @@ class RateLimitedModel:
 def test_rate_limit_is_retried_after_waiting(monkeypatch) -> None:  # type: ignore[no-untyped-def]
     """A rate-limit error waits and retries, and the vectors are returned once it clears."""
     waits: list[float] = []
-    monkeypatch.setattr("app.rag.embedder.time.sleep", waits.append)
+    monkeypatch.setattr("app.rag.providers.embedder.time.sleep", waits.append)
     embedder = JinaEmbedder(Settings(jina_api_key=SecretStr("test-key")), "retrieval.passage")
     model = RateLimitedModel(failures=2)
     embedder._model = model
@@ -84,7 +84,7 @@ def test_rate_limit_is_retried_after_waiting(monkeypatch) -> None:  # type: igno
 
 def test_rate_limit_gives_up_after_the_retry_budget(monkeypatch) -> None:  # type: ignore[no-untyped-def]
     """Persistent rate limiting ends in EmbeddingError after the last attempt."""
-    monkeypatch.setattr("app.rag.embedder.time.sleep", lambda seconds: None)
+    monkeypatch.setattr("app.rag.providers.embedder.time.sleep", lambda seconds: None)
     embedder = JinaEmbedder(Settings(jina_api_key=SecretStr("test-key")), "retrieval.passage")
     model = RateLimitedModel(failures=99)
     embedder._model = model
@@ -96,7 +96,7 @@ def test_rate_limit_gives_up_after_the_retry_budget(monkeypatch) -> None:  # typ
 def test_other_runtime_errors_are_not_retried(monkeypatch) -> None:  # type: ignore[no-untyped-def]
     """Errors that are not rate limits fail on the first attempt without waiting."""
     waits: list[float] = []
-    monkeypatch.setattr("app.rag.embedder.time.sleep", waits.append)
+    monkeypatch.setattr("app.rag.providers.embedder.time.sleep", waits.append)
     embedder = JinaEmbedder(Settings(jina_api_key=SecretStr("test-key")), "retrieval.passage")
 
     class BrokenModel:

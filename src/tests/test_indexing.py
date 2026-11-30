@@ -9,8 +9,8 @@ from opensearchpy import NotFoundError
 from pypdf import PdfWriter
 
 from app.config.settings import get_settings
-from app.rag import indexing
-from app.rag.document_storage import LocalStorage
+from app.rag.ingestion import indexing
+from app.rag.storage.document_storage import LocalStorage
 
 WORKSPACE = "00000000-0000-4000-8000-000000000002"
 

@@ -5,8 +5,8 @@ from unittest.mock import Mock
 from llama_index.core.schema import NodeWithScore, TextNode
 
 from app.config.settings import get_settings
-from app.rag.keyword import bm25_body, bm25_search, hit_to_node
-from app.rag.retrieval import RRF_K, reciprocal_rank_fusion, weighted_fusion
+from app.rag.ingestion.keyword import bm25_body, bm25_search, hit_to_node
+from app.rag.retrieval.retrieval import RRF_K, reciprocal_rank_fusion, weighted_fusion
 
 
 def scored(node_id: str) -> NodeWithScore:

@@ -32,9 +32,9 @@ from app.db.conversations import (
 )
 from app.db.jobs import job_status
 from app.exception_handling.exceptions import StorageError
-from app.rag.document_storage import ObjectStorage, get_storage
-from app.rag.embedder import Embedder, get_embedder
-from app.rag.prompts import INSUFFICIENT_EVIDENCE
+from app.rag.prompts.prompts import INSUFFICIENT_EVIDENCE
+from app.rag.providers.embedder import Embedder, get_embedder
+from app.rag.storage.document_storage import ObjectStorage, get_storage
 from app.schema.models import (
     Answer,
     ChatIn,

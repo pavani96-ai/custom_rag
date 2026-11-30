@@ -11,11 +11,17 @@ from opensearchpy import OpenSearch
 
 from app.config.settings import Settings
 from app.db.jobs import record_failure, record_success, set_status
-from app.rag.document_storage import ObjectStorage
-from app.rag.embedder import Embedder
-from app.rag.llm import JinaLlamaEmbedding
-from app.rag.pipeline import Chunk, build_chunks, extract_pages
-from app.rag.vectorstore import build_vector_store, count_chunks
+from app.rag.providers.embedder import Embedder
+from app.rag.providers.llm import JinaLlamaEmbedding
+from app.rag.services.pipeline import (
+    Chunk,
+    build_chunks,
+    build_docling_chunks,
+    extract_pages,
+    is_docling_suffix,
+)
+from app.rag.storage.document_storage import ObjectStorage
+from app.rag.storage.vectorstore import build_vector_store, count_chunks
 
 logger = structlog.stdlib.get_logger(__name__)
 
@@ -95,8 +101,15 @@ def _reuse_ready_index(
 def _load_chunks(
     storage: ObjectStorage, storage_key: str, document_id: str, settings: Settings
 ) -> tuple[int, list[Chunk]]:
-    """Read the stored original and return its page count and chunks."""
-    pages = extract_pages(storage.load(storage_key), PurePosixPath(storage_key).suffix)
+    """Read the stored original and return its page count and chunks.
+
+    Layout-rich files go through Docling. Other types use the plain-text reader.
+    """
+    data = storage.load(storage_key)
+    suffix = PurePosixPath(storage_key).suffix
+    if is_docling_suffix(suffix):
+        return build_docling_chunks(document_id, data, suffix, settings)
+    pages = extract_pages(data, suffix)
     return len(pages), build_chunks(document_id, pages, settings)
 
 
@@ -131,6 +144,7 @@ def _chunk_node(chunk: Chunk, job: IndexJob) -> TextNode:
         "source_document_id": job.document_id,
         "filename": job.filename,
         "page": chunk.page,
+        "headings": chunk.headings,
     }
     keys = list(metadata)
     return TextNode(

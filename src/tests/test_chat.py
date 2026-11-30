@@ -16,15 +16,17 @@ from pydantic import ValidationError
 
 from app.api import answer_pipeline, auth, routes
 from app.api.main import app
-from app.rag.chat import (
+from app.rag.prompts.prompts import STREAM_INSTRUCTION, SYSTEM_INSTRUCTION, with_style
+from app.rag.storage.document_storage import LocalStorage
+from app.schema.models import CitedPassage, CollectionIn, Passage
+from app.utils.chat import (
+    CitationMarkerFilter,
     build_contents,
     citations_are_valid,
     cited_ids,
     sse_frame,
+    strip_citation_markers,
 )
-from app.rag.document_storage import LocalStorage
-from app.rag.prompts import STREAM_INSTRUCTION, SYSTEM_INSTRUCTION, with_style
-from app.schema.models import CitedPassage, CollectionIn, Passage
 
 
 def passage(source_id: int, text: str) -> CitedPassage:
@@ -135,10 +137,10 @@ def test_turn_streams_deltas_then_saves_cited_turn(monkeypatch) -> None:  # type
     events = parse_events(body)
 
     assert events[0] == ("conversation", {"conversation_id": str(conversation_id)})
-    assert events[1] == ("delta", {"text": "Memos are sensitive [1]."})
+    assert events[1] == ("delta", {"text": "Memos are sensitive."})
     done = events[-1]
     assert done[0] == "done"
-    assert done[1]["answer"] == "Memos are sensitive [1]."
+    assert done[1]["answer"] == "Memos are sensitive."
     assert [c["source_id"] for c in done[1]["citations"]] == [1]
     assert saved["citations"][0]["passage"]["text"] == "Memos are sensitive."
 
@@ -353,3 +355,31 @@ def test_answer_instructions_ask_for_plain_text() -> None:
         assert "asterisks" in instruction
         assert "LaTeX" in instruction
         assert "Never drop a formula" in instruction
+
+
+def test_strip_citation_markers_removes_markers_and_spaces_before_them() -> None:
+    """Markers such as [1] and [2, 3] disappear with the space before them; other brackets stay."""
+    text = "A fact [1]. Next [2, 3] item [x]."
+    assert strip_citation_markers(text) == "A fact. Next item [x]."
+
+
+def test_marker_filter_drops_a_marker_split_across_deltas() -> None:
+    """A marker that arrives in pieces is removed, and its leading space goes with it."""
+    marker_filter = CitationMarkerFilter()
+    pieces = ["The sky is blue", " [", "1", "]."]
+    visible = "".join(marker_filter.feed(piece) for piece in pieces) + marker_filter.flush()
+    assert visible == "The sky is blue."
+
+
+def test_marker_filter_keeps_brackets_that_are_not_markers() -> None:
+    """Text such as [note] is released unchanged, including its leading space."""
+    marker_filter = CitationMarkerFilter()
+    assert marker_filter.feed("see [note]") + marker_filter.flush() == "see [note]"
+
+
+def test_marker_filter_matches_strip_for_every_character_split() -> None:
+    """Feeding one character at a time gives the same visible text as stripping the whole answer."""
+    text = "A fact [1]. Next [2, 3] item [x]. End [4]."
+    marker_filter = CitationMarkerFilter()
+    streamed = "".join(marker_filter.feed(char) for char in text) + marker_filter.flush()
+    assert streamed == strip_citation_markers(text) == "A fact. Next item [x]. End."

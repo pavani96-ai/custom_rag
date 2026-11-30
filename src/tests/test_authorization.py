@@ -11,7 +11,7 @@ from app.api.google_identity import verify_google_token
 from app.api.main import app
 from app.api.routes import get_db, get_storage
 from app.config.settings import Settings
-from app.rag.document_storage import LocalStorage
+from app.rag.storage.document_storage import LocalStorage
 
 
 @pytest.fixture

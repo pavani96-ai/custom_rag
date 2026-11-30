@@ -16,8 +16,8 @@ from llama_index.core.memory import ChatSummaryMemoryBuffer
 from llama_index.core.storage.chat_store import SimpleChatStore
 
 from app.api import answer_pipeline
-from app.rag import memory as memory_module
-from app.rag.chat import build_contents
+from app.rag.memory import memory as memory_module
+from app.utils.chat import build_contents
 
 
 class CountingLLM(MockLLM):

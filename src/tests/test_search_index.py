@@ -7,7 +7,7 @@ from opensearchpy import NotFoundError
 
 from app.config.settings import get_settings
 from app.exception_handling.exceptions import IndexingError
-from app.rag.vectorstore import build_vector_store, count_chunks
+from app.rag.storage.vectorstore import build_vector_store, count_chunks
 
 
 def test_vector_store_uses_chunk_index_dimension_and_cosine_method() -> None:

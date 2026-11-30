@@ -9,7 +9,7 @@ from opensearchpy import OpenSearch
 
 from app.config.settings import Settings
 from app.exception_handling.exceptions import RerankError
-from app.rag.keyword import bm25_search
+from app.rag.ingestion.keyword import bm25_search
 from app.schema.models import CitedPassage, Passage
 
 # Reciprocal rank fusion constant. 60 is the standard value from the original RRF paper.

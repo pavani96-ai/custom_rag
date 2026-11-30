@@ -13,7 +13,7 @@ from app.api.main import app
 from app.api.routes import get_db, get_storage
 from app.config.settings import get_settings
 from app.db.jobs import ExistingDocument
-from app.rag.document_storage import LocalStorage
+from app.rag.storage.document_storage import LocalStorage
 from app.workers import ingest
 
 SHA = "a" * 64
