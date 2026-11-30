@@ -4,16 +4,16 @@ from collections.abc import Iterator
 from contextlib import closing, contextmanager
 
 import psycopg
-import structlog
 from opensearchpy import OpenSearch
 
 from app.config.settings import Settings, get_settings
+from app.observability import get_logger
 from app.rag.ingestion.indexing import IndexJob, index_document
 from app.rag.providers.embedder import JinaEmbedder
 from app.rag.storage.document_storage import build_storage
 from app.workers.celery_app import celery_app
 
-logger = structlog.stdlib.get_logger(__name__)
+logger = get_logger(__name__)
 
 
 @celery_app.task(name="ingestion.heartbeat")

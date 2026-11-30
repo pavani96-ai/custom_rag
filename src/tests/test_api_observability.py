@@ -3,9 +3,11 @@
 import json
 
 from fastapi.testclient import TestClient
+from opentelemetry.sdk.trace import TracerProvider
 
 from app.api.main import app
 from app.observability import configure_logging
+from app.observability.logs import add_trace_context, make_gcp_fields
 
 client = TestClient(app)
 
@@ -62,3 +64,45 @@ def test_accepts_request_id_with_dashes_and_underscores() -> None:
     """Letters, digits, dashes, and underscores are safe request ID characters."""
     response = client.get("/health", headers={"x-request-id": "Req_42-abc"})
     assert response.headers["x-request-id"] == "Req_42-abc"
+
+
+def test_log_line_inside_span_has_trace_and_span_ids() -> None:
+    """A log line written inside a span carries that span's trace and span IDs."""
+    provider = TracerProvider()
+    with provider.get_tracer("test").start_as_current_span("work") as span:
+        event = add_trace_context(None, "info", {"event": "inside"})
+        context = span.get_span_context()
+    assert event["trace_id"] == format(context.trace_id, "032x")
+    assert event["span_id"] == format(context.span_id, "016x")
+
+
+def test_log_line_outside_span_has_no_trace_ids() -> None:
+    """Without an active span, no trace fields are added."""
+    event = add_trace_context(None, "info", {"event": "outside"})
+    assert "trace_id" not in event
+    assert "span_id" not in event
+
+
+def test_gcp_fields_link_trace_and_set_severity() -> None:
+    """With a project set, the line gets Cloud Logging severity and trace fields."""
+    processor = make_gcp_fields("demo-project")
+    event = processor(None, "info", {"level": "warning", "trace_id": "abc"})
+    assert event["severity"] == "WARNING"
+    assert event["logging.googleapis.com/trace"] == "projects/demo-project/traces/abc"
+
+
+def test_gcp_fields_skip_trace_link_without_project() -> None:
+    """Without a project, severity is still set but no trace link is added."""
+    processor = make_gcp_fields("")
+    event = processor(None, "info", {"level": "info", "trace_id": "abc"})
+    assert event["severity"] == "INFO"
+    assert "logging.googleapis.com/trace" not in event
+
+
+def test_request_span_adds_trace_id_to_request_log(capsys) -> None:  # type: ignore[no-untyped-def]
+    """The request log line from the API middleware includes a trace ID."""
+    configure_logging("INFO")
+    client.get("/health", headers={"x-request-id": "traced"})
+    record = find_json_log(capsys.readouterr().out, "request_completed")
+    assert len(record["trace_id"]) == 32
+    assert len(record["span_id"]) == 16

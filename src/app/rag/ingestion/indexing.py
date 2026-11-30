@@ -4,13 +4,13 @@ from dataclasses import dataclass
 from pathlib import PurePosixPath
 
 import psycopg
-import structlog
 from llama_index.core import StorageContext, VectorStoreIndex
 from llama_index.core.schema import TextNode
 from opensearchpy import OpenSearch
 
 from app.config.settings import Settings
 from app.db.jobs import record_failure, record_success, set_status
+from app.observability import get_logger
 from app.rag.providers.embedder import Embedder
 from app.rag.providers.llm import JinaLlamaEmbedding
 from app.rag.services.pipeline import (
@@ -23,7 +23,7 @@ from app.rag.services.pipeline import (
 from app.rag.storage.document_storage import ObjectStorage
 from app.rag.storage.vectorstore import build_vector_store, count_chunks
 
-logger = structlog.stdlib.get_logger(__name__)
+logger = get_logger(__name__)
 
 
 @dataclass(frozen=True)

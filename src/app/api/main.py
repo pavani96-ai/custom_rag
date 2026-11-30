@@ -12,11 +12,14 @@ from fastapi.responses import Response
 
 from app.api.routes import router
 from app.config.settings import get_settings
-from app.observability import configure_logging
+from app.observability import configure_logging, get_logger
+from app.observability.tracing import configure_tracing, get_tracer
 
 settings = get_settings()
-configure_logging(settings.log_level)
-logger = structlog.stdlib.get_logger(__name__)
+configure_logging(settings.log_level, settings.google_cloud_project)
+configure_tracing("rag-api")
+tracer = get_tracer(__name__)
+logger = get_logger(__name__)
 
 
 def parse_origins(raw: str) -> list[str]:
@@ -59,15 +62,20 @@ async def add_request_context(
     structlog.contextvars.clear_contextvars()
     structlog.contextvars.bind_contextvars(request_id=request_id)
     started = time.perf_counter()
-    response: Response = await call_next(request)
-    response.headers["x-request-id"] = request_id
-    logger.info(
-        "request_completed",
-        method=request.method,
-        path=request.url.path,
-        status_code=response.status_code,
-        duration_ms=round((time.perf_counter() - started) * 1000, 2),
-    )
+    with tracer.start_as_current_span(f"HTTP {request.method}") as span:
+        span.set_attribute("http.request.method", request.method)
+        span.set_attribute("url.path", request.url.path)
+        span.set_attribute("request.id", request_id)
+        response: Response = await call_next(request)
+        span.set_attribute("http.response.status_code", response.status_code)
+        response.headers["x-request-id"] = request_id
+        logger.info(
+            "request_completed",
+            method=request.method,
+            path=request.url.path,
+            status_code=response.status_code,
+            duration_ms=round((time.perf_counter() - started) * 1000, 2),
+        )
     return response
 
 

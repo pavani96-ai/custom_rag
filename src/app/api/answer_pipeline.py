@@ -11,7 +11,6 @@ from contextlib import closing
 from uuid import UUID, uuid4
 
 import psycopg
-import structlog
 from fastapi import HTTPException
 from google.auth.exceptions import GoogleAuthError
 from google.genai import errors
@@ -32,6 +31,7 @@ from app.db.conversations import (
     save_turn,
 )
 from app.exception_handling.exceptions import EmbeddingError, RerankError
+from app.observability import get_logger
 from app.rag.memory.memory import (
     PostgresChatStore,
     record_turn,
@@ -71,7 +71,7 @@ from app.utils.chat import (
     strip_citation_markers,
 )
 
-logger = structlog.stdlib.get_logger(__name__)
+logger = get_logger(__name__)
 
 GENERATION_UNAVAILABLE = "Gemini generation is unavailable."
 SEARCH_UNAVAILABLE = "Search service unavailable."

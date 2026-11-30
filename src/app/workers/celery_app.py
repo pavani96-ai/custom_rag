@@ -8,6 +8,7 @@ from celery.signals import setup_logging, task_prerun
 
 from app.config.settings import get_settings
 from app.observability import configure_logging
+from app.observability.tracing import configure_tracing
 
 
 def create_celery() -> Celery:
@@ -30,7 +31,9 @@ celery_app = create_celery()
 @setup_logging.connect
 def use_json_logging(**_kwargs: Any) -> None:
     """Replace Celery's default log setup with JSON logging."""
-    configure_logging(get_settings().log_level)
+    settings = get_settings()
+    configure_logging(settings.log_level, settings.google_cloud_project)
+    configure_tracing("rag-worker")
 
 
 @task_prerun.connect
