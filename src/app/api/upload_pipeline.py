@@ -32,13 +32,22 @@ async def process_upload(
     return store_original(storage, collection_id, filename, data)
 
 
-def accepted_response(document_id: str, job_id: str, filename: str) -> IngestOut:
+def check_batch_size(files: list[UploadFile], settings: Settings) -> None:
+    """Reject the whole upload request with 413 when its files together exceed the batch limit."""
+    total = sum(upload.size or 0 for upload in files)
+    if total > settings.max_batch_bytes:
+        limit_mb = settings.max_batch_bytes // (1024 * 1024)
+        detail = f"Upload batch is over {limit_mb} MB in total. Send fewer or smaller files."
+        raise HTTPException(status_code=413, detail=detail)
+
+
+def accepted_response(document_id: str, job_id: str, filename: str, status: str) -> IngestOut:
     """Build the response that tells the browser which job tracks the document."""
     return IngestOut(
         document_id=UUID(document_id),
         job_id=UUID(job_id),
         filename=filename,
-        status="queued",
+        status=status,
     )
 
 
@@ -51,8 +60,8 @@ def queue_one(
 ) -> IngestOut:
     """Queue indexing for one stored original and return its job IDs. 409 if not stored."""
     try:
-        document_id, job_id = queue_document(conn, storage, collection_id, workspace_id, item)
+        result = queue_document(conn, storage, collection_id, workspace_id, item)
     except OriginalNotStoredError as exc:
         detail = f"Original not stored: {item.filename}"
         raise HTTPException(status_code=409, detail=detail) from exc
-    return accepted_response(document_id, job_id, item.filename)
+    return accepted_response(result.document_id, result.job_id, result.filename, result.status)

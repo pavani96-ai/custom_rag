@@ -5,7 +5,7 @@
  * then queues indexing for each stored file and shows per-file status.
  */
 
-import { type FormEvent, useState } from "react";
+import { type ChangeEvent, type FormEvent, useState } from "react";
 
 import {
   apiBase,
@@ -22,6 +22,7 @@ import {
   isFinished,
   markIngestFailed,
   markQueued,
+  mergeFiles,
   pendingRows,
   type FileRow,
 } from "../lib/upload-state";
@@ -42,10 +43,6 @@ const EMPTY_FORM: CollectionForm = {
   length: "standard",
 };
 
-/** Turn a FileList into an array, or an empty array when nothing was selected. */
-function selectedFiles(list: FileList | null): File[] {
-  return list ? Array.from(list) : [];
-}
 
 /** Queue indexing for every stored file, one request each, updating rows as results arrive. */
 async function queueStoredFiles(
@@ -106,12 +103,24 @@ export default function Home() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [chatCollectionId, setChatCollectionId] = useState<string | null>(null);
+  const [picked, setPicked] = useState<File[]>([]);
+
+  /** Add the files from the picker to the list, then clear the picker so it can be used again. */
+  function handlePick(event: ChangeEvent<HTMLInputElement>): void {
+    const incoming = Array.from(event.currentTarget.files ?? []);
+    setPicked((current) => mergeFiles(current, incoming));
+    event.currentTarget.value = "";
+  }
+
+  /** Drop one file from the list before submitting. */
+  function removePicked(index: number): void {
+    setPicked((current) => current.filter((_, position) => position !== index));
+  }
 
   /** Run the three steps in order and report failures without losing per-file state. */
   async function handleSubmit(event: FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault();
-    const input = event.currentTarget.elements.namedItem("files") as HTMLInputElement | null;
-    const files = selectedFiles(input?.files ?? null);
+    const files = picked;
     setError(null);
     const workspaceId = resolveWorkspaceId(process.env.NEXT_PUBLIC_WORKSPACE_ID);
     if (!workspaceId) {
@@ -119,7 +128,7 @@ export default function Home() {
       return;
     }
     if (files.length === 0) {
-      setError("Choose at least one PDF.");
+      setError("Choose at least one file.");
       return;
     }
     setBusy(true);
@@ -197,9 +206,21 @@ export default function Home() {
           </select>
         </label>
         <label>
-          PDF files
-          <input name="files" type="file" accept="application/pdf" multiple required />
+          Files
+          <input name="files" type="file" multiple onChange={handlePick} />
         </label>
+        {picked.length > 0 ? (
+          <ul aria-label="Selected files">
+            {picked.map((file, index) => (
+              <li key={`${file.name}:${file.size}:${file.lastModified}`}>
+                {file.name}{" "}
+                <button type="button" onClick={() => removePicked(index)}>
+                  Remove
+                </button>
+              </li>
+            ))}
+          </ul>
+        ) : null}
         <button type="submit" disabled={busy}>
           {busy ? "Working..." : "Create and index"}
         </button>

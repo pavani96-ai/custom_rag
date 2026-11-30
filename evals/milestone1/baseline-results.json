@@ -3,7 +3,7 @@
   "retrieval": "current collection search (vector + BM25 fusion)",
   "collection_id": "5aaa2611-63e1-481e-a401-1d9d4f0256d6",
   "summary": {
-    "hits": 4,
+    "hits": 5,
     "scored": 5,
     "top_k": 5
   },
@@ -20,22 +20,22 @@
         [
           "Transformer_Theory_Notes.pdf",
           45,
-          0.411
+          0.6452
         ],
         [
           "Transformer_Theory_Notes.pdf",
           46,
-          0.0807
+          0.0904
         ],
         [
           "Transformer_Theory_Notes.pdf",
           45,
-          0.0341
+          0.0348
         ],
         [
           "Data Taxonomy & Annotation Guide (1).pdf",
           2,
-          0.003
+          0.0015
         ]
       ],
       "hit": true,
@@ -53,22 +53,22 @@
         [
           "Transformer_Theory_Notes.pdf",
           21,
-          0.5687
+          0.7724
         ],
         [
           "Transformer_Theory_Notes.pdf",
           1,
-          0.3258
+          0.6187
         ],
         [
           "Transformer_Theory_Notes.pdf",
           21,
-          0.2839
+          0.4043
         ],
         [
           "Transformer_Theory_Notes.pdf",
           42,
-          0.0023
+          0.0012
         ]
       ],
       "hit": true,
@@ -86,22 +86,22 @@
         [
           "Transformer_Theory_Notes.pdf",
           5,
-          0.2474
+          0.1237
         ],
         [
           "Transformer_Theory_Notes.pdf",
           26,
-          0.103
-        ],
-        [
-          "Transformer_Theory_Notes.pdf",
-          17,
-          0.0673
+          0.0783
         ],
         [
           "Transformer_Theory_Notes.pdf",
           38,
-          0.0609
+          0.0635
+        ],
+        [
+          "Transformer_Theory_Notes.pdf",
+          17,
+          0.0336
         ]
       ],
       "hit": true,
@@ -119,22 +119,22 @@
         [
           "Transformer_Theory_Notes.pdf",
           6,
-          0.1763
+          0.1798
         ],
         [
           "Transformer_Theory_Notes.pdf",
           3,
-          0.1337
-        ],
-        [
-          "Transformer_Theory_Notes.pdf",
-          21,
-          0.0104
+          0.154
         ],
         [
           "Transformer_Theory_Notes.pdf",
           12,
-          0.0027
+          0.0101
+        ],
+        [
+          "Transformer_Theory_Notes.pdf",
+          21,
+          0.0054
         ]
       ],
       "hit": true,
@@ -146,37 +146,32 @@
       "top_results": [
         [
           "Transformer_Theory_Notes.pdf",
-          1,
-          0.6
-        ],
-        [
-          "Transformer_Theory_Notes.pdf",
           21,
-          0.4184
-        ],
-        [
-          "Transformer_Theory_Notes.pdf",
-          21,
-          0.4
-        ],
-        [
-          "Transformer_Theory_Notes.pdf",
-          45,
-          0.2847
+          0.7
         ],
         [
           "Data Taxonomy & Annotation Guide (1).pdf",
           2,
-          0.2545
-        ]
-      ],
-      "hit": false,
-      "missing_expected": [
+          0.4903
+        ],
+        [
+          "Transformer_Theory_Notes.pdf",
+          1,
+          0.3
+        ],
         [
           "Data Taxonomy & Annotation Guide (1).pdf",
-          1
+          1,
+          0.2139
+        ],
+        [
+          "Transformer_Theory_Notes.pdf",
+          21,
+          0.2092
         ]
-      ]
+      ],
+      "hit": true,
+      "missing_expected": []
     },
     {
       "id": "m1-abstain-006",
@@ -184,28 +179,28 @@
       "top_results": [
         [
           "Transformer_Theory_Notes.pdf",
-          24,
-          0.6
-        ],
-        [
-          "Transformer_Theory_Notes.pdf",
           29,
-          0.4
+          0.7
         ],
         [
           "Transformer_Theory_Notes.pdf",
-          21,
-          0.3683
+          24,
+          0.3
         ],
         [
           "Data Taxonomy & Annotation Guide (1).pdf",
-          3,
-          0.3309
+          1,
+          0.2705
         ],
         [
           "Transformer_Theory_Notes.pdf",
-          22,
-          0.1432
+          7,
+          0.2498
+        ],
+        [
+          "Transformer_Theory_Notes.pdf",
+          17,
+          0.2076
         ]
       ],
       "hit": null,

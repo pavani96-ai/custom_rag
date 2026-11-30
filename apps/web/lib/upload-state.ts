@@ -34,7 +34,19 @@ export interface IngestResult {
   document_id: string;
   job_id: string;
   filename: string;
-  status: string;
+  status: "queued" | "duplicate";
+}
+
+/** Identify a picked file by name, size, and modified time, so the same file is not added twice. */
+function fileKey(file: File): string {
+  return `${file.name}:${file.size}:${file.lastModified}`;
+}
+
+/** Add newly picked files to the list, skipping any that are already in it. Never mutates input. */
+export function mergeFiles(current: File[], incoming: File[]): File[] {
+  const seen = new Set(current.map(fileKey));
+  const added = incoming.filter((file) => !seen.has(fileKey(file)));
+  return [...current, ...added];
 }
 
 /** Build rows for the selected files before any request is sent. */
@@ -74,7 +86,10 @@ export function markQueued(rows: FileRow[], index: number, result: IngestResult)
     state: "queued",
     documentId: result.document_id,
     jobId: result.job_id,
-    message: "Queued for indexing.",
+    message:
+      result.status === "duplicate"
+        ? `Same content as ${result.filename}, already indexed in this collection.`
+        : "Queued for indexing.",
   });
 }
 

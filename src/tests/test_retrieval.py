@@ -4,13 +4,22 @@ import json
 from unittest.mock import Mock
 from uuid import UUID, uuid4
 
+import pytest
 from llama_index.core.schema import TextNode
 from llama_index.core.vector_stores.utils import node_to_metadata_dict
 
-from app.api import answer_pipeline
+from app.api import answer_pipeline, auth
 from app.api import routes as retrieval
 from app.api.main import app
 from app.config.settings import get_settings
+
+
+@pytest.fixture(autouse=True)
+def member_of_collection(monkeypatch):  # type: ignore[no-untyped-def]
+    """Treat the caller as an owner, so handlers called directly skip the database check."""
+    monkeypatch.setattr(
+        auth, "collection_membership", lambda conn, cid, uid: (str(uuid4()), "owner")
+    )
 
 
 def wrapper_hit(chunk_id: str, text: str, document_id: str, score: float) -> dict:
@@ -39,7 +48,6 @@ def test_search_returns_ranked_passages(monkeypatch) -> None:
     embedder = Mock()
     embedder.dimension = 512
     embedder.embed.return_value = [[0.5, 0.5]]
-    monkeypatch.setattr(retrieval, "collection_exists", lambda conn, cid: True)
     monkeypatch.setattr(answer_pipeline, "ready_document_ids", lambda conn, cid: [document_id])
 
     client = Mock()
@@ -72,7 +80,11 @@ def test_search_returns_ranked_passages(monkeypatch) -> None:
 
     assert sorted(seen) == ["keyword", "vector"]
     scores = {passage.chunk_id: passage.score for passage in response}
-    assert scores == {UUID(vector_id): 0.6, UUID(keyword_id): 0.4}
+    settings = get_settings()
+    assert scores == {
+        UUID(vector_id): settings.retrieval_vector_weight,
+        UUID(keyword_id): settings.retrieval_keyword_weight,
+    }
     assert all(passage.filename == "report.pdf" and passage.page == 2 for passage in response)
     client.close.assert_called_once()
     embedder.embed.assert_called_with(["A question?"])
@@ -81,7 +93,6 @@ def test_search_returns_ranked_passages(monkeypatch) -> None:
 def test_empty_collection_skips_embedding(monkeypatch) -> None:
     """A collection with no ready documents returns nothing and never calls the embedder."""
     embedder = Mock()
-    monkeypatch.setattr(retrieval, "collection_exists", lambda conn, cid: True)
     monkeypatch.setattr(answer_pipeline, "ready_document_ids", lambda conn, cid: [])
     response = retrieval.search_collection(
         uuid4(), retrieval.SearchIn(query="question"), Mock(), embedder, get_settings()

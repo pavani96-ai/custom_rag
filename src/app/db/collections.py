@@ -37,6 +37,37 @@ def collection_exists(conn: psycopg.Connection, collection_id: UUID) -> bool:
         return cur.fetchone() is not None
 
 
+def collection_membership(
+    conn: psycopg.Connection, collection_id: UUID, user_id: UUID
+) -> tuple[str, str] | None:
+    """Return (workspace_id, role) when the user is a member of the collection's workspace."""
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT c.workspace_id, wm.role
+            FROM collections c
+            JOIN workspace_members wm ON wm.workspace_id = c.workspace_id
+            WHERE c.id = %s AND wm.user_id = %s
+            """,
+            (collection_id, user_id),
+        )
+        row = cur.fetchone()
+    if row is None:
+        return None
+    return str(row[0]), str(row[1])
+
+
+def workspace_role(conn: psycopg.Connection, workspace_id: UUID, user_id: UUID) -> str | None:
+    """Return the user's role in the workspace, or None when they are not a member."""
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT role FROM workspace_members WHERE workspace_id = %s AND user_id = %s",
+            (workspace_id, user_id),
+        )
+        row = cur.fetchone()
+    return str(row[0]) if row else None
+
+
 def collection_workspace(conn: psycopg.Connection, collection_id: UUID) -> str:
     """Return the workspace that owns the collection."""
     with conn.cursor() as cur:

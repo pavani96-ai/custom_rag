@@ -9,8 +9,6 @@ from uuid import UUID
 import psycopg
 from psycopg.types.json import Jsonb
 
-HISTORY_TURNS = 6
-
 
 def conversation_title(
     conn: psycopg.Connection, conversation_id: UUID, collection_id: UUID, user_id: UUID
@@ -58,17 +56,12 @@ def create_conversation(
         )
 
 
-def load_history(conn: psycopg.Connection, conversation_id: UUID) -> list[dict[str, str]]:
-    """Return the most recent messages, oldest first, as role and content pairs."""
+def all_messages(conn: psycopg.Connection, conversation_id: UUID) -> list[dict[str, str]]:
+    """Return every committed message, oldest first, as role and content pairs."""
     with conn.cursor() as cur:
         cur.execute(
-            """
-            SELECT role, content FROM (
-                SELECT seq, role, content FROM messages
-                WHERE conversation_id = %s ORDER BY seq DESC LIMIT %s
-            ) recent ORDER BY seq
-            """,
-            (conversation_id, HISTORY_TURNS),
+            "SELECT role, content FROM messages WHERE conversation_id = %s ORDER BY seq",
+            (conversation_id,),
         )
         return [{"role": row[0], "content": row[1]} for row in cur.fetchall()]
 
@@ -129,9 +122,7 @@ def _insert_assistant_message(
     return str(cur.fetchone()[0])
 
 
-def list_conversations(
-    conn: psycopg.Connection, collection_id: UUID, user_id: UUID
-) -> list[dict]:
+def list_conversations(conn: psycopg.Connection, collection_id: UUID, user_id: UUID) -> list[dict]:
     """Return the user's conversations in this collection that have at least one message."""
     with conn.cursor() as cur:
         cur.execute(

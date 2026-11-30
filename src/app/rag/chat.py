@@ -16,9 +16,7 @@ CITATION_PATTERN = re.compile(r"\[(\d+(?:\s*,\s*\d+)*)\]")
 def cited_ids(text: str) -> list[int]:
     """Return the distinct source IDs cited in the text, in order of first appearance."""
     numbers = (
-        number
-        for group in CITATION_PATTERN.findall(text)
-        for number in re.findall(r"\d+", group)
+        number for group in CITATION_PATTERN.findall(text) for number in re.findall(r"\d+", group)
     )
     return list(dict.fromkeys(int(number) for number in numbers))
 
@@ -29,16 +27,22 @@ def citations_are_valid(ids: list[int], source_count: int) -> bool:
 
 
 def build_contents(
-    question: str, history: list[dict[str, str]], sources: list[CitedPassage]
+    question: str,
+    history: list[dict[str, str]],
+    sources: list[CitedPassage],
+    summary: str = "",
 ) -> str:
-    """Serialize the question, earlier turns, and passages as JSON so passages stay data."""
+    """Serialize the question, summary of older turns, recent turns, and passages as JSON.
+
+    Everything is data inside the JSON, so stored text cannot act as instructions.
+    """
     return json.dumps(
         {
+            "conversation_summary": summary,
             "history": history,
             "question": question,
             "passages": [
-                {"source_id": source.source_id, "text": source.passage.text}
-                for source in sources
+                {"source_id": source.source_id, "text": source.passage.text} for source in sources
             ],
         }
     )

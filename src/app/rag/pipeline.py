@@ -1,16 +1,15 @@
-"""Pure ingest steps: read PDF pages, split them into chunks, and derive stable chunk IDs."""
+"""Pure ingest steps: read document pages, split them into chunks, and derive stable chunk IDs."""
 
 import hashlib
+import tempfile
 from dataclasses import dataclass
-from pathlib import PurePosixPath
-from uuid import NAMESPACE_URL, uuid4, uuid5
+from pathlib import Path
+from uuid import NAMESPACE_URL, uuid5
 
-from fsspec.implementations.memory import MemoryFileSystem
-from llama_index.core import Document
+from llama_index.core import Document, SimpleDirectoryReader
 from llama_index.core.ingestion import IngestionPipeline
 from llama_index.core.node_parser import SentenceSplitter
 from llama_index.core.schema import BaseNode
-from llama_index.readers.file import PDFReader
 
 from app.config.settings import Settings
 
@@ -29,17 +28,23 @@ def normalize(text: str) -> str:
     return " ".join(text.split())
 
 
-def extract_pages(data: bytes) -> list[str]:
-    """Return the extracted text of each PDF page, in page order."""
-    fs = MemoryFileSystem()
-    path = PurePosixPath(f"/{uuid4().hex}.pdf")
-    with fs.open(str(path), "wb") as handle:
-        handle.write(data)
-    try:
-        documents = PDFReader().load_data(path, fs=fs)
-    finally:
-        fs.rm(str(path))
+def extract_pages(data: bytes, suffix: str) -> list[str]:
+    """Return the extracted text of each page or section, in order, for a file with this suffix.
+
+    The bytes are written to a private temporary folder that is deleted before returning.
+    A file type without its own reader, such as plain text, comes back as one section.
+    """
+    with tempfile.TemporaryDirectory() as folder:
+        path = Path(folder) / f"original{suffix}"
+        path.write_bytes(data)
+        documents = _read_documents(path)
     return [document.text for document in documents]
+
+
+def _read_documents(path: Path) -> list[Document]:
+    """Load one file with LlamaIndex's SimpleDirectoryReader, raising on a read error."""
+    reader = SimpleDirectoryReader(input_files=[str(path)], raise_on_error=True)
+    return reader.load_data()
 
 
 def chunk_id_for(document_id: str, page: int, index: int, text: str) -> str:

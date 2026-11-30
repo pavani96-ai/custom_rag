@@ -11,12 +11,16 @@ from app.config.settings import Settings
 from app.rag.embedder import Embedder
 
 
-def build_llm(settings: Settings) -> GoogleGenAI:
-    """Return the answer model. Uses Vertex AI when a project is set, otherwise the API key."""
+def build_llm(settings: Settings, model: str | None = None) -> GoogleGenAI:
+    """Return a Gemini chat model: the answer model by default, or the named model.
+
+    Uses Vertex AI when a project is set, otherwise the API key.
+    """
+    name = model or settings.gemini_model
     options = types.HttpOptions(api_version="v1", timeout=settings.generation_timeout_ms)
     if settings.google_cloud_project:
         return GoogleGenAI(
-            model=settings.gemini_model,
+            model=name,
             vertexai_config={
                 "project": settings.google_cloud_project,
                 "location": settings.google_cloud_location,
@@ -24,7 +28,7 @@ def build_llm(settings: Settings) -> GoogleGenAI:
             http_options=options,
         )
     if key := settings.gemini_api_key.get_secret_value().strip():
-        return GoogleGenAI(model=settings.gemini_model, api_key=key, http_options=options)
+        return GoogleGenAI(model=name, api_key=key, http_options=options)
     raise HTTPException(
         status_code=503,
         detail="Set GEMINI_API_KEY for local development or configure Vertex AI credentials.",

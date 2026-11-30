@@ -1,4 +1,3 @@
-
 """Tests for chat turns: citation checks, streamed events, saved turns, and the chat routes.
 
 Gemini, the database, and storage are replaced by fakes. No test calls a real service.
@@ -15,7 +14,7 @@ from fastapi.testclient import TestClient
 from google.auth.exceptions import GoogleAuthError
 from pydantic import ValidationError
 
-from app.api import answer_pipeline, routes
+from app.api import answer_pipeline, auth, routes
 from app.api.main import app
 from app.rag.chat import (
     build_contents,
@@ -211,7 +210,9 @@ def test_gemini_failure_reports_error_without_saving(monkeypatch) -> None:  # ty
 @pytest.fixture
 def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> TestClient:
     """Test client with the database and storage replaced by fakes."""
-    monkeypatch.setattr(routes, "collection_exists", lambda conn, cid: True)
+    monkeypatch.setattr(
+        auth, "collection_membership", lambda conn, cid, uid: (str(uuid4()), "owner")
+    )
     app.dependency_overrides[routes.get_db] = lambda: None
     app.dependency_overrides[routes.get_storage] = lambda: LocalStorage(tmp_path)
     yield TestClient(app)
@@ -220,7 +221,7 @@ def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> TestClient:
 
 def test_chat_stream_rejects_unknown_collection(client: TestClient, monkeypatch) -> None:  # type: ignore[no-untyped-def]
     """A question for a missing collection gets 404 before any retrieval."""
-    monkeypatch.setattr(routes, "collection_exists", lambda conn, cid: False)
+    monkeypatch.setattr(auth, "collection_membership", lambda conn, cid, uid: None)
     response = client.post(f"/collections/{uuid4()}/chat/stream", json={"query": "hi"})
     assert response.status_code == 404
 
@@ -234,7 +235,6 @@ def test_chat_stream_rejects_empty_question(client: TestClient) -> None:
 def test_chat_stream_creates_conversation_for_first_turn(client: TestClient, monkeypatch) -> None:  # type: ignore[no-untyped-def]
     """A first turn creates the conversation with a title from the question."""
     created = {}
-    monkeypatch.setattr(routes, "collection_workspace", lambda conn, cid: str(uuid4()))
     monkeypatch.setattr(
         answer_pipeline, "create_conversation", lambda conn, **kw: created.update(kw)
     )
@@ -253,11 +253,8 @@ def test_chat_stream_creates_conversation_for_first_turn(client: TestClient, mon
     assert events[-1][0] == "done"
 
 
-def test_chat_stream_rejects_other_collection_conversation(
-    client: TestClient, monkeypatch
-) -> None:  # type: ignore[no-untyped-def]
+def test_chat_stream_rejects_other_collection_conversation(client: TestClient, monkeypatch) -> None:  # type: ignore[no-untyped-def]
     """A follow-up naming a conversation that is not in this collection gets 404."""
-    monkeypatch.setattr(routes, "collection_workspace", lambda conn, cid: str(uuid4()))
     monkeypatch.setattr(answer_pipeline, "conversation_title", lambda *args: None)
     response = client.post(
         f"/collections/{uuid4()}/chat/stream",
@@ -278,8 +275,13 @@ def test_conversation_detail_returns_messages_with_citations(
         "conversation_messages",
         lambda conn, cid: [
             {"id": uuid4(), "role": "user", "content": "q", "citations": [], "created_at": now},
-            {"id": uuid4(), "role": "assistant", "content": "a [1]", "citations": [cited],
-             "created_at": now},
+            {
+                "id": uuid4(),
+                "role": "assistant",
+                "content": "a [1]",
+                "citations": [cited],
+                "created_at": now,
+            },
         ],
     )
     response = client.get(f"/collections/{uuid4()}/conversations/{uuid4()}")

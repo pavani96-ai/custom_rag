@@ -8,9 +8,7 @@ import structlog
 
 def configure_logging(level: str) -> None:
     """Send every log line to stdout as one JSON object."""
-    logging.basicConfig(
-        format="%(message)s", stream=sys.stdout, level=level.upper(), force=True
-    )
+    logging.basicConfig(format="%(message)s", stream=sys.stdout, level=level.upper(), force=True)
     structlog.configure(
         processors=[
             structlog.contextvars.merge_contextvars,

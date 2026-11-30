@@ -15,7 +15,7 @@ EVAL_REPORT ?= taxonomy-report.json
 EVAL_PDF ?= Data Taxonomy & Annotation Guide (1).pdf
 export EVAL_DATASET EVAL_REPORT EVAL_PDF
 
-.PHONY: env up down migrate logs document-status demo-ingest demo-search demo-ask eval-build eval-dataset eval-run check
+.PHONY: env up down prune-old migrate logs document-status demo-ingest demo-search demo-ask eval-build eval-dataset eval-run check
 
 # Create .env from the template once, then edit the placeholder values.
 env:
@@ -24,7 +24,15 @@ env:
 
 up: env
 	$(COMPOSE) up -d --build
+	$(MAKE) prune-old
 	$(MAKE) migrate
+
+# Remove images replaced by a rebuild, stopped containers, and build cache older than 7 days.
+# Images in use by running containers are kept. Build cache from the last 7 days stays for speed.
+prune-old:
+	docker image prune -f
+	docker container prune -f
+	docker builder prune -f --filter until=168h
 
 # Apply pending SQL migrations inside the API container. Safe to run repeatedly.
 migrate:

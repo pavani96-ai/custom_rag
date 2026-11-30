@@ -34,10 +34,14 @@ class Settings(BaseSettings):
     )
     # Base URL of the running API that the eval script queries. Compose sets it to http://api:8000.
     eval_api_base_url: str = Field("http://localhost:8000", validation_alias="EVAL_API_BASE_URL")
-    # Stand-in for the signed-in user until milestone 2. Matches the local dev fixture (0002).
+    # Local development only: requests without a sign-in token act as the dev fixture user
+    # (0002). Ignored in cloud mode, where every request needs a verified Google token.
     dev_user_id: UUID = Field(
         UUID("00000000-0000-4000-8000-000000000001"), validation_alias="DEV_USER_ID"
     )
+    allow_dev_user: bool = Field(True, validation_alias="ALLOW_DEV_USER")
+    # OAuth client ID of the web app. Google ID tokens must be issued for this audience.
+    google_oauth_client_id: str = Field("", validation_alias="GOOGLE_OAUTH_CLIENT_ID")
 
     # ---------------------------------------------------------------------------------------
     # Storage: local folder for originals, and Google Cloud project settings
@@ -47,10 +51,15 @@ class Settings(BaseSettings):
     google_cloud_location: str = Field("global", validation_alias="GOOGLE_CLOUD_LOCATION")
 
     # ---------------------------------------------------------------------------------------
-    # Upload rules: size limit and the file signature a PDF must start with
+    # Upload rules: size limit and the comma-separated file extensions accepted for indexing
     # ---------------------------------------------------------------------------------------
     max_upload_bytes: int = Field(50 * 1024 * 1024, validation_alias="MAX_UPLOAD_BYTES")
-    pdf_magic: bytes = Field(b"%PDF", validation_alias="PDF_MAGIC")
+    # Total size of all files in one upload request. Over the limit, nothing in the batch is stored.
+    max_batch_bytes: int = Field(100 * 1024 * 1024, validation_alias="MAX_BATCH_BYTES")
+    allowed_extensions: str = Field(
+        "pdf,docx,pptx,xlsx,xls,csv,txt,md,epub,json,html",
+        validation_alias="ALLOWED_EXTENSIONS",
+    )
     # Most originals one ingest request may queue at once.
     max_batch_files: int = Field(50, validation_alias="MAX_BATCH_FILES")
 
@@ -58,9 +67,7 @@ class Settings(BaseSettings):
     # Request IDs: longest accepted length and the characters a client ID may use
     # ---------------------------------------------------------------------------------------
     request_id_max_length: int = Field(64, validation_alias="REQUEST_ID_MAX_LENGTH")
-    request_id_pattern: str = Field(
-        r"^[A-Za-z0-9_-]+$", validation_alias="REQUEST_ID_PATTERN"
-    )
+    request_id_pattern: str = Field(r"^[A-Za-z0-9_-]+$", validation_alias="REQUEST_ID_PATTERN")
 
     # ---------------------------------------------------------------------------------------
     # Ingest chunking: sizes in characters, and the embedding batch size per Jina request
@@ -79,12 +86,6 @@ class Settings(BaseSettings):
     # Vector size of the chunk index. Changing it needs a new index name and a re-ingest.
     jina_embedding_dimension: int = Field(512, validation_alias="JINA_EMBEDDING_DIMENSION")
     jina_rerank_model: str = Field("jina-reranker-v3.5", validation_alias="JINA_RERANK_MODEL")
-
-    # ---------------------------------------------------------------------------------------
-    # Retrieval: weights for fusing vector and keyword (BM25) result lists
-    # ---------------------------------------------------------------------------------------
-    retrieval_vector_weight: float = Field(0.6, validation_alias="RETRIEVAL_VECTOR_WEIGHT")
-    retrieval_keyword_weight: float = Field(0.4, validation_alias="RETRIEVAL_KEYWORD_WEIGHT")
 
     # ---------------------------------------------------------------------------------------
     # OpenSearch chunk index layout. Changing any of these needs a new index name and re-ingest
@@ -109,10 +110,22 @@ class Settings(BaseSettings):
     gemini_api_key: SecretStr = Field(SecretStr(""), validation_alias="GEMINI_API_KEY")
     # RAG query engine: the model that writes answers in /collections/{id}/ask.
     gemini_model: str = Field("gemini-3.5-flash", validation_alias="GEMINI_MODEL")
+    # Small, cheap model for conversation summaries. Summaries never need the answer model.
+    gemini_summary_model: str = Field(
+        "gemini-3.5-flash-lite", validation_alias="GEMINI_SUMMARY_MODEL"
+    )
     # Offline eval judge: writes eval questions and grades answers. Differs from gemini_model.
     gemini_judge_model: str = Field("gemini-4-hydrogen", validation_alias="GEMINI_JUDGE_MODEL")
     # Answer model call timeout, in milliseconds.
     generation_timeout_ms: int = Field(30_000, validation_alias="GENERATION_TIMEOUT_MS")
+    # Token budget for recent chat turns in the prompt. Older turns are summarized past it.
+    chat_memory_token_limit: int = Field(1500, validation_alias="CHAT_MEMORY_TOKEN_LIMIT")
+
+    # ---------------------------------------------------------------------------------------
+    # Retrieval: weights for merging vector and BM25 result lists (scores rescaled to 0..1)
+    # ---------------------------------------------------------------------------------------
+    retrieval_vector_weight: float = Field(0.3, validation_alias="RETRIEVAL_VECTOR_WEIGHT")
+    retrieval_keyword_weight: float = Field(0.7, validation_alias="RETRIEVAL_KEYWORD_WEIGHT")
 
     @property
     def is_cloud(self) -> bool:

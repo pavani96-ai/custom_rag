@@ -1,6 +1,7 @@
 """Tests for chunking and stable chunk IDs. Pure functions; no services."""
 
 import io
+import zipfile
 
 from pypdf import PdfWriter
 
@@ -52,4 +53,20 @@ def test_extract_pages_counts_blank_pdf_pages() -> None:
     writer.add_blank_page(width=200, height=200)
     buffer = io.BytesIO()
     writer.write(buffer)
-    assert extract_pages(buffer.getvalue()) == ["", ""]
+    assert extract_pages(buffer.getvalue(), ".pdf") == ["", ""]
+
+
+def test_extract_pages_reads_plain_text_as_one_page() -> None:
+    """A file type without a page structure, such as plain text, comes back as one section."""
+    assert extract_pages(b"Hello world.", ".txt") == ["Hello world."]
+
+
+def test_extract_pages_reads_word_documents() -> None:
+    """A DOCX file yields its paragraph text, using the docx2txt dependency."""
+    buffer = io.BytesIO()
+    body = "<w:p><w:r><w:t>Quarterly revenue grew.</w:t></w:r></w:p>"
+    namespace = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+    xml = f'<w:document xmlns:w="{namespace}"><w:body>{body}</w:body></w:document>'
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr("word/document.xml", xml)
+    assert extract_pages(buffer.getvalue(), ".docx") == ["Quarterly revenue grew."]

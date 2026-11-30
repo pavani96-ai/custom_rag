@@ -1,6 +1,7 @@
 """Index one document: parse, chunk, embed, write to OpenSearch, then mark it ready or failed."""
 
 from dataclasses import dataclass
+from pathlib import PurePosixPath
 
 import psycopg
 import structlog
@@ -94,8 +95,8 @@ def _reuse_ready_index(
 def _load_chunks(
     storage: ObjectStorage, storage_key: str, document_id: str, settings: Settings
 ) -> tuple[int, list[Chunk]]:
-    """Read the stored PDF and return its page count and chunks."""
-    pages = extract_pages(storage.load(storage_key))
+    """Read the stored original and return its page count and chunks."""
+    pages = extract_pages(storage.load(storage_key), PurePosixPath(storage_key).suffix)
     return len(pages), build_chunks(document_id, pages, settings)
 
 

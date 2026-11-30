@@ -2,17 +2,18 @@
 
 Read at the start of every session. Each date has about 10 short lines, covering only what affects future work. Move old entries to [ARCHIVE.md](ARCHIVE.md).
 
-## 2026-11-26
+## 2026-11-27
 
-- Settings: every config value is read in `src/app/config/settings.py` (grouped by section; `MAX_BATCH_FILES` added). Helpers take `settings` as an argument. Tests: 86 passed.
-- Answers are plain text: `PLAIN_TEXT_RULE` in `src/app/rag/prompts.py` bans markdown and LaTeX because the chat page does not render markdown. Formulas are kept as plain-character text (`Attention(Q,K,V) = softmax(...)`). Verified live in the chat. Rendering markdown or math in the UI is not done.
-- Local stack checked end to end: two PDFs indexed (28 and 120 chunks), three chat queries answered with citations, and an off-topic question refused.
-- Milestone 1 is accepted and ticked in `docs/plan.md`. Baseline 4 of 5 hits; the cross-document miss (taxonomy page 1) is a milestone 3 fix.
-- Retrieval, indexing, and generation use LlamaIndex wrappers (OpenSearch vector store, Jina embedding and rerank, PDFReader, GoogleGenAI) on native clients. Pins are in `src/requirements.txt`.
-- Chunk index is `chunks_jina_v5_512_v2`. Changing the dimension or layout needs a new index name. Demo collections need re-ingest after the chunking and vector-store change (not done yet).
-- Pins: `google-genai` must stay below 3 for the LlamaIndex Gemini package. The eval run on the new pins is not verified yet.
-- Open: only PDFs are accepted. Scanned PDFs are untested; OCR is planned for milestone 3.
-- Open: chat history is read from PostgreSQL only. The Redis cache is milestone 2. The workspace ID comes from `NEXT_PUBLIC_WORKSPACE_ID` until login in milestone 2.
-- Open: `/ask` summaries use only top-k passages, so whole-document summaries are partial. Summary retrieval is milestone 3.
-- Eval evidence: `evals/milestone1/` (`milestone1-v1`, six cases, baseline script). `evals/result.json` and the `taxonomy*` files are older runs.
-- Not pushed: `feature/milestone-1-scaffold-and-db` needs `git push` from the user's terminal. The refactor is still uncommitted.
+- Chat memory: LlamaIndex `ChatSummaryMemoryBuffer` with `PostgresChatStore` (`rag/memory.py`, migration `0005`). The `messages` table stays the source of truth. Memory failures never fail a turn.
+- Unverified: the chat-store SQL against real PostgreSQL, migration 0005 on a real database, and the Docker `make check` run.
+- Retrieval: BM25 keyword branch (`rag/keyword.py`) merged with vector search by weights (0.6 / 0.4). Weights are untuned. Next: tune on the milestone 1 frozen cases, then run the live search check.
+- Answers are plain text (`PLAIN_TEXT_RULE`); the chat UI does not render markdown or math.
+- Milestone 2 is paused and uncommitted. Auth and Google token checks exist. Not done: `GET /me`, web sign-in, real-account test.
+- Redis is for a future semantic cache only. PostgreSQL holds chat history.
+- Chunk index is `chunks_jina_v5_512_v2`. A dimension or layout change needs a new index name. Demo collections need re-ingest.
+- Uploads accept every type in `ALLOWED_EXTENSIONS` (default: pdf, docx, pptx, xlsx, xls, csv, txt, md, epub, json, html). IPYNB is dropped (no `nbconvert`). DOCX needs `docx2txt`, EPUB needs `EbookLib` and `html2text`; all three are pinned in `requirements.txt`. Originals are stored with their extension. Reading uses `SimpleDirectoryReader` through a temp file deleted after each read (its in-memory `fs` path failed in this version). Only PDFs open inline in the viewer; other types download. Images, audio, and video are not accepted (no OCR yet). Docling is removed for now. Duplicate guard: ingest checks the SHA-256 per collection (unfailed documents only) and returns `duplicate` without queuing, so re-uploading the same bytes adds no chunks. Migration `0006` adds a unique partial index on `(collection_id, content_hash)` for unfailed documents; a racing insert returns the winner as `duplicate`. The response names the existing file, not the new name. Apply `0006` only after checking the dev DB has no duplicate unfailed rows.
+- Upload limits: 50 MB per file (`MAX_UPLOAD_BYTES`), 100 MB total per upload request (`MAX_BATCH_BYTES`). An over-limit request gets 413 and stores nothing. 50 files per ingest request (`MAX_BATCH_FILES`).
+- Docker: `make up` removes replaced images, stopped containers, and build cache older than 7 days (`prune-old`).
+- Pins: `google-genai` must stay below 3 for LlamaIndex Gemini.
+- Open: PDF only (scans untested, OCR in milestone 3); `/ask` summaries use top-k passages only; workspace ID comes from `NEXT_PUBLIC_WORKSPACE_ID` until login.
+- Not pushed: `feature/milestone-1-scaffold-and-db` needs `git push`. The refactor is uncommitted.

@@ -1,5 +1,6 @@
 """PostgreSQL access for ingest job status. The worker writes the status; this only reads it."""
 
+from dataclasses import dataclass
 from uuid import UUID, uuid4
 
 import psycopg
@@ -21,6 +22,40 @@ def job_status(conn: psycopg.Connection, collection_id: UUID, job_id: UUID) -> d
     if row is None:
         return None
     return {"job_id": row[0], "document_id": row[1], "status": row[2], "error_message": row[3]}
+
+
+@dataclass(frozen=True)
+class ExistingDocument:
+    """An unfailed document in the collection that already holds the same bytes."""
+
+    document_id: str
+    job_id: str
+    filename: str
+
+
+def find_active_document(
+    conn: psycopg.Connection, collection_id: UUID, content_hash: str
+) -> ExistingDocument | None:
+    """Return the unfailed document with the same bytes in this collection, if any.
+
+    Failed documents are ignored so a file that failed to index can be uploaded again.
+    """
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT d.id, j.id, d.filename FROM documents d
+            JOIN jobs j ON j.document_id = d.id AND j.kind = 'index'
+            WHERE d.collection_id = %s AND d.content_hash = %s
+              AND d.status IN ('queued', 'processing', 'ready')
+            ORDER BY j.created_at DESC
+            LIMIT 1
+            """,
+            (collection_id, content_hash),
+        )
+        row = cur.fetchone()
+    if row is None:
+        return None
+    return ExistingDocument(document_id=str(row[0]), job_id=str(row[1]), filename=row[2])
 
 
 def insert_queued(
@@ -124,7 +159,5 @@ def record_failure(conn: psycopg.Connection, job_id: str, document_id: str) -> N
 def record_success(conn: psycopg.Connection, job_id: str, document_id: str, pages: int) -> None:
     """Store the page count and mark the job and document as finished."""
     with conn.transaction(), conn.cursor() as cur:
-        cur.execute(
-            "UPDATE documents SET page_count = %s WHERE id = %s", (pages, document_id)
-        )
+        cur.execute("UPDATE documents SET page_count = %s WHERE id = %s", (pages, document_id))
     set_status(conn, job_id, document_id, "succeeded")

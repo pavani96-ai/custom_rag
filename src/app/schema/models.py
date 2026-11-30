@@ -58,12 +58,15 @@ class IngestIn(BaseModel):
 
 
 class IngestOut(BaseModel):
-    """The queued document and the job that tracks its progress."""
+    """The queued document and the job that tracks its progress.
+
+    "duplicate" means this collection already indexes the same bytes; the IDs are the existing ones.
+    """
 
     document_id: UUID
     job_id: UUID
     filename: str
-    status: str
+    status: Literal["queued", "duplicate"]
 
 
 class SearchIn(BaseModel):

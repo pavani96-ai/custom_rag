@@ -44,9 +44,10 @@ def resolve_request_id(header_value: str | None) -> str:
 
 def _is_safe_request_id(value: str) -> bool:
     """Return True when the ID is short enough and contains only safe characters."""
-    return len(value) <= settings.request_id_max_length and re.fullmatch(
-        settings.request_id_pattern, value
-    ) is not None
+    return (
+        len(value) <= settings.request_id_max_length
+        and re.fullmatch(settings.request_id_pattern, value) is not None
+    )
 
 
 @app.middleware("http")

@@ -11,13 +11,13 @@ from contextlib import closing
 from uuid import UUID, uuid4
 
 import psycopg
+import structlog
 from fastapi import HTTPException
 from google.auth.exceptions import GoogleAuthError
 from google.genai import errors
 from httpx import RequestError
 from llama_index.core import VectorStoreIndex
 from llama_index.core.base.llms.types import ChatResponse
-from llama_index.core.vector_stores import MetadataFilters
 from llama_index.llms.google_genai import GoogleGenAI
 from opensearchpy import OpenSearch, OpenSearchException
 from pydantic import ValidationError
@@ -25,10 +25,10 @@ from pydantic import ValidationError
 from app.config.settings import Settings
 from app.db.collections import ready_document_ids
 from app.db.conversations import (
+    all_messages,
     collection_prompt_settings,
     conversation_title,
     create_conversation,
-    load_history,
     save_turn,
 )
 from app.exception_handling.exceptions import EmbeddingError, RerankError
@@ -42,6 +42,12 @@ from app.rag.chat import (
 )
 from app.rag.embedder import Embedder
 from app.rag.llm import JinaLlamaEmbedding, build_llm, make_messages
+from app.rag.memory import (
+    PostgresChatStore,
+    record_turn,
+    seed_memory,
+    split_memory,
+)
 from app.rag.prompts import (
     INSUFFICIENT_EVIDENCE,
     STREAM_INSTRUCTION,
@@ -49,7 +55,6 @@ from app.rag.prompts import (
     with_style,
 )
 from app.rag.retrieval import (
-    build_search_filters,
     fused_search,
     rerank_passages,
     to_passage,
@@ -63,6 +68,8 @@ from app.schema.models import (
     Passage,
     SearchIn,
 )
+
+logger = structlog.stdlib.get_logger(__name__)
 
 GENERATION_UNAVAILABLE = "Gemini generation is unavailable."
 SEARCH_UNAVAILABLE = "Search service unavailable."
@@ -93,9 +100,8 @@ def search_passages(
     document_ids = ready_document_ids(conn, collection_id)
     if not document_ids:
         return []
-    filters = build_search_filters(str(collection_id), document_ids)
     try:
-        return _run_search(filters, body, embedder, settings)
+        return _run_search(str(collection_id), document_ids, body, embedder, settings)
     except EmbeddingError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except OpenSearchException as exc:
@@ -103,16 +109,22 @@ def search_passages(
 
 
 def _run_search(
-    filters: MetadataFilters, body: SearchIn, embedder: Embedder, settings: Settings
+    collection_id: str,
+    document_ids: list[str],
+    body: SearchIn,
+    embedder: Embedder,
+    settings: Settings,
 ) -> list[Passage]:
-    """Open the search client, query the chunk index through LlamaIndex, and return passages."""
+    """Open the search client, run the vector and BM25 branches, and return fused passages."""
     with closing(OpenSearch(hosts=[settings.opensearch_url], timeout=30)) as client:
         store = build_vector_store(client, embedder.dimension, settings)
         index = VectorStoreIndex.from_vector_store(
             store,
             embed_model=JinaLlamaEmbedding(embedder, embedder, settings.embed_batch_size),
         )
-        matches = fused_search(index, filters, body.top_k, body.query, settings)
+        matches = fused_search(
+            index, client, collection_id, document_ids, body.top_k, body.query, settings
+        )
     return [to_passage(match) for match in matches]
 
 
@@ -122,10 +134,17 @@ def rerank_sources(
     """Rerank passages for citation. Empty input gives no sources. 503 when reranking fails."""
     if not passages:
         return []
+    candidate_ids = [str(passage.chunk_id) for passage in passages]
     try:
-        return rerank_passages(passages, query, top_n, settings)
+        ranked = rerank_passages(passages, query, top_n, settings)
     except RerankError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
+    logger.info(
+        "rerank_candidates",
+        candidate_chunk_ids=candidate_ids,
+        reranked_chunk_ids=[str(source.passage.chunk_id) for source in ranked],
+    )
+    return ranked
 
 
 def generate_answer(
@@ -167,12 +186,14 @@ def _call_structured_llm(
 
 def _question_payload(question: str, sources: list[CitedPassage]) -> str:
     """Serialize the question and numbered passages as the model's user message."""
-    return json.dumps({
-        "question": question,
-        "passages": [
-            {"source_id": source.source_id, "text": source.passage.text} for source in sources
-        ],
-    })
+    return json.dumps(
+        {
+            "question": question,
+            "passages": [
+                {"source_id": source.source_id, "text": source.passage.text} for source in sources
+            ],
+        }
+    )
 
 
 def answer_from_generated(
@@ -257,14 +278,30 @@ def answer_deltas(
 def persist_turn(
     settings: Settings, conversation_id: UUID, question: str, answer: str, citations: list[dict]
 ) -> str:
-    """Save one completed turn on its own connection, since the request connection is closed."""
+    """Save one completed turn, then update conversation memory. A memory failure is logged."""
     with psycopg.connect(settings.database_url, autocommit=True) as conn:
-        return save_turn(
+        message_id = save_turn(
             conn,
             conversation_id=conversation_id,
             question=question,
             answer=answer,
             citations=citations,
+        )
+    _record_memory_safely(settings, conversation_id, question, answer)
+    return message_id
+
+
+def _record_memory_safely(
+    settings: Settings, conversation_id: UUID, question: str, answer: str
+) -> None:
+    """Update the conversation's memory. A failure clears it, so the next read reseeds it."""
+    try:
+        record_turn(settings, conversation_id, question, answer)
+    except (psycopg.Error, errors.APIError, GoogleAuthError, RequestError, HTTPException) as caught:
+        logger.warning(
+            "conversation_memory_failed",
+            conversation_id=str(conversation_id),
+            error_type=type(caught).__name__,
         )
 
 
@@ -326,14 +363,24 @@ def _open_turn(
     collection_id: UUID,
     workspace_id: str,
     settings: Settings,
-) -> tuple[UUID, list[dict]]:
-    """Return the turn's conversation ID and its earlier messages. A new conversation has none."""
-    conversation_id = resolve_conversation(
-        conn, body, collection_id, workspace_id, settings.dev_user_id
-    )
+    user_id: UUID,
+) -> tuple[UUID, list[dict], str]:
+    """Return the turn's conversation ID, recent history, and summary from conversation memory.
+
+    A new conversation has no earlier messages and no summary. A missing working copy is
+    reseeded from the committed transcript first.
+    """
+    conversation_id = resolve_conversation(conn, body, collection_id, workspace_id, user_id)
     if body.conversation_id is None:
-        return conversation_id, []
-    return conversation_id, load_history(conn, conversation_id)
+        return conversation_id, [], ""
+    store = PostgresChatStore(database_url=settings.database_url)
+    key = str(conversation_id)
+    if not store.get_messages(key):
+        rows = all_messages(conn, conversation_id)
+        if rows:
+            seed_memory(settings, conversation_id, rows)
+    summary, history = split_memory(store.get_messages(key))
+    return conversation_id, history, summary
 
 
 def chat_events(
@@ -343,9 +390,12 @@ def chat_events(
     workspace_id: str,
     body: ChatIn,
     settings: Settings,
+    user_id: UUID,
 ) -> Iterator[str]:
     """Prepare one chat turn (conversation, history, retrieval, model) and return its events."""
-    conversation_id, history = _open_turn(conn, body, collection_id, workspace_id, settings)
+    conversation_id, history, summary = _open_turn(
+        conn, body, collection_id, workspace_id, settings, user_id
+    )
     sources = retrieve_for_question(conn, embedder, collection_id, body.query, settings)
     return turn_events(
         llm=build_llm(settings) if sources else None,
@@ -353,11 +403,9 @@ def chat_events(
         settings=settings,
         conversation_id=conversation_id,
         question=body.query,
-        contents=build_contents(body.query, history, sources),
+        contents=build_contents(body.query, history, sources, summary),
         sources=sources,
     )
-
-
 
 
 def _turn_instruction(conn: psycopg.Connection, collection_id: UUID) -> str:

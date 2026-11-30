@@ -128,25 +128,6 @@ services:
     ports:
       - "127.0.0.1:3000:3000"
 
-  pgadmin:
-    image: dpage/pgadmin4:latest
-    environment:
-      PGADMIN_DEFAULT_EMAIL: ${PGADMIN_DEFAULT_EMAIL:?Set PGADMIN_DEFAULT_EMAIL in .env}
-      PGADMIN_DEFAULT_PASSWORD: ${PGADMIN_DEFAULT_PASSWORD:?Set PGADMIN_DEFAULT_PASSWORD in .env}
-    ports:
-      - "127.0.0.1:5050:80"
-    depends_on:
-      postgres:
-        condition: service_healthy
-
-  redisinsight:
-    image: redislabs/redisinsight:latest
-    ports:
-      - "127.0.0.1:5540:5540"
-    depends_on:
-      redis:
-        condition: service_healthy
-
 volumes:
   postgres-data:
   opensearch-data:

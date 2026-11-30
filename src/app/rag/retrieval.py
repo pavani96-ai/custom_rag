@@ -1,17 +1,19 @@
-"""Retrieval steps: scoped vector and keyword branches on the chunk index, fusion, reranking."""
+"""Retrieval steps: scoped vector and BM25 branches on the chunk index, fusion, reranking."""
 
 import requests
 from llama_index.core import VectorStoreIndex
-from llama_index.core.llms import MockLLM
-from llama_index.core.retrievers import QueryFusionRetriever
 from llama_index.core.schema import NodeWithScore, TextNode
 from llama_index.core.vector_stores import FilterOperator, MetadataFilter, MetadataFilters
-from llama_index.core.vector_stores.types import VectorStoreQueryMode
 from llama_index.postprocessor.jinaai_rerank import JinaRerank
+from opensearchpy import OpenSearch
 
 from app.config.settings import Settings
 from app.exception_handling.exceptions import RerankError
+from app.rag.keyword import bm25_search
 from app.schema.models import CitedPassage, Passage
+
+# Reciprocal rank fusion constant. 60 is the standard value from the original RRF paper.
+RRF_K = 60  # Used only by reciprocal_rank_fusion, which is kept for comparison.
 
 
 def build_search_filters(collection_id: str, document_ids: list[str]) -> MetadataFilters:
@@ -28,33 +30,73 @@ def build_search_filters(collection_id: str, document_ids: list[str]) -> Metadat
 
 def fused_search(
     index: VectorStoreIndex,
-    filters: MetadataFilters,
+    client: OpenSearch,
+    collection_id: str,
+    document_ids: list[str],
     top_k: int,
     query: str,
     settings: Settings,
 ) -> list[NodeWithScore]:
-    """Run the vector and keyword branches, fuse their scores, and return the top matches."""
-    vector_branch = index.as_retriever(similarity_top_k=top_k, filters=filters)
-    keyword_branch = index.as_retriever(
-        similarity_top_k=top_k,
-        filters=filters,
-        vector_store_query_mode=VectorStoreQueryMode.TEXT_SEARCH,)
-    fusion = QueryFusionRetriever(
-        [vector_branch, keyword_branch],mode="relative_score",
-        retriever_weights=_fusion_weights(settings),
-        similarity_top_k=top_k,
-        num_queries=1,
-        # Passing None would make LlamaIndex use its global default LLM (OpenAI, needs a key).
-        # MockLLM is never called: with num_queries=1 the retriever skips query generation.
-        llm=MockLLM(),
-        use_async=False,
-    )
-    return fusion.retrieve(query)
+    """Run the vector and BM25 branches, merge them by weight, and return the top matches."""
+    filters = build_search_filters(collection_id, document_ids)
+    vector_matches = index.as_retriever(similarity_top_k=top_k, filters=filters).retrieve(query)
+    keyword_matches = bm25_search(client, query, collection_id, document_ids, top_k, settings)
+    weights = [settings.retrieval_vector_weight, settings.retrieval_keyword_weight]
+    return weighted_fusion([vector_matches, keyword_matches], weights, top_k)
 
 
-def _fusion_weights(settings: Settings) -> list[float]:
-    """Return the vector and keyword weights, in the order the fusion retriever expects."""
-    return [settings.retrieval_vector_weight, settings.retrieval_keyword_weight]
+def weighted_fusion(
+    branches: list[list[NodeWithScore]], weights: list[float], top_k: int
+) -> list[NodeWithScore]:
+    """Merge branches with weights after rescaling each branch's scores to 0..1.
+
+    Each branch is min-max rescaled, as LlamaIndex's relative_score mode does. A branch whose
+    scores are all equal counts as 1.0 for every node. A node missing from a branch gets 0
+    from that branch. The weights are the only tuning knobs.
+    """
+    fused_scores: dict[str, float] = {}
+    first_copy: dict[str, NodeWithScore] = {}
+    for branch, weight in zip(branches, weights, strict=True):
+        scaled_scores = _rescale([match.get_score() for match in branch])
+        for match, scaled in zip(branch, scaled_scores, strict=True):
+            node_id = match.node.node_id
+            fused_scores[node_id] = fused_scores.get(node_id, 0.0) + weight * scaled
+            first_copy.setdefault(node_id, match)
+    ordered_ids = sorted(fused_scores, key=lambda node_id: fused_scores[node_id], reverse=True)
+    return [
+        NodeWithScore(node=first_copy[node_id].node, score=fused_scores[node_id])
+        for node_id in ordered_ids[:top_k]
+    ]
+
+
+def _rescale(scores: list[float]) -> list[float]:
+    """Min-max rescale scores to 0..1. Equal scores all become 1.0."""
+    if not scores:
+        return []
+    low, high = min(scores), max(scores)
+    if high == low:
+        return [1.0 for _ in scores]
+    return [(score - low) / (high - low) for score in scores]
+
+
+def reciprocal_rank_fusion(branches: list[list[NodeWithScore]], top_k: int) -> list[NodeWithScore]:
+    """Score each node by the sum of 1 / (RRF_K + rank) across branches, then keep the top_k.
+
+    Ranks are positions in each branch, so the branches' raw scores never need to be comparable.
+    A node found by several branches keeps the first copy seen.
+    """
+    fused_scores: dict[str, float] = {}
+    first_copy: dict[str, NodeWithScore] = {}
+    for branch in branches:
+        for rank, match in enumerate(branch, start=1):
+            node_id = match.node.node_id
+            fused_scores[node_id] = fused_scores.get(node_id, 0.0) + 1.0 / (RRF_K + rank)
+            first_copy.setdefault(node_id, match)
+    ordered_ids = sorted(fused_scores, key=lambda node_id: fused_scores[node_id], reverse=True)
+    return [
+        NodeWithScore(node=first_copy[node_id].node, score=fused_scores[node_id])
+        for node_id in ordered_ids[:top_k]
+    ]
 
 
 def to_passage(match: NodeWithScore) -> Passage:

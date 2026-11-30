@@ -4,6 +4,7 @@ Handlers check the request, then call the pipelines in this package. Business st
 answer_pipeline.py and upload_pipeline.py, and data access lives in app/db/.
 """
 
+import mimetypes
 from collections.abc import Iterator
 from uuid import UUID
 
@@ -18,9 +19,10 @@ from app.api.answer_pipeline import (
     rerank_sources,
     search_passages,
 )
-from app.api.upload_pipeline import process_upload, queue_one
+from app.api.auth import authorize_collection, authorize_workspace_write, current_user_id
+from app.api.upload_pipeline import check_batch_size, process_upload, queue_one
 from app.config.settings import Settings, get_settings
-from app.db.collections import collection_exists, collection_workspace, insert_collection
+from app.db.collections import insert_collection
 from app.db.connection import get_db
 from app.db.conversations import (
     conversation_messages,
@@ -56,9 +58,13 @@ router = APIRouter()
     "/workspaces/{workspace_id}/collections", status_code=201, response_model=CollectionOut
 )
 def create_collection(
-    workspace_id: UUID, body: CollectionIn, conn: psycopg.Connection = Depends(get_db)
+    workspace_id: UUID,
+    body: CollectionIn,
+    conn: psycopg.Connection = Depends(get_db),
+    user_id: UUID = Depends(current_user_id),
 ) -> dict:
-    """Create a collection in the workspace."""
+    """Create a collection in the workspace. Owners and editors only."""
+    authorize_workspace_write(conn, workspace_id, user_id)
     return insert_collection(conn, workspace_id, body)
 
 
@@ -69,13 +75,11 @@ async def upload_files(
     conn: psycopg.Connection = Depends(get_db),
     storage: ObjectStorage = Depends(get_storage),
     settings: Settings = Depends(get_settings),
+    user_id: UUID = Depends(current_user_id),
 ) -> list[UploadResult]:
     """Store each uploaded PDF and report the outcome per file. Nothing is indexed here."""
-    if not collection_exists(conn, collection_id):
-        return [
-            UploadResult(filename=f.filename or "", status="failed", error="Unknown collection.")
-            for f in files
-        ]
+    authorize_collection(conn, collection_id, user_id, write=True)
+    check_batch_size(files, settings)
     return [await process_upload(storage, collection_id, upload, settings) for upload in files]
 
 
@@ -90,12 +94,11 @@ def ingest_documents(
     conn: psycopg.Connection = Depends(get_db),
     storage: ObjectStorage = Depends(get_storage),
     settings: Settings = Depends(get_settings),
+    user_id: UUID = Depends(current_user_id),
 ) -> list[IngestOut]:
     """Queue indexing for stored originals. Each file must already be in storage."""
     _check_batch_size(body, settings)
-    if not collection_exists(conn, collection_id):
-        raise HTTPException(status_code=404, detail="Unknown collection.")
-    workspace_id = collection_workspace(conn, collection_id)
+    workspace_id = authorize_collection(conn, collection_id, user_id, write=True)
     return [queue_one(conn, storage, collection_id, workspace_id, item) for item in body.documents]
 
 
@@ -115,10 +118,10 @@ def search_collection(
     conn: psycopg.Connection = Depends(get_db),
     embedder: Embedder = Depends(get_embedder),
     settings: Settings = Depends(get_settings),
+    user_id: UUID = Depends(current_user_id),
 ) -> list[Passage]:
     """Rank passages from ready documents in the collection using semantic and keyword search."""
-    if not collection_exists(conn, collection_id):
-        raise HTTPException(status_code=404, detail="Unknown collection.")
+    authorize_collection(conn, collection_id, user_id)
     return search_passages(conn, collection_id, body, embedder, settings)
 
 
@@ -132,10 +135,12 @@ def ask_collection(
     embedder: Embedder = Depends(get_embedder),
     include_contexts: bool = False,
     settings: Settings = Depends(get_settings),
+    user_id: UUID = Depends(current_user_id),
 ) -> Answer:
     """Answer one question and identify the retrieved passages that support it."""
+    authorize_collection(conn, collection_id, user_id)
     candidates = body.model_copy(update={"top_k": 20})
-    passages = search_collection(collection_id, candidates, conn, embedder, settings)
+    passages = search_collection(collection_id, candidates, conn, embedder, settings, user_id)
     if not passages:
         return Answer(
             answer=INSUFFICIENT_EVIDENCE,
@@ -154,13 +159,12 @@ def chat_stream(
     conn: psycopg.Connection = Depends(get_db),
     embedder: Embedder = Depends(get_embedder),
     settings: Settings = Depends(get_settings),
+    user_id: UUID = Depends(current_user_id),
 ) -> StreamingResponse:
     """Answer a question in a conversation, streaming text deltas as server-sent events."""
-    if not collection_exists(conn, collection_id):
-        raise HTTPException(status_code=404, detail="Unknown collection.")
-    workspace_id = collection_workspace(conn, collection_id)
+    workspace_id = authorize_collection(conn, collection_id, user_id)
     events: Iterator[str] = chat_events(
-        conn, embedder, collection_id, workspace_id, body, settings
+        conn, embedder, collection_id, workspace_id, body, settings, user_id
     )
     return StreamingResponse(
         events, media_type="text/event-stream", headers={"cache-control": "no-cache"}
@@ -171,12 +175,11 @@ def chat_stream(
 def list_collection_conversations(
     collection_id: UUID,
     conn: psycopg.Connection = Depends(get_db),
-    settings: Settings = Depends(get_settings),
+    user_id: UUID = Depends(current_user_id),
 ) -> list[dict]:
-    """List the dev user's conversations in the collection, newest first."""
-    if not collection_exists(conn, collection_id):
-        raise HTTPException(status_code=404, detail="Unknown collection.")
-    return list_conversations(conn, collection_id, settings.dev_user_id)
+    """List the signed-in user's conversations in the collection, newest first."""
+    authorize_collection(conn, collection_id, user_id)
+    return list_conversations(conn, collection_id, user_id)
 
 
 @router.get(
@@ -187,10 +190,11 @@ def get_collection_conversation(
     collection_id: UUID,
     conversation_id: UUID,
     conn: psycopg.Connection = Depends(get_db),
-    settings: Settings = Depends(get_settings),
+    user_id: UUID = Depends(current_user_id),
 ) -> dict:
     """Return one conversation with its messages and their citations."""
-    title = conversation_title(conn, conversation_id, collection_id, settings.dev_user_id)
+    authorize_collection(conn, collection_id, user_id)
+    title = conversation_title(conn, conversation_id, collection_id, user_id)
     if title is None:
         raise HTTPException(status_code=404, detail="Unknown conversation.")
     messages = [
@@ -200,14 +204,27 @@ def get_collection_conversation(
     return {"id": conversation_id, "title": title, "messages": messages}
 
 
+def original_response(key: str, data: bytes) -> Response:
+    """Build the response for a stored original. Only PDFs open inline; other types download."""
+    media_type = mimetypes.guess_type(key)[0] or "application/octet-stream"
+    disposition = "inline" if key.endswith(".pdf") else "attachment"
+    return Response(
+        content=data,
+        media_type=media_type,
+        headers={"content-disposition": disposition, "x-content-type-options": "nosniff"},
+    )
+
+
 @router.get("/collections/{collection_id}/documents/{document_id}/original")
 def document_original(
     collection_id: UUID,
     document_id: UUID,
     conn: psycopg.Connection = Depends(get_db),
     storage: ObjectStorage = Depends(get_storage),
+    user_id: UUID = Depends(current_user_id),
 ) -> Response:
-    """Return the stored original PDF so the source viewer can open a cited page."""
+    """Return the stored original so the source viewer can open it."""
+    authorize_collection(conn, collection_id, user_id)
     key = document_storage_key(conn, collection_id, document_id)
     if key is None:
         raise HTTPException(status_code=404, detail="Unknown document.")
@@ -215,16 +232,18 @@ def document_original(
         data = storage.load(key)
     except StorageError as exc:
         raise HTTPException(status_code=404, detail="Original file is not available.") from exc
-    return Response(
-        content=data,
-        media_type="application/pdf",
-        headers={"content-disposition": "inline", "x-content-type-options": "nosniff"},
-    )
+    return original_response(key, data)
 
 
 @router.get("/collections/{collection_id}/jobs/{job_id}", response_model=JobOut)
-def get_job(collection_id: UUID, job_id: UUID, conn: psycopg.Connection = Depends(get_db)) -> dict:
+def get_job(
+    collection_id: UUID,
+    job_id: UUID,
+    conn: psycopg.Connection = Depends(get_db),
+    user_id: UUID = Depends(current_user_id),
+) -> dict:
     """Return the status of one ingest job in the collection, for the upload page to poll."""
+    authorize_collection(conn, collection_id, user_id)
     status_row = job_status(conn, collection_id, job_id)
     if status_row is None:
         raise HTTPException(status_code=404, detail="Unknown job.")

@@ -37,6 +37,4 @@ def use_json_logging(**_kwargs: Any) -> None:
 def bind_job_context(task_id: str | None = None, task: Any = None, **_kwargs: Any) -> None:
     """Attach the job ID and task name to every log line from this task."""
     structlog.contextvars.clear_contextvars()
-    structlog.contextvars.bind_contextvars(
-        job_id=task_id, task_name=getattr(task, "name", None)
-    )
+    structlog.contextvars.bind_contextvars(job_id=task_id, task_name=getattr(task, "name", None))

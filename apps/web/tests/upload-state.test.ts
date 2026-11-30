@@ -12,6 +12,7 @@ import {
   isFinished,
   markIngestFailed,
   markQueued,
+  mergeFiles,
   pendingRows,
 } from "../lib/upload-state";
 
@@ -45,6 +46,18 @@ test("queued files record document and job IDs", () => {
   assert.equal(rows[0].state, "queued");
   assert.equal(rows[0].documentId, "doc-1");
   assert.equal(rows[0].jobId, "job-1");
+});
+
+test("a duplicate upload says it is already indexed and keeps the existing job", () => {
+  const rows = markQueued(pendingRows(["a.pdf"]), 0, {
+    document_id: "doc-1",
+    job_id: "job-1",
+    filename: "a.pdf",
+    status: "duplicate",
+  });
+  assert.equal(rows[0].state, "queued");
+  assert.equal(rows[0].jobId, "job-1");
+  assert.equal(rows[0].message, "Same content as a.pdf, already indexed in this collection.");
 });
 
 test("an ingest failure changes only its own row and does not mutate the input", () => {
@@ -82,4 +95,15 @@ test("a failed job shows its safe error message", () => {
   });
   assert.equal(rows[0].state, "failed");
   assert.equal(rows[0].message, "Could not read the PDF.");
+});
+
+test("picking more files keeps the earlier picks and skips exact repeats", () => {
+  const fake = (name: string) => ({ name, size: 10, lastModified: 1 }) as File;
+  const first = mergeFiles([], [fake("a.pdf")]);
+  const second = mergeFiles(first, [fake("a.pdf"), fake("b.pdf")]);
+  assert.deepEqual(
+    second.map((file) => file.name),
+    ["a.pdf", "b.pdf"],
+  );
+  assert.equal(first.length, 1);
 });

@@ -14,6 +14,9 @@ def test_migrations_are_ordered_and_named() -> None:
         "0001_core_schema.sql",
         "0002_seed_dev_fixture.sql",
         "0003_document_pages.sql",
+        "0004_conversation_summary.sql",
+        "0005_conversation_memory.sql",
+        "0006_unique_active_document_hash.sql",
     ]
 
 

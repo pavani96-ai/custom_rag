@@ -1,0 +1,123 @@
+%PDF-1.4
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [4 0 R 6 0 R] /Count 2 >>
+endobj
+3 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>
+endobj
+4 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 5 0 R /Resources << /Font << /F1 3 0 R >> >> >>
+endobj
+5 0 obj
+<< /Length 2384 >>
+stream
+BT
+/F1 11 Tf
+14 TL
+50 740 Td
+(Deep Learning Notes) Tj T*
+() Tj T*
+() Tj T*
+(WHAT IS DEEP LEARNING?) Tj T*
+(Deep learning is a branch of machine learning that uses neural networks with many layers to) Tj T*
+(learn patterns from data. Each layer turns its input into a new representation, and the final) Tj T*
+(layer produces the prediction.) Tj T*
+() Tj T*
+(A neural network is built from neurons. A neuron multiplies each input by a weight, adds a) Tj T*
+(bias, and passes the sum through an activation function. Its output becomes an input to the) Tj T*
+(neurons of the next layer.) Tj T*
+() Tj T*
+(Training adjusts the weights so that predictions match labelled examples. The most common) Tj T*
+(method is gradient descent, which moves each weight a small step in the direction that lowers) Tj T*
+(the loss.) Tj T*
+() Tj T*
+() Tj T*
+(HOW INFORMATION PASSES BETWEEN NEURONS) Tj T*
+(In a fully connected layer, every neuron receives the outputs of every neuron in the previous) Tj T*
+(layer. Information flows from the input layer to the output layer; this step is called the) Tj T*
+(forward pass.) Tj T*
+() Tj T*
+(Activation functions such as ReLU, defined as max\(0, x\), add non-linearity. Without them,) Tj T*
+(stacked layers would collapse into a single linear transformation.) Tj T*
+() Tj T*
+(Backpropagation computes how much each weight contributed to the error by applying the chain) Tj T*
+(rule backwards through the layers. The weights are then updated using these gradients.) Tj T*
+() Tj T*
+() Tj T*
+(TRAINING AND EVALUATION) Tj T*
+(A loss function measures the gap between a prediction and its target. Cross-entropy is common) Tj T*
+(for classification, and mean squared error is common for regression.) Tj T*
+() Tj T*
+(The data is usually split into training, validation, and test sets. The validation set guides) Tj T*
+(choices such as the learning rate. The test set is used once, at the end.) Tj T*
+() Tj T*
+(Overfitting happens when a model memorises the training examples and performs poorly on new) Tj T*
+(data. Regularisation, dropout, and more training data are common remedies.) Tj T*
+() Tj T*
+() Tj T*
+(TRANSFORMERS AND ATTENTION) Tj T*
+(The transformer architecture, introduced in 2017, replaced recurrence with self-attention. Each) Tj T*
+(token computes a weighted mix of all other tokens, so long-range dependencies are modelled) Tj T*
+(directly.) Tj T*
+ET
+endstream
+endobj
+6 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 7 0 R /Resources << /Font << /F1 3 0 R >> >> >>
+endobj
+7 0 obj
+<< /Length 1341 >>
+stream
+BT
+/F1 11 Tf
+14 TL
+50 740 Td
+() Tj T*
+(Attention uses queries, keys, and values. The score between a query and a key is scaled and) Tj T*
+(passed through softmax to produce the weights applied to the values.) Tj T*
+() Tj T*
+(Positional encodings give the model information about token order, because attention on its own) Tj T*
+(does not depend on order.) Tj T*
+() Tj T*
+() Tj T*
+(EMBEDDINGS AND RETRIEVAL) Tj T*
+(An embedding is a vector of numbers that represents the meaning of a piece of text. Texts with) Tj T*
+(similar meaning have vectors that point in similar directions.) Tj T*
+() Tj T*
+(Retrieval systems compare a query embedding with stored chunk embeddings, usually using cosine) Tj T*
+(similarity, and return the closest chunks.) Tj T*
+() Tj T*
+(Keyword search with BM25 complements embeddings by matching exact terms such as product codes) Tj T*
+(and names, which embeddings can miss.) Tj T*
+() Tj T*
+() Tj T*
+(LIMITATIONS) Tj T*
+(Deep models need large amounts of labelled data and significant compute for training.) Tj T*
+() Tj T*
+(Their predictions are hard to explain, so checking the sources of an answer and evaluating on) Tj T*
+(held-out data remain important.) Tj T*
+() Tj T*
+(Models can reflect biases present in their training data, so outputs should be reviewed before) Tj T*
+(they are relied on.) Tj T*
+() Tj T*
+ET
+endstream
+endobj
+xref
+0 8
+0000000000 65535 f 
+0000000009 00000 n 
+0000000058 00000 n 
+0000000121 00000 n 
+0000000191 00000 n 
+0000000317 00000 n 
+0000002753 00000 n 
+0000002879 00000 n 
+trailer
+<< /Size 8 /Root 1 0 R >>
+startxref
+4272
+%%EOF

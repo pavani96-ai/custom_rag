@@ -34,9 +34,7 @@ def apply_migrations(conn: psycopg.Connection, directory: Path) -> list[str]:
             continue
         with conn.transaction(), conn.cursor() as cur:
             cur.execute(path.read_text(encoding="utf-8"))
-            cur.execute(
-                "INSERT INTO schema_migrations (version) VALUES (%s)", (path.name,)
-            )
+            cur.execute("INSERT INTO schema_migrations (version) VALUES (%s)", (path.name,))
         applied.append(path.name)
     return applied
 

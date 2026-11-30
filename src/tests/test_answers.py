@@ -5,13 +5,22 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 from uuid import uuid4
 
+import pytest
 import requests
 
-from app.api import answer_pipeline
+from app.api import answer_pipeline, auth
 from app.api import routes as answers
 from app.api.routes import Passage, SearchIn
 from app.config.settings import Settings
 from app.schema.models import GeneratedAnswer
+
+
+@pytest.fixture(autouse=True)
+def member_of_collection(monkeypatch):  # type: ignore[no-untyped-def]
+    """Treat the caller as an owner, so handlers called directly skip the database check."""
+    monkeypatch.setattr(
+        auth, "collection_membership", lambda conn, cid, uid: (str(uuid4()), "owner")
+    )
 
 
 class FakeResponse:
@@ -39,7 +48,7 @@ def test_answer_resolves_citation_to_passage(monkeypatch) -> None:
         update={"chunk_id": uuid4(), "text": "An unrelated passage.", "score": 1.0}
     )
 
-    def search(_collection, body, _conn, _embedder, _settings):
+    def search(_collection, body, _conn, _embedder, _settings, _user_id=None):
         assert body.top_k == 20
         return [other, passage, duplicate]
 
@@ -49,10 +58,14 @@ def test_answer_resolves_citation_to_passage(monkeypatch) -> None:
         assert json["documents"] == [other.text, passage.text]
         assert json["model"] == "jina-reranker-v3.5"
         assert json["top_n"] == 5
-        return FakeResponse({"results": [
-            {"index": 1, "relevance_score": 0.98},
-            {"index": 0, "relevance_score": 0.1},
-        ]})
+        return FakeResponse(
+            {
+                "results": [
+                    {"index": 1, "relevance_score": 0.98},
+                    {"index": 0, "relevance_score": 0.1},
+                ]
+            }
+        )
 
     monkeypatch.setattr(answers, "search_collection", search)
     monkeypatch.setattr(requests.Session, "post", rerank)
@@ -70,7 +83,10 @@ def test_answer_resolves_citation_to_passage(monkeypatch) -> None:
     )
 
     result = answers.ask_collection(
-        uuid4(), SearchIn(query="Are internal memos sensitive?"), Mock(), Mock(),
+        uuid4(),
+        SearchIn(query="Are internal memos sensitive?"),
+        Mock(),
+        Mock(),
         include_contexts=True,
         settings=Settings(jina_api_key="test"),
     )
@@ -83,9 +99,7 @@ def test_answer_resolves_citation_to_passage(monkeypatch) -> None:
     messages = client.chat.call_args.args[0]
     assert json.loads(messages[1].content)["passages"][0]["text"] == passage.text
     assert "bulleted list" in messages[0].content
-    assert client.chat.call_args.kwargs["generation_config"]["response_schema"] is (
-        GeneratedAnswer
-    )
+    assert client.chat.call_args.kwargs["generation_config"]["response_schema"] is (GeneratedAnswer)
 
 
 def test_empty_retrieval_skips_gemini(monkeypatch) -> None:

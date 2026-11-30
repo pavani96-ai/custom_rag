@@ -1,7 +1,8 @@
 """Original-file storage for uploads: local folder in local mode, Cloud Storage otherwise."""
 
 import hashlib
-from pathlib import Path
+import re
+from pathlib import Path, PurePosixPath
 from typing import Protocol
 from uuid import UUID
 
@@ -11,26 +12,43 @@ from app.config.settings import Settings, get_settings
 from app.exception_handling.exceptions import OriginalNotStoredError, StorageError
 from app.schema.models import UploadResult
 
+_SUFFIX_PATTERN = re.compile(r"^\.[a-z0-9]{1,10}$")
+
+
+def file_suffix(filename: str) -> str:
+    """Return the lowercase extension with its dot, such as '.docx', or '' if it is unsafe."""
+    suffix = PurePosixPath(filename).suffix.lower()
+    return suffix if _SUFFIX_PATTERN.match(suffix) else ""
+
+
+def allowed_suffixes(settings: Settings) -> set[str]:
+    """Return the accepted extensions with dots, such as {'.pdf', '.docx'}."""
+    names = (part.strip().lower().lstrip(".") for part in settings.allowed_extensions.split(","))
+    return {f".{name}" for name in names if name}
+
 
 def validate_upload(filename: str, data: bytes, settings: Settings) -> str | None:
     """Return an error message for a file that must not be stored, or None if it is valid."""
-    if not filename.lower().endswith(".pdf"):
-        return "Only PDF files are accepted in this milestone."
+    suffix = file_suffix(filename)
+    if suffix not in allowed_suffixes(settings):
+        return f"File type '{suffix or 'none'}' is not accepted."
     if len(data) > settings.max_upload_bytes:
         return f"File is larger than the {settings.max_upload_bytes // (1024 * 1024)} MB limit."
-    if not data.startswith(settings.pdf_magic):
+    if suffix == ".pdf" and not data.startswith(b"%PDF"):
         return "File content is not a PDF."
     return None
 
 
-def original_key(collection_id: UUID, upload_id: str) -> str:
-    """Return the storage key of a PDF original, derived from its SHA-256 upload ID."""
-    return f"collections/{collection_id}/originals/{upload_id}.pdf"
+def original_key(collection_id: UUID, upload_id: str, suffix: str) -> str:
+    """Return the storage key of an original, from its SHA-256 upload ID and file extension."""
+    return f"collections/{collection_id}/originals/{upload_id}{suffix}"
 
 
-def require_original(storage: "ObjectStorage", collection_id: UUID, upload_id: str) -> str:
+def require_original(
+    storage: "ObjectStorage", collection_id: UUID, upload_id: str, filename: str
+) -> str:
     """Return the key of a stored original, or raise OriginalNotStoredError."""
-    key = original_key(collection_id, upload_id)
+    key = original_key(collection_id, upload_id, file_suffix(filename))
     if not storage.exists(key):
         raise OriginalNotStoredError(upload_id)
     return key
@@ -125,7 +143,7 @@ def store_original(
 ) -> UploadResult:
     """Store one validated original under a key derived from its SHA-256 hash."""
     digest = hashlib.sha256(data).hexdigest()
-    key = original_key(collection_id, digest)
+    key = original_key(collection_id, digest, file_suffix(filename))
     try:
         storage.save(key, data)
     except (StorageError, NotImplementedError) as error:

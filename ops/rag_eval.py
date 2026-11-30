@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+from app.rag.providers.embedder import JinaEmbedder
 from google import genai
 from google.genai import types
 from llama_index.core import Settings as LlamaSettings
@@ -39,10 +40,8 @@ from ragas.metrics.collections import (
 )
 
 from app.api.routes import get_gemini_client
-from app.rag.providers.embedder import JinaEmbedder
-from app.rag.pipeline import extract_pages, normalize
 from app.config.settings import Settings, get_settings
-
+from app.rag.pipeline import extract_pages, normalize
 
 # Judge calls write whole questions from long PDF pages, so they need more than the API's 30 s.
 JUDGE_TIMEOUT_MS = 180_000
@@ -123,11 +122,15 @@ def to_samples(generated: list[Any]) -> list[SingleTurnSample]:
         if not is_usable(question, example.reference_answer, seen):
             continue
         seen.add(question.casefold())
-        samples.append(SingleTurnSample(
-            user_input=question,
-            reference=normalize(example.reference_answer),
-            reference_contexts=[normalize(context) for context in example.reference_contexts or []],
-        ))
+        samples.append(
+            SingleTurnSample(
+                user_input=question,
+                reference=normalize(example.reference_answer),
+                reference_contexts=[
+                    normalize(context) for context in example.reference_contexts or []
+                ],
+            )
+        )
     return samples
 
 
@@ -139,7 +142,7 @@ def create_eval_dataset(pdf_path: Path, questions_per_page: int = 2) -> Evaluati
     """
     if questions_per_page < 1:
         raise ValueError("questions_per_page must be positive")
-    pages = extract_pages(pdf_path.read_bytes())
+    pages = extract_pages(pdf_path.read_bytes(), pdf_path.suffix.lower())
     nodes = [TextNode(text=normalize(page)) for page in pages if page.strip()]
     settings = get_settings()
     # Count tokens by characters so LlamaIndex does not download a tokenizer.
@@ -220,9 +223,7 @@ async def evaluate_async(
     return scores
 
 
-def evaluate(
-    dataset: EvaluationDataset, metrics: list[Metric]
-) -> dict[str, list[float | None]]:
+def evaluate(dataset: EvaluationDataset, metrics: list[Metric]) -> dict[str, list[float | None]]:
     """Return per-sample scores for each metric, keyed by metric name."""
     return asyncio.run(evaluate_async(dataset, metrics))
 
