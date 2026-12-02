@@ -12,6 +12,7 @@ x-app-env: &app-env
   REDIS_URL: redis://redis:6379/0
   LOCAL_STORAGE_PATH: /data/storage
   DATABASE_URL: postgresql://rag:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/rag
+  READONLY_DATABASE_URL: postgresql://rag_readonly:${RAG_READONLY_PASSWORD:?Set RAG_READONLY_PASSWORD in .env}@postgres:5432/rag
   OPENSEARCH_URL: http://opensearch:9200
   JINA_API_KEY: ${JINA_API_KEY:-}
   WEB_ORIGINS: ${WEB_ORIGINS:-http://127.0.0.1:3000,http://localhost:3000}
@@ -51,6 +52,7 @@ services:
 
   opensearch:
     image: opensearchproject/opensearch:2.18.0
+    mem_limit: 2g
     environment:
       discovery.type: single-node
       DISABLE_SECURITY_PLUGIN: "true"
@@ -68,6 +70,7 @@ services:
     build: *api-build
     image: rag-api:local
     command: uvicorn app.api.main:app --host 0.0.0.0 --port 8000
+    mem_limit: 1g
     environment: *generation-env
     volumes:
       - ../data/storage:/data/storage
@@ -100,10 +103,24 @@ services:
   worker:
     build: *api-build
     image: rag-api:local
-    command: celery -A app.workers.celery_app worker --loglevel=INFO
-    environment: *app-env
+    # Two child processes at most, and each child is replaced after about 1.5 GB (value in KB),
+    # so memory from large PDFs goes back to the OS. The container cap stops runaway growth.
+    command: >-
+      celery -A app.workers.celery_app worker --loglevel=INFO
+      --concurrency=2 --max-memory-per-child=1500000
+    mem_limit: 3g
+    environment:
+      <<: *app-env
+      GOOGLE_CLOUD_PROJECT: ${GOOGLE_CLOUD_PROJECT:-}
+      DOCUMENT_AI_LOCATION: ${DOCUMENT_AI_LOCATION:-us}
+      DOCUMENT_AI_PROCESSOR_ID: ${DOCUMENT_AI_PROCESSOR_ID:-}
+      GOOGLE_APPLICATION_CREDENTIALS: /secrets/gcp-credentials.json
     volumes:
       - ../data/storage:/data/storage
+      # Keeps Docling and OCR models across container recreations, so they are not downloaded again.
+      - hf-cache:/home/app/.cache/huggingface
+      # Document AI credentials, read-only. DOCUMENT_AI_CREDENTIALS_FILE in .env points at the host file.
+      - ${DOCUMENT_AI_CREDENTIALS_FILE:-./no-credentials.json}:/secrets/gcp-credentials.json:ro
     depends_on:
       redis:
         condition: service_healthy
@@ -131,3 +148,4 @@ services:
 volumes:
   postgres-data:
   opensearch-data:
+  hf-cache:

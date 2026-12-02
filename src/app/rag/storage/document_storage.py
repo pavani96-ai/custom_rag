@@ -27,6 +27,15 @@ def allowed_suffixes(settings: Settings) -> set[str]:
     return {f".{name}" for name in names if name}
 
 
+# Leading bytes that every file of this type starts with. Checked before storing.
+FILE_SIGNATURES: dict[str, tuple[bytes, ...]] = {
+    ".pdf": (b"%PDF",),
+    ".png": (b"\x89PNG\r\n\x1a\n",),
+    ".jpg": (b"\xff\xd8\xff",),
+    ".jpeg": (b"\xff\xd8\xff",),
+}
+
+
 def validate_upload(filename: str, data: bytes, settings: Settings) -> str | None:
     """Return an error message for a file that must not be stored, or None if it is valid."""
     suffix = file_suffix(filename)
@@ -34,8 +43,9 @@ def validate_upload(filename: str, data: bytes, settings: Settings) -> str | Non
         return f"File type '{suffix or 'none'}' is not accepted."
     if len(data) > settings.max_upload_bytes:
         return f"File is larger than the {settings.max_upload_bytes // (1024 * 1024)} MB limit."
-    if suffix == ".pdf" and not data.startswith(b"%PDF"):
-        return "File content is not a PDF."
+    signatures = FILE_SIGNATURES.get(suffix)
+    if signatures and not data.startswith(signatures):
+        return f"File content does not match a {suffix} file."
     return None
 
 

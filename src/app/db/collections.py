@@ -30,6 +30,22 @@ def insert_collection(conn: psycopg.Connection, workspace_id: UUID, body: Collec
     return {"id": row[0], "workspace_id": row[1], "title": row[2]}
 
 
+def list_collections(conn: psycopg.Connection, workspace_id: UUID) -> list[dict]:
+    """Return the workspace's collections, newest first, as id, workspace, and title."""
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT id, workspace_id, title
+            FROM collections
+            WHERE workspace_id = %s
+            ORDER BY created_at DESC
+            """,
+            (workspace_id,),
+        )
+        rows = cur.fetchall()
+    return [{"id": row[0], "workspace_id": row[1], "title": row[2]} for row in rows]
+
+
 def collection_exists(conn: psycopg.Connection, collection_id: UUID) -> bool:
     """Return True when a collection with this id exists."""
     with conn.cursor() as cur:

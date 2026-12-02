@@ -8,7 +8,7 @@ import pytest
 from opensearchpy import NotFoundError
 from pypdf import PdfWriter
 
-from app.config.settings import get_settings
+from app.config.settings import Settings, get_settings
 from app.rag.ingestion import indexing
 from app.rag.storage.document_storage import LocalStorage
 
@@ -46,7 +46,11 @@ def recorded(monkeypatch: pytest.MonkeyPatch) -> dict[str, list]:
     monkeypatch.setattr(
         indexing, "record_success", lambda conn, j, d, pages: calls["success"].append(pages)
     )
-    monkeypatch.setattr(indexing, "record_failure", lambda conn, j, d: calls["failure"].append(d))
+    monkeypatch.setattr(
+        indexing,
+        "record_failure",
+        lambda conn, j, d, message="": calls["failure"].append((d, message)),
+    )
     return calls
 
 
@@ -72,27 +76,28 @@ def run(storage, embedder, search, status="queued"):  # type: ignore[no-untyped-
     )
 
 
-@pytest.mark.parametrize("status", ["queued", "failed", "ready"])
-def test_blank_document_completes_with_zero_chunks(
+@pytest.mark.parametrize("status", ["queued", "failed"])
+def test_document_without_text_is_marked_failed(
     tmp_path: Path, recorded: dict[str, list], status: str
 ) -> None:
-    """A scanned page with no text layer is marked succeeded and writes nothing."""
+    """A file with no text layer fails with a clear message and writes no chunks."""
     storage = LocalStorage(tmp_path)
     storage.save("collections/col-1/originals/abc.pdf", text_pdf())
     embedder = FakeEmbedder()
     search = Mock()
     search.count.side_effect = NotFoundError(404, "index_not_found_exception")
     assert run(storage, embedder, search, status=status) == 0
-    assert recorded["success"] == [1]
+    assert recorded["failure"] == [("doc-1", indexing.NO_TEXT_MESSAGE)]
+    assert recorded["success"] == []
     assert recorded["status"] == ["running"]
-    assert recorded["failure"] == []
+    assert embedder.batches == []
 
 
 def test_missing_original_marks_failure(tmp_path, recorded) -> None:  # type: ignore[no-untyped-def]
     """A missing original is recorded as a failed job, and the error is re-raised."""
     with pytest.raises(Exception):
         run(LocalStorage(tmp_path), FakeEmbedder(), Mock())
-    assert recorded["failure"] == ["doc-1"]
+    assert [doc for doc, _ in recorded["failure"]] == ["doc-1"]
     assert recorded["success"] == []
 
 
@@ -110,3 +115,73 @@ def test_ready_document_reuses_existing_chunks(tmp_path: Path, recorded: dict[st
     assert recorded["status"] == ["succeeded"]
     assert recorded["failure"] == []
     assert embedder.batches == []
+
+
+def ocr_settings() -> Settings:
+    """Return settings with a Document AI processor configured, so OCR is allowed."""
+    return get_settings().model_copy(update={"document_ai_processor_id": "proc-1"})
+
+
+def run_with_settings(storage: LocalStorage, settings: Settings) -> int:
+    """Run one indexing job with the given settings and a mocked OpenSearch client."""
+    search = Mock()
+    search.count.side_effect = NotFoundError(404, "index_not_found_exception")
+    conn = MagicMock()
+    conn.cursor.return_value.__enter__.return_value.fetchone.return_value = ("queued",)
+    job = indexing.IndexJob(
+        job_id="job-1",
+        document_id="doc-1",
+        collection_id="col-1",
+        workspace_id=WORKSPACE,
+        filename="scan.pdf",
+        storage_key="collections/col-1/originals/abc.pdf",
+    )
+    return indexing.index_document(
+        conn=conn,
+        storage=storage,
+        embedder=FakeEmbedder(),
+        search=search,
+        job=job,
+        settings=settings,
+    )
+
+
+def test_pdf_without_docling_text_is_read_with_document_ai(
+    tmp_path: Path, recorded: dict[str, list], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A PDF Docling reads no text from goes to Document AI, once, and is then indexed."""
+    storage = LocalStorage(tmp_path)
+    storage.save("collections/col-1/originals/abc.pdf", text_pdf())
+    ocr_calls: list[int] = []
+    written: list[int] = []
+
+    def fake_ocr(data: bytes, settings: Settings) -> list[str]:
+        """Record the call and return one page of handwritten text."""
+        ocr_calls.append(len(data))
+        return ["handwritten page text"]
+
+    monkeypatch.setattr(indexing, "ocr_pages", fake_ocr)
+    monkeypatch.setattr(
+        indexing, "_write_chunks", lambda emb, srch, chunks, job, cfg: written.append(len(chunks))
+    )
+    monkeypatch.setattr(indexing, "index_tables", lambda **kwargs: None)
+
+    assert run_with_settings(storage, ocr_settings()) == 1
+    assert len(ocr_calls) == 1
+    assert written == [1]
+    assert recorded["failure"] == []
+    assert recorded["success"] == [1]
+
+
+def test_pdf_without_text_skips_document_ai_when_no_processor(
+    tmp_path: Path, recorded: dict[str, list], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without a processor ID, Document AI is never called and the document fails as before."""
+    storage = LocalStorage(tmp_path)
+    storage.save("collections/col-1/originals/abc.pdf", text_pdf())
+    ocr_calls: list[int] = []
+    monkeypatch.setattr(indexing, "ocr_pages", lambda data, cfg: ocr_calls.append(1) or [])
+
+    assert run_with_settings(storage, get_settings()) == 0
+    assert ocr_calls == []
+    assert recorded["failure"] == [("doc-1", indexing.NO_TEXT_MESSAGE)]

@@ -63,6 +63,12 @@ def authorize_collection(
     return workspace_id
 
 
+def authorize_workspace_read(conn: psycopg.Connection, workspace_id: UUID, user_id: UUID) -> None:
+    """Raise 404 when the user is not a member of the workspace. Any role may read."""
+    if workspace_role(conn, workspace_id, user_id) is None:
+        raise HTTPException(status_code=404, detail="Unknown workspace.")
+
+
 def authorize_workspace_write(conn: psycopg.Connection, workspace_id: UUID, user_id: UUID) -> None:
     """Raise 404 when the user is not in the workspace, and 403 when they cannot write to it."""
     role = workspace_role(conn, workspace_id, user_id)

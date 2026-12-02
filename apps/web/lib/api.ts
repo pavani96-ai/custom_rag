@@ -142,6 +142,24 @@ export async function ingestUpload(
   return results[0];
 }
 
+/** A collection as listed for its workspace. */
+export interface CollectionSummary {
+  id: string;
+  workspace_id: string;
+  title: string;
+}
+
+/** List the workspace's collections, newest first. Returns an empty list when the ID is blank. */
+export async function listCollections(
+  base: string,
+  workspaceId: string,
+): Promise<CollectionSummary[]> {
+  if (!workspaceId) {
+    return [];
+  }
+  return requestJson<CollectionSummary[]>(`${base}/workspaces/${workspaceId}/collections`, {});
+}
+
 /** List the user's saved conversations in the collection, newest first. */
 export async function listConversations(
   base: string,

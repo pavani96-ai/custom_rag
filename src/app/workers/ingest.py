@@ -6,7 +6,14 @@ from uuid import UUID
 import psycopg
 from psycopg import errors
 
-from app.db.jobs import ExistingDocument, find_active_document, insert_queued, mark_published
+from app.db.jobs import (
+    ExistingDocument,
+    RetryCandidate,
+    find_active_document,
+    insert_queued,
+    mark_published,
+    reset_for_retry,
+)
 from app.rag.storage.document_storage import ObjectStorage, require_original
 from app.schema.models import IngestItem
 from app.workers.tasks import index_document_task
@@ -48,6 +55,25 @@ def queue_document(
     _send_job(job_id, document_id, collection_id, workspace_id, item.filename, storage_key)
     mark_published(conn, job_id)
     return QueueResult(document_id, job_id, item.filename, "queued")
+
+
+def requeue_document(
+    conn: psycopg.Connection, collection_id: UUID, candidate: RetryCandidate
+) -> QueueResult | None:
+    """Queue a failed or empty document again. Return None when another request got there first."""
+    job_id = reset_for_retry(conn, collection_id, candidate)
+    if job_id is None:
+        return None
+    _send_job(
+        job_id,
+        candidate.document_id,
+        collection_id,
+        candidate.workspace_id,
+        candidate.filename,
+        candidate.storage_key,
+    )
+    mark_published(conn, job_id)
+    return QueueResult(candidate.document_id, job_id, candidate.filename, "queued")
 
 
 def _duplicate(existing: ExistingDocument) -> QueueResult:

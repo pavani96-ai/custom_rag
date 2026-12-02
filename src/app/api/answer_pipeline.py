@@ -417,6 +417,33 @@ def chat_events(
     )
 
 
+def table_chat_events(
+    conn: psycopg.Connection,
+    collection_id: UUID,
+    workspace_id: str,
+    body: ChatIn,
+    settings: Settings,
+    user_id: UUID,
+    answer_text: str,
+) -> Iterator[str]:
+    """Stream a table answer as one chat turn and save it. It has no passage citations.
+
+    The conversation is opened here, before the response starts, because the request's
+    database connection closes once the route returns.
+    """
+    conversation_id, _, _ = _open_turn(conn, body, collection_id, workspace_id, settings, user_id)
+    return _table_turn_events(settings, conversation_id, body.query, answer_text)
+
+
+def _table_turn_events(
+    settings: Settings, conversation_id: UUID, question: str, answer_text: str
+) -> Iterator[str]:
+    """Send the table answer as one delta, then save the turn."""
+    yield sse_frame("conversation", {"conversation_id": str(conversation_id)})
+    yield sse_frame("delta", {"text": answer_text})
+    yield from _finish_turn(settings, conversation_id, question, answer_text, [])
+
+
 def _turn_instruction(conn: psycopg.Connection, collection_id: UUID) -> str:
     """Return the streaming instruction with this collection's answer style added."""
     return with_style(STREAM_INSTRUCTION, collection_prompt_settings(conn, collection_id))

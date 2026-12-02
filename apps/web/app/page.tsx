@@ -5,16 +5,18 @@
  * then queues indexing for each stored file and shows per-file status.
  */
 
-import { type ChangeEvent, type FormEvent, useState } from "react";
+import { type ChangeEvent, type FormEvent, useEffect, useState } from "react";
 
 import {
   apiBase,
   createCollection,
   getJob,
   ingestUpload,
+  listCollections,
   resolveWorkspaceId,
   uploadFiles,
   type CollectionForm,
+  type CollectionSummary,
 } from "../lib/api";
 import {
   applyJobStatus,
@@ -104,6 +106,23 @@ export default function Home() {
   const [error, setError] = useState<string | null>(null);
   const [chatCollectionId, setChatCollectionId] = useState<string | null>(null);
   const [picked, setPicked] = useState<File[]>([]);
+  const [collections, setCollections] = useState<CollectionSummary[]>([]);
+  const [listError, setListError] = useState<string | null>(null);
+
+  /** Load the workspace's collections into the list. A failure shows a message, not a crash. */
+  async function refreshCollections(): Promise<void> {
+    try {
+      const workspaceId = resolveWorkspaceId(process.env.NEXT_PUBLIC_WORKSPACE_ID);
+      setCollections(await listCollections(apiBase(), workspaceId));
+      setListError(null);
+    } catch (caught) {
+      setListError(caught instanceof Error ? caught.message : "Collections could not load.");
+    }
+  }
+
+  useEffect(() => {
+    void refreshCollections();
+  }, []);
 
   /** Add the files from the picker to the list, then clear the picker so it can be used again. */
   function handlePick(event: ChangeEvent<HTMLInputElement>): void {
@@ -136,6 +155,7 @@ export default function Home() {
       const base = apiBase();
       const collection = await createCollection(base, workspaceId, form);
       setChatCollectionId(collection.id);
+      void refreshCollections();
       const uploading = pendingRows(files.map((file) => file.name));
       setRows(uploading.map((row) => ({ ...row, state: "uploading", message: "Uploading." })));
       const results = await uploadFiles(base, collection.id, files);
@@ -152,6 +172,21 @@ export default function Home() {
 
   return (
     <main>
+      <section aria-label="Your collections">
+        <h2>Your collections</h2>
+        {listError ? <p role="alert">{listError}</p> : null}
+        {collections.length === 0 && !listError ? <p>No collections yet.</p> : null}
+        {collections.length > 0 ? (
+          <ul>
+            {collections.map((item) => (
+              <li key={item.id}>
+                <a href={`/chat?collection=${item.id}`}>{item.title}</a>
+              </li>
+            ))}
+          </ul>
+        ) : null}
+      </section>
+
       <h1>New collection</h1>
       <form onSubmit={handleSubmit}>
         <label>

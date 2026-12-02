@@ -38,6 +38,8 @@ At the end of each session, add a dated entry to CHANGELOG.md. Move entries that
 ## Conventions
 
 - SQL is backend-generated, parameterized, and read-only.
+- Temporary exception (2026-12-02, project owner's decision): table questions run model-written pandas code in-process through LlamaIndex `PandasQueryEngine` (`src/app/rag/structured/query.py`). It reads through `rag_readonly`. Code runs with no time limit off the main thread, because the signal-based limit fails on FastAPI worker threads. This is a quick patch for testing, not production-ready. Replace it with a structured query spec and backend-generated, parameterized, read-only SQL before production.
+- Chat turns and `/ask` both try the table route first, then fall back to documents when the table path fails.
 - Printed scans: Docling with RapidOCR. Marked handwriting: Document AI.
 - Keep operational IDs and upload time out of model and embedding text.
 - Count provider calls in tests to verify cache reuse.

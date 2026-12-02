@@ -27,6 +27,8 @@ class Settings(BaseSettings):
     log_level: str = Field("INFO", validation_alias="LOG_LEVEL")
     redis_url: str = Field("redis://localhost:6379/0", validation_alias="REDIS_URL")
     database_url: str = Field("", validation_alias="DATABASE_URL")
+    # Read-only role used to run dataset queries. Migration 0007 creates rag_readonly (NOLOGIN).
+    readonly_database_url: str = Field("", validation_alias="READONLY_DATABASE_URL")
     opensearch_url: str = Field("http://localhost:9200", validation_alias="OPENSEARCH_URL")
     # Comma-separated browser origins allowed to call the API (CORS).
     web_origins: str = Field(
@@ -49,6 +51,9 @@ class Settings(BaseSettings):
     local_storage_path: str = Field("data/storage", validation_alias="LOCAL_STORAGE_PATH")
     google_cloud_project: str = Field("", validation_alias="GOOGLE_CLOUD_PROJECT")
     google_cloud_location: str = Field("global", validation_alias="GOOGLE_CLOUD_LOCATION")
+    # Document AI OCR reads PDFs that Docling finds no text in. An empty processor ID turns it off.
+    document_ai_location: str = Field("us", validation_alias="DOCUMENT_AI_LOCATION")
+    document_ai_processor_id: str = Field("", validation_alias="DOCUMENT_AI_PROCESSOR_ID")
 
     # ---------------------------------------------------------------------------------------
     # Upload rules: size limit and the comma-separated file extensions accepted for indexing
@@ -57,11 +62,14 @@ class Settings(BaseSettings):
     # Total size of all files in one upload request. Over the limit, nothing in the batch is stored.
     max_batch_bytes: int = Field(100 * 1024 * 1024, validation_alias="MAX_BATCH_BYTES")
     allowed_extensions: str = Field(
-        "pdf,docx,pptx,xlsx,xls,csv,txt,md,epub,json,html",
+        "pdf,docx,pptx,xlsx,xls,csv,txt,md,epub,json,html,png,jpg,jpeg",
         validation_alias="ALLOWED_EXTENSIONS",
     )
     # Most originals one ingest request may queue at once.
     max_batch_files: int = Field(50, validation_alias="MAX_BATCH_FILES")
+    # Structured sheets over these limits fail the import instead of being cut short.
+    max_dataset_rows: int = Field(200_000, validation_alias="MAX_DATASET_ROWS")
+    max_dataset_columns: int = Field(200, validation_alias="MAX_DATASET_COLUMNS")
 
     # ---------------------------------------------------------------------------------------
     # Request IDs: longest accepted length and the characters a client ID may use
@@ -115,6 +123,10 @@ class Settings(BaseSettings):
     gemini_api_key: SecretStr = Field(SecretStr(""), validation_alias="GEMINI_API_KEY")
     # RAG query engine: the model that writes answers in /collections/{id}/ask.
     gemini_model: str = Field("gemini-3.5-flash", validation_alias="GEMINI_MODEL")
+    # Small, cheap model that routes each question to documents, a table, or both.
+    gemini_router_model: str = Field(
+        "gemini-3.5-flash-lite", validation_alias="GEMINI_ROUTER_MODEL"
+    )
     # Small, cheap model for conversation summaries. Summaries never need the answer model.
     gemini_summary_model: str = Field(
         "gemini-3.5-flash-lite", validation_alias="GEMINI_SUMMARY_MODEL"

@@ -94,6 +94,8 @@ def test_docling_suffixes_are_case_insensitive() -> None:
     """Layout-rich types route to Docling; plain text stays on the simple reader."""
     assert is_docling_suffix(".PDF")
     assert is_docling_suffix(".docx")
+    assert is_docling_suffix(".png")
+    assert is_docling_suffix(".JPG")
     assert is_docling_suffix(".CSV")
     assert is_docling_suffix(".xls")
     assert is_docling_suffix(".md")

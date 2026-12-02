@@ -4,20 +4,25 @@ Routes call these functions after they check the collection. A missing original 
 HTTPException 409 here; a later step can turn that into a domain error that routes map.
 """
 
+from contextlib import closing
 from uuid import UUID
 
 import psycopg
 from fastapi import HTTPException, UploadFile
+from opensearchpy import OpenSearch
+from psycopg import errors
 
 from app.config.settings import Settings
+from app.db.jobs import RetryCandidate, find_retry_candidate
 from app.exception_handling.exceptions import OriginalNotStoredError
 from app.rag.storage.document_storage import (
     ObjectStorage,
     store_original,
     validate_upload,
 )
+from app.rag.storage.vectorstore import count_chunks
 from app.schema.models import IngestItem, IngestOut, UploadResult
-from app.workers.ingest import queue_document
+from app.workers.ingest import QueueResult, queue_document, requeue_document
 
 
 async def process_upload(
@@ -65,3 +70,44 @@ def queue_one(
         detail = f"Original not stored: {item.filename}"
         raise HTTPException(status_code=409, detail=detail) from exc
     return accepted_response(result.document_id, result.job_id, result.filename, result.status)
+
+
+def retry_one(
+    conn: psycopg.Connection, settings: Settings, collection_id: UUID, document_id: UUID
+) -> IngestOut:
+    """Queue a failed or empty document again. 404 if unknown, 409 if it cannot be retried."""
+    candidate = find_retry_candidate(conn, collection_id, document_id)
+    if candidate is None:
+        raise HTTPException(status_code=404, detail="Unknown document.")
+    if not _is_retryable(candidate, settings):
+        detail = "Only failed or empty documents can be retried."
+        raise HTTPException(status_code=409, detail=detail)
+    result = _requeue_or_conflict(conn, collection_id, candidate)
+    return accepted_response(result.document_id, result.job_id, result.filename, result.status)
+
+
+def _requeue_or_conflict(
+    conn: psycopg.Connection, collection_id: UUID, candidate: RetryCandidate
+) -> QueueResult:
+    """Queue the document, mapping a duplicate or concurrent retry to 409."""
+    try:
+        result = requeue_document(conn, collection_id, candidate)
+    except errors.UniqueViolation as exc:
+        detail = "This file is already indexed in this collection."
+        raise HTTPException(status_code=409, detail=detail) from exc
+    if result is None:
+        raise HTTPException(status_code=409, detail="This document is already being processed.")
+    return result
+
+
+def _is_retryable(candidate: RetryCandidate, settings: Settings) -> bool:
+    """Return True for a failed document, or a ready one with no searchable chunks."""
+    if candidate.status == "failed":
+        return True
+    return candidate.status == "ready" and _chunk_count(candidate.document_id, settings) == 0
+
+
+def _chunk_count(document_id: str, settings: Settings) -> int:
+    """Count a document's chunks in OpenSearch. A missing index counts as zero."""
+    with closing(OpenSearch(hosts=[settings.opensearch_url], timeout=30)) as client:
+        return count_chunks(client, document_id, settings) or 0

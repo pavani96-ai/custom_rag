@@ -11,6 +11,7 @@ from opensearchpy import OpenSearch
 from app.config.settings import Settings
 from app.db.jobs import record_failure, record_success, set_status
 from app.observability import get_logger
+from app.rag.providers.document_ai import ocr_pages
 from app.rag.providers.embedder import Embedder
 from app.rag.providers.llm import JinaLlamaEmbedding
 from app.rag.services.pipeline import (
@@ -22,6 +23,7 @@ from app.rag.services.pipeline import (
 )
 from app.rag.storage.document_storage import ObjectStorage
 from app.rag.storage.vectorstore import build_vector_store, count_chunks
+from app.rag.structured.ingest import index_tables
 
 logger = get_logger(__name__)
 
@@ -66,8 +68,22 @@ def _run_steps(
 ) -> int:
     """Load, chunk, embed, and write one document, then record success or failure."""
     try:
-        pages, chunks = _load_chunks(storage, job.storage_key, job.document_id, settings)
+        data = storage.load(job.storage_key)
+        pages, chunks = _load_chunks(data, job.storage_key, job.document_id, settings)
+        if not chunks and _ocr_enabled(job.storage_key, settings):
+            pages, chunks = _ocr_chunks(data, job.document_id, settings)
+        if not chunks:
+            _record_no_text(conn, job, pages)
+            return 0
         _write_chunks(embedder, search, chunks, job, settings)
+        index_tables(
+            conn=conn,
+            data=data,
+            suffix=PurePosixPath(job.storage_key).suffix,
+            collection_id=job.collection_id,
+            document_id=job.document_id,
+            settings=settings,
+        )
     except Exception:
         logger.exception("index_failed", job_id=job.job_id, document_id=job.document_id)
         record_failure(conn, job.job_id, job.document_id)
@@ -75,6 +91,18 @@ def _run_steps(
     record_success(conn, job.job_id, job.document_id, pages)
     logger.info("index_succeeded", job_id=job.job_id, pages=pages, chunks=len(chunks))
     return len(chunks)
+
+
+NO_TEXT_MESSAGE = (
+    "No text could be read from this file. Handwritten or image-only pages need OCR "
+    "that is not set up yet."
+)
+
+
+def _record_no_text(conn: psycopg.Connection, job: IndexJob, pages: int) -> None:
+    """Mark a document failed when parsing finds no text, so it is never shown as ready."""
+    logger.warning("index_no_text", job_id=job.job_id, document_id=job.document_id, pages=pages)
+    record_failure(conn, job.job_id, job.document_id, NO_TEXT_MESSAGE)
 
 
 def _reuse_ready_index(
@@ -99,17 +127,30 @@ def _reuse_ready_index(
 
 
 def _load_chunks(
-    storage: ObjectStorage, storage_key: str, document_id: str, settings: Settings
+    data: bytes, storage_key: str, document_id: str, settings: Settings
 ) -> tuple[int, list[Chunk]]:
-    """Read the stored original and return its page count and chunks.
+    """Return the page count and chunks of the stored original's bytes.
 
     Layout-rich files go through Docling. Other types use the plain-text reader.
     """
-    data = storage.load(storage_key)
     suffix = PurePosixPath(storage_key).suffix
     if is_docling_suffix(suffix):
         return build_docling_chunks(document_id, data, suffix, settings)
     pages = extract_pages(data, suffix)
+    return len(pages), build_chunks(document_id, pages, settings)
+
+
+def _ocr_enabled(storage_key: str, settings: Settings) -> bool:
+    """Return True when a PDF should go to Document AI, which needs a configured processor."""
+    return PurePosixPath(storage_key).suffix.lower() == ".pdf" and bool(
+        settings.document_ai_processor_id
+    )
+
+
+def _ocr_chunks(data: bytes, document_id: str, settings: Settings) -> tuple[int, list[Chunk]]:
+    """Read a PDF's pages with Document AI and chunk the text it returns."""
+    logger.info("index_ocr_started", document_id=document_id)
+    pages = ocr_pages(data, settings)
     return len(pages), build_chunks(document_id, pages, settings)
 
 

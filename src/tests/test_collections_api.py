@@ -152,3 +152,30 @@ def test_batch_within_total_size_is_stored(
         get_settings.cache_clear()
     assert response.status_code == 200
     assert [row["status"] for row in response.json()] == ["stored", "stored"]
+
+
+def test_list_collections_returns_workspace_collections(client: TestClient, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    """A workspace member gets the workspace's collections, with no database call."""
+    workspace_id = uuid4()
+    collection_id = uuid4()
+    monkeypatch.setattr(auth, "workspace_role", lambda conn, ws, uid: "reader")
+    monkeypatch.setattr(
+        routes,
+        "list_collections",
+        lambda conn, ws: [{"id": collection_id, "workspace_id": ws, "title": "Contracts"}],
+    )
+    response = client.get(f"/workspaces/{workspace_id}/collections")
+    assert response.status_code == 200
+    assert response.json() == [
+        {"id": str(collection_id), "workspace_id": str(workspace_id), "title": "Contracts"}
+    ]
+
+
+def test_list_collections_hides_other_workspaces(client: TestClient, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    """A user who is not a member gets 404 and never reaches the query."""
+    called = []
+    monkeypatch.setattr(auth, "workspace_role", lambda conn, ws, uid: None)
+    monkeypatch.setattr(routes, "list_collections", lambda conn, ws: called.append(ws) or [])
+    response = client.get(f"/workspaces/{uuid4()}/collections")
+    assert response.status_code == 404
+    assert called == []

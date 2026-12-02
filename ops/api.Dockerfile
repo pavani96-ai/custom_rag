@@ -12,7 +12,9 @@ RUN pip install --extra-index-url https://download.pytorch.org/whl/cpu \
 COPY requirements.txt ./
 RUN pip install -r requirements.txt
 COPY app ./app
-RUN useradd --create-home --uid 10001 app
+RUN useradd --create-home --uid 10001 app \
+    && mkdir -p /home/app/.cache/huggingface \
+    && chown -R app:app /home/app/.cache
 USER app
 EXPOSE 8000
 CMD ["uvicorn", "app.api.main:app", "--host", "0.0.0.0", "--port", "8000"]

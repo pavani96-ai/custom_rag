@@ -140,9 +140,13 @@ def _document_status(job_status: str) -> str:
     return {"running": "processing", "succeeded": "ready", "failed": "failed"}[job_status]
 
 
-def record_failure(conn: psycopg.Connection, job_id: str, document_id: str) -> None:
+GENERIC_FAILURE = "Indexing failed. An operator can find details in the worker logs."
+
+
+def record_failure(
+    conn: psycopg.Connection, job_id: str, document_id: str, message: str = GENERIC_FAILURE
+) -> None:
     """Mark the job and document failed with a safe message. Raw errors stay in worker logs."""
-    message = "Indexing failed. An operator can find details in the worker logs."
     with conn.transaction(), conn.cursor() as cur:
         cur.execute(
             "UPDATE jobs SET status = 'failed', error_message = %s, updated_at = now() "
@@ -161,3 +165,59 @@ def record_success(conn: psycopg.Connection, job_id: str, document_id: str, page
     with conn.transaction(), conn.cursor() as cur:
         cur.execute("UPDATE documents SET page_count = %s WHERE id = %s", (pages, document_id))
     set_status(conn, job_id, document_id, "succeeded")
+
+
+@dataclass(frozen=True)
+class RetryCandidate:
+    """A document in a collection and the fields the queue needs to index it again."""
+
+    document_id: str
+    workspace_id: str
+    filename: str
+    content_hash: str
+    storage_key: str
+    status: str
+
+
+def find_retry_candidate(
+    conn: psycopg.Connection, collection_id: UUID, document_id: UUID
+) -> RetryCandidate | None:
+    """Return the document with its queue fields, or None when it is not in this collection."""
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT id, workspace_id, filename, content_hash, storage_key, status
+            FROM documents WHERE id = %s AND collection_id = %s
+            """,
+            (document_id, collection_id),
+        )
+        row = cur.fetchone()
+    if row is None:
+        return None
+    return RetryCandidate(*(str(value) for value in row))
+
+
+def reset_for_retry(
+    conn: psycopg.Connection, collection_id: UUID, candidate: RetryCandidate
+) -> str | None:
+    """Set a failed or ready document back to queued with a new job. Return the job ID.
+
+    Return None when the document was already moved on by another request. The update only
+    matches rows that are still failed or ready, so two retries cannot both queue it.
+    """
+    job_id = str(uuid4())
+    with conn.transaction(), conn.cursor() as cur:
+        cur.execute(
+            """
+            UPDATE documents SET status = 'queued', error_message = NULL, updated_at = now()
+            WHERE id = %s AND status IN ('failed', 'ready')
+            RETURNING id
+            """,
+            (candidate.document_id,),
+        )
+        if cur.fetchone() is None:
+            return None
+        _insert_job_and_outbox(
+            cur, candidate.workspace_id, collection_id, candidate.document_id, job_id
+        )
+    return job_id

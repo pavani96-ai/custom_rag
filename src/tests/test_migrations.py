@@ -17,6 +17,7 @@ def test_migrations_are_ordered_and_named() -> None:
         "0004_conversation_summary.sql",
         "0005_conversation_memory.sql",
         "0006_unique_active_document_hash.sql",
+        "0007_structured_datasets.sql",
     ]
 
 

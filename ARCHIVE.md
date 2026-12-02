@@ -2,6 +2,25 @@
 
 Older session history. Claude reads this file only when a task needs earlier context. It is not loaded at session start. Current decisions and open items are in [CHANGELOG.md](CHANGELOG.md).
 
+## 2026-12-02 details (moved from CHANGELOG)
+
+- Verified: API tests 223 passed in the API image. `/ask` returned 12 for the Europe Pending question.
+- `MultiStepQueryEngine` loop removed (`rag/routing/engine.py`); the router now supplies the decomposition.
+- Two duplicate CSV uploads sit in other collections (`e24d5a98…`, `f04efa1d…`). The user chose to keep them.
+- The original `synthetic_medical_records.json` is gone from `docs/demo-docs`. Only the `_list` copy remains.
+
+## 2026-11-27 details (second move from CHANGELOG)
+
+- Upload reading uses `SimpleDirectoryReader` through a temp file, deleted after each read. Its in-memory `fs` path failed in this version.
+- Upload types: IPYNB is dropped (no `nbconvert`). DOCX needs `docx2txt`; EPUB needs `EbookLib` and `html2text`; all three are pinned in `requirements.txt`. Originals are stored with their extension.
+- Docling is removed for now. Scans would need OCR in milestone 3.
+- Duplicate guard detail: a unique partial index on `(collection_id, content_hash)` for unfailed documents (migration `0006`). A racing insert returns the winner as `duplicate`. The response names the existing file, not the new name.
+- Chat memory budget `CHAT_MEMORY_TOKEN_LIMIT` (1500) and summary model `GEMINI_SUMMARY_MODEL` (`gemini-3.5-flash-lite`). Memory updates run in the request; move to Celery later.
+
+## 2026-11-30 (moved from CHANGELOG)
+
+- `make check`: ruff clean, 215 passed (Docker, 2026-11-30).
+
 ## 2026-11-27 (moved from CHANGELOG)
 
 - Details dropped when the changelog was shortened: memory budget `CHAT_MEMORY_TOKEN_LIMIT` (1500) and summary model `GEMINI_SUMMARY_MODEL` (`gemini-3.5-flash-lite`); tiktoken counts only approximate Gemini's; memory updates run in the request (move to Celery later); milestone 1 accepted in `docs/plan.md`, baseline 4 of 5 hits, taxonomy miss is a milestone 3 fix; retrieval, indexing, and generation use LlamaIndex wrappers on native clients; `GOOGLE_OAUTH_CLIENT_ID` audience and `ALLOW_DEV_USER` dev mode; design decisions to measure stage timings and prompt caching before building the semantic cache; `/ask` and eval evidence files (`evals/milestone1/`, `evals/result.json`, `taxonomy*`).
@@ -12,6 +31,7 @@ Older session history. Claude reads this file only when a task needs earlier con
 - Next (duplicate of the open tuning item): BM25 keyword branch with reciprocal rank fusion and reranking, measured on the milestone 1 frozen cases.
 - Settings: every config value is read in `src/app/config/settings.py` (grouped by section; `MAX_BATCH_FILES` added). Helpers take `settings` as an argument. Tests: 104 passed.
 - Local stack checked end to end: two PDFs indexed (28 and 120 chunks), three chat queries answered with citations, and an off-topic question refused.
+- Docker: `make up` removes replaced images, stopped containers, and build cache older than 7 days (`prune-old`).
 
 ## 2026-11-26 (moved from CHANGELOG)
 

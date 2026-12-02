@@ -9,6 +9,9 @@ from pathlib import Path
 from typing import Any
 from uuid import NAMESPACE_URL, uuid5
 
+from docling.datamodel.base_models import InputFormat
+from docling.datamodel.pipeline_options import PdfPipelineOptions, RapidOcrOptions
+from docling.document_converter import DocumentConverter, ImageFormatOption, PdfFormatOption
 from docling_core.transforms.chunker.hybrid_chunker import HybridChunker
 from llama_index.core import Document, SimpleDirectoryReader
 from llama_index.core.ingestion import IngestionPipeline
@@ -21,7 +24,19 @@ from app.config.settings import Settings
 
 # File types that Docling converts with layout and tables. Other types use SimpleDirectoryReader.
 DOCLING_SUFFIXES = frozenset(
-    {".pdf", ".docx", ".pptx", ".xlsx", ".xls", ".html", ".md", ".csv"}
+    {
+        ".pdf",
+        ".docx",
+        ".pptx",
+        ".xlsx",
+        ".xls",
+        ".html",
+        ".md",
+        ".csv",
+        ".png",
+        ".jpg",
+        ".jpeg",
+    }
 )
 
 
@@ -137,8 +152,22 @@ def build_docling_chunks(
 
 def _load_docling_documents(path: Path) -> list[Document]:
     """Convert one file with Docling and export it as its JSON document model."""
-    reader = DoclingReader(export_type=DoclingReader.ExportType.JSON)
+    reader = DoclingReader(
+        doc_converter=_docling_converter(), export_type=DoclingReader.ExportType.JSON
+    )
     return reader.load_data(file_path=path)
+
+
+@lru_cache(maxsize=1)
+def _docling_converter() -> DocumentConverter:
+    """Return a Docling converter with RapidOCR on for PDFs and images, so scans are read."""
+    options = PdfPipelineOptions(do_ocr=True, ocr_options=RapidOcrOptions())
+    return DocumentConverter(
+        format_options={
+            InputFormat.PDF: PdfFormatOption(pipeline_options=options),
+            InputFormat.IMAGE: ImageFormatOption(pipeline_options=options),
+        }
+    )
 
 
 def _parse_docling_nodes(documents: list[Document], settings: Settings) -> list[BaseNode]:

@@ -13,16 +13,25 @@ from fastapi import APIRouter, Depends, HTTPException, UploadFile, status
 from fastapi.responses import Response, StreamingResponse
 
 from app.api.answer_pipeline import (
-    answer_from_generated,
     chat_events,
-    generate_answer,
-    rerank_sources,
     search_passages,
+    table_chat_events,
 )
-from app.api.auth import authorize_collection, authorize_workspace_write, current_user_id
-from app.api.upload_pipeline import check_batch_size, process_upload, queue_one
+from app.api.auth import (
+    authorize_collection,
+    authorize_workspace_read,
+    authorize_workspace_write,
+    current_user_id,
+)
+from app.api.question_router import answer_routed, routed_table_answer
+from app.api.upload_pipeline import (
+    check_batch_size,
+    process_upload,
+    queue_one,
+    retry_one,
+)
 from app.config.settings import Settings, get_settings
-from app.db.collections import insert_collection
+from app.db.collections import insert_collection, list_collections
 from app.db.connection import get_db
 from app.db.conversations import (
     conversation_messages,
@@ -32,7 +41,6 @@ from app.db.conversations import (
 )
 from app.db.jobs import job_status
 from app.exception_handling.exceptions import StorageError
-from app.rag.prompts.prompts import INSUFFICIENT_EVIDENCE
 from app.rag.providers.embedder import Embedder, get_embedder
 from app.rag.storage.document_storage import ObjectStorage, get_storage
 from app.schema.models import (
@@ -68,6 +76,17 @@ def create_collection(
     return insert_collection(conn, workspace_id, body)
 
 
+@router.get("/workspaces/{workspace_id}/collections", response_model=list[CollectionOut])
+def list_workspace_collections(
+    workspace_id: UUID,
+    conn: psycopg.Connection = Depends(get_db),
+    user_id: UUID = Depends(current_user_id),
+) -> list[dict]:
+    """List the workspace's collections, newest first. Any workspace member may read."""
+    authorize_workspace_read(conn, workspace_id, user_id)
+    return list_collections(conn, workspace_id)
+
+
 @router.post("/collections/{collection_id}/uploads", response_model=list[UploadResult])
 async def upload_files(
     collection_id: UUID,
@@ -100,6 +119,23 @@ def ingest_documents(
     _check_batch_size(body, settings)
     workspace_id = authorize_collection(conn, collection_id, user_id, write=True)
     return [queue_one(conn, storage, collection_id, workspace_id, item) for item in body.documents]
+
+
+@router.post(
+    "/collections/{collection_id}/documents/{document_id}/retry",
+    status_code=status.HTTP_202_ACCEPTED,
+    response_model=IngestOut,
+)
+def retry_document(
+    collection_id: UUID,
+    document_id: UUID,
+    conn: psycopg.Connection = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+    user_id: UUID = Depends(current_user_id),
+) -> IngestOut:
+    """Queue a failed document, or one with no searchable text, for indexing again."""
+    authorize_collection(conn, collection_id, user_id, write=True)
+    return retry_one(conn, settings, collection_id, document_id)
 
 
 def _check_batch_size(body: IngestIn, settings: Settings) -> None:
@@ -139,17 +175,7 @@ def ask_collection(
 ) -> Answer:
     """Answer one question and identify the retrieved passages that support it."""
     authorize_collection(conn, collection_id, user_id)
-    candidates = body.model_copy(update={"top_k": 20})
-    passages = search_collection(collection_id, candidates, conn, embedder, settings, user_id)
-    if not passages:
-        return Answer(
-            answer=INSUFFICIENT_EVIDENCE,
-            sources=[],
-            retrieved_contexts=[] if include_contexts else None,
-        )
-    sources = rerank_sources(passages, body.query, min(body.top_k, 5), settings)
-    generated = generate_answer(conn, collection_id, body.query, sources, settings)
-    return answer_from_generated(generated, sources, include_contexts)
+    return answer_routed(conn, embedder, collection_id, body, include_contexts, settings)
 
 
 @router.post("/collections/{collection_id}/chat/stream")
@@ -163,9 +189,14 @@ def chat_stream(
 ) -> StreamingResponse:
     """Answer a question in a conversation, streaming text deltas as server-sent events."""
     workspace_id = authorize_collection(conn, collection_id, user_id)
-    events: Iterator[str] = chat_events(
-        conn, embedder, collection_id, workspace_id, body, settings, user_id
-    )
+    table_text = routed_table_answer(conn, settings, collection_id, body.query)
+    events: Iterator[str]
+    if table_text is not None:
+        events = table_chat_events(
+            conn, collection_id, workspace_id, body, settings, user_id, table_text
+        )
+    else:
+        events = chat_events(conn, embedder, collection_id, workspace_id, body, settings, user_id)
     return StreamingResponse(
         events, media_type="text/event-stream", headers={"cache-control": "no-cache"}
     )

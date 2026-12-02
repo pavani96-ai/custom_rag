@@ -162,3 +162,37 @@ class ConversationDetail(BaseModel):
     id: UUID
     title: str
     messages: list[MessageOut]
+
+
+RouteKind = Literal["documents", "table", "parallel", "multistep"]
+SourceKind = Literal["documents", "table"]
+
+
+class DatasetSummary(BaseModel):
+    """One structured sheet in a collection, as the question router sees it."""
+
+    table_name: str
+    sheet_name: str
+    filename: str
+    columns: list[str]
+
+
+class SubQuestion(BaseModel):
+    """One part of a composed question. dataset_number is 1-based and set for table sources."""
+
+    text: str = Field(max_length=500)
+    source: SourceKind
+    dataset_number: int | None = None
+
+
+class RouteDecision(BaseModel):
+    """The router's choice for one question. dataset_number is 1-based in the prompt list.
+
+    The parallel and multistep routes carry ordered sub_questions. Parallel parts need no
+    answer from each other; multistep parts run in order and each may use the earlier answers.
+    """
+
+    route: RouteKind
+    dataset_number: int | None = None
+    sub_questions: list[SubQuestion] = Field(default_factory=list)
+    reason: str = Field(default="", max_length=300)

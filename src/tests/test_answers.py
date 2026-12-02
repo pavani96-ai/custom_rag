@@ -8,7 +8,7 @@ from uuid import uuid4
 import pytest
 import requests
 
-from app.api import answer_pipeline, auth
+from app.api import answer_pipeline, auth, question_router
 from app.api import routes as answers
 from app.api.routes import Passage, SearchIn
 from app.config.settings import Settings
@@ -48,7 +48,7 @@ def test_answer_resolves_citation_to_passage(monkeypatch) -> None:
         update={"chunk_id": uuid4(), "text": "An unrelated passage.", "score": 1.0}
     )
 
-    def search(_collection, body, _conn, _embedder, _settings, _user_id=None):
+    def search(_conn, _collection, body, _embedder, _settings):
         assert body.top_k == 20
         return [other, passage, duplicate]
 
@@ -67,7 +67,8 @@ def test_answer_resolves_citation_to_passage(monkeypatch) -> None:
             }
         )
 
-    monkeypatch.setattr(answers, "search_collection", search)
+    monkeypatch.setattr(question_router, "list_datasets", lambda conn, cid: [])
+    monkeypatch.setattr(question_router, "search_passages", search)
     monkeypatch.setattr(requests.Session, "post", rerank)
     client = Mock()
     client.chat.return_value = SimpleNamespace(
@@ -103,7 +104,8 @@ def test_answer_resolves_citation_to_passage(monkeypatch) -> None:
 
 
 def test_empty_retrieval_skips_gemini(monkeypatch) -> None:
-    monkeypatch.setattr(answers, "search_collection", lambda *args: [])
+    monkeypatch.setattr(question_router, "list_datasets", lambda conn, cid: [])
+    monkeypatch.setattr(question_router, "search_passages", lambda *args: [])
     client_factory = Mock()
     monkeypatch.setattr(answer_pipeline, "build_llm", client_factory)
 
