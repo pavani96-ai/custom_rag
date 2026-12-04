@@ -3,12 +3,16 @@
 from typing import Any
 
 import structlog
+from billiard.process import current_process
 from celery import Celery
-from celery.signals import setup_logging, task_prerun
+from celery.signals import setup_logging, task_prerun, worker_process_init
 
 from app.config.settings import get_settings
-from app.observability import configure_logging
+from app.observability import configure_logging, get_logger
+from app.observability.metrics import setup_metrics
 from app.observability.tracing import configure_tracing
+
+logger = get_logger(__name__)
 
 
 def create_celery() -> Celery:
@@ -34,6 +38,23 @@ def use_json_logging(**_kwargs: Any) -> None:
     settings = get_settings()
     configure_logging(settings.log_level, settings.google_cloud_project)
     configure_tracing("rag-worker")
+
+
+@worker_process_init.connect
+def start_child_metrics(**_kwargs: Any) -> None:
+    """Install metrics inside each pool child. Children do not share memory with the parent.
+
+    Local mode gives each child its own Prometheus port: the base port plus the child's pool
+    index, so the children's counters are all visible to Prometheus.
+    """
+    settings = get_settings()
+    setup_metrics("rag-worker", port=settings.metrics_port + _pool_index())
+
+
+def _pool_index() -> int:
+    """Return this child's index in the pool, or 0 when Celery does not report one."""
+    index = getattr(current_process(), "index", None)
+    return index if isinstance(index, int) else 0
 
 
 @task_prerun.connect

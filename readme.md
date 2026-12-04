@@ -55,8 +55,8 @@ Wait until the containers are healthy (`docker compose -f ops/compose.yaml ps`).
 | Web app (upload and ingest) | http://127.0.0.1:3000 |
 | API | http://127.0.0.1:8000 |
 | Flower (task dashboard) | http://127.0.0.1:5555 |
-| pgAdmin (Postgres GUI) | http://127.0.0.1:5050 |
-| RedisInsight (Redis GUI) | http://127.0.0.1:5540 |
+| Grafana (RAG overview dashboard) | http://127.0.0.1:3001 (login `admin`, password `GRAFANA_ADMIN_PASSWORD` from `.env`) |
+| Prometheus (metrics and targets) | http://127.0.0.1:9090 |
 
 Postgres and Redis have no web page. Open them with a GUI tool or client:
 
@@ -64,8 +64,6 @@ Postgres and Redis have no web page. Open them with a GUI tool or client:
 |---|---|---|---|
 | Postgres | 127.0.0.1 | 5432 | database `rag`, user `rag`, password `POSTGRES_PASSWORD` from `.env` |
 | Redis | 127.0.0.1 | 6379 | database `0`, no password |
-
-To connect in pgAdmin, add a server with host `postgres` (the name inside Docker, not `127.0.0.1`), port `5432`, database `rag`, and user `rag`. pgAdmin's login is `PGADMIN_DEFAULT_EMAIL` and `PGADMIN_DEFAULT_PASSWORD` from `.env`. In RedisInsight, add a database with host `redis` and port `6379`.
 
 Check the API:
 
@@ -109,15 +107,17 @@ By default the question runs against the demo collection. Override with `COLLECT
 
 ## 5. Evaluate answer quality (optional)
 
-This calls paid Gemini and Jina APIs. The API must be running (step 2).
+This calls paid Gemini, Jina, and Document AI APIs. The API must be running (step 2), and the files in `docs/demo-docs` must be ingested into the collection you pass as `COLLECTION_ID`.
 
 ```bash
-make eval-dataset EVAL_PDF="Transformer_Theory_Notes.pdf"
-make eval-run
+make eval-dataset
+make eval-run COLLECTION_ID=<uuid of that collection>
 ```
 
-1. `eval-dataset` builds questions from the PDF pages and saves them to `evals/`.
-2. `eval-run` asks each question through the API and scores the answers. The report is written to `evals/`.
+1. `eval-dataset` reads every file in `docs/demo-docs` whose extension is in `ALLOWED_EXTENSIONS`. Docling parses layout-rich files. A PDF with no text layer, such as handwriting, goes to Document AI OCR (`DOCUMENT_AI_PROCESSOR_ID` must be set). Files with no text are skipped and named in the output. It writes questions and reference answers to `evals/eval-dataset.json`.
+2. `eval-run` asks each question through the API and scores the answers. The report is written to `evals/eval-report.json`.
+
+The judge uses `GEMINI_JUDGE_MODEL`, which defaults to the same model as `GEMINI_MODEL`.
 
 Use `EVAL_LIMIT=5` to score only five questions while you test.
 

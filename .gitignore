@@ -9,3 +9,5 @@ data/
 .claude/scheduled_tasks.lock
 *.tsbuildinfo
 .playwright-mcp/
+src/tests
+evals/

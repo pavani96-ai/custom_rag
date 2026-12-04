@@ -186,6 +186,7 @@ def _chunk_node(chunk: Chunk, job: IndexJob) -> TextNode:
         "filename": job.filename,
         "page": chunk.page,
         "headings": chunk.headings,
+        "chunk_index": chunk.position,
     }
     keys = list(metadata)
     return TextNode(

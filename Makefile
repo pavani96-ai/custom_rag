@@ -10,12 +10,11 @@ export EVAL_UID := $(shell id -u)
 export EVAL_GID := $(shell id -g)
 EVAL_LIMIT ?= 0
 EVAL_QUESTIONS_PER_PAGE ?= 2
-EVAL_DATASET ?= taxonomy.json
-EVAL_REPORT ?= taxonomy-report.json
-EVAL_PDF ?= Data Taxonomy & Annotation Guide (1).pdf
-export EVAL_DATASET EVAL_REPORT EVAL_PDF
+EVAL_DATASET ?= eval-dataset.json
+EVAL_REPORT ?= eval-report.json
+export EVAL_DATASET EVAL_REPORT
 
-.PHONY: env up down prune-old migrate logs document-status demo-ingest demo-search demo-ask eval-build eval-dataset eval-run check
+.PHONY: env up down prune-old migrate logs document-status demo-ingest demo-search demo-ask eval-build eval-dataset eval-run check metrics metrics-targets metrics-raw
 
 # Create .env from the template once, then edit the placeholder values.
 env:
@@ -64,13 +63,30 @@ eval-build:
 
 eval-dataset: eval-build
 	@mkdir -p evals
-	$(COMPOSE) run --rm --no-deps eval generate "/inputs/$$EVAL_PDF" \
+	$(COMPOSE) run --rm --no-deps eval generate "/inputs" \
 		"/evals/$$EVAL_DATASET" --questions-per-page $(EVAL_QUESTIONS_PER_PAGE)
 
 eval-run: eval-build
 	$(COMPOSE) run --rm --no-deps eval score "/evals/$$EVAL_DATASET" \
 		"/evals/$$EVAL_REPORT" --collection-id "$$COLLECTION_ID" \
 		--top-k "$$TOP_K" --limit $(EVAL_LIMIT)
+
+# Print where to look at metrics. Prometheus and Grafana run in `make up`.
+metrics:
+	@echo "Prometheus: http://127.0.0.1:9090   (targets: http://127.0.0.1:9090/targets)"
+	@echo "Grafana:    http://127.0.0.1:3001   (folder RAG, dashboard RAG overview)"
+	@echo "Raw API metrics: make metrics-raw SERVICE=api   (or SERVICE=worker)"
+
+# Show each Prometheus scrape target and whether it is up.
+metrics-targets:
+	@curl --silent --show-error --fail http://127.0.0.1:9090/api/v1/targets | \
+		python3 -c 'import json,sys; [print(t["labels"]["job"], t["scrapeUrl"], t["health"]) \
+		for t in json.load(sys.stdin)["data"]["activeTargets"]]'
+
+# Print the raw Prometheus text from inside a container. SERVICE is api or worker.
+SERVICE ?= api
+metrics-raw:
+	$(COMPOSE) exec -T $(SERVICE) python -c "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:9464/metrics', timeout=5).read().decode())"
 
 # Runs lint and tests for the API and the web type check and build, all in Docker.
 check:

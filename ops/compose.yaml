@@ -15,6 +15,8 @@ x-app-env: &app-env
   READONLY_DATABASE_URL: postgresql://rag_readonly:${RAG_READONLY_PASSWORD:?Set RAG_READONLY_PASSWORD in .env}@postgres:5432/rag
   OPENSEARCH_URL: http://opensearch:9200
   JINA_API_KEY: ${JINA_API_KEY:-}
+  TYPESAFE_API_KEY: ${TYPESAFE_API_KEY:-}
+  TYPESAFE_ROUTER_MODEL: ${TYPESAFE_ROUTER_MODEL:-jev-latest}
   WEB_ORIGINS: ${WEB_ORIGINS:-http://127.0.0.1:3000,http://localhost:3000}
 
 x-generation-env: &generation-env
@@ -93,11 +95,19 @@ services:
     environment:
       <<: *generation-env
       EVAL_API_BASE_URL: http://api:8000
+      DOCUMENT_AI_LOCATION: ${DOCUMENT_AI_LOCATION:-us}
+      DOCUMENT_AI_PROCESSOR_ID: ${DOCUMENT_AI_PROCESSOR_ID:-}
+      GOOGLE_APPLICATION_CREDENTIALS: /secrets/gcp-credentials.json
+      # The eval user is the host UID, which cannot write the app-owned hf-cache volume.
+      # Docling models download into /tmp each run instead.
+      HF_HOME: /tmp/hf-cache
+      XDG_CACHE_HOME: /tmp/cache
     user: "${EVAL_UID:-1000}:${EVAL_GID:-1000}"
     volumes:
       - ../ops/rag_eval.py:/app/rag_eval.py:ro
       - ../docs/demo-docs:/inputs:ro
       - ../evals:/evals
+      - ${DOCUMENT_AI_CREDENTIALS_FILE:-./no-credentials.json}:/secrets/gcp-credentials.json:ro
     entrypoint: ["python", "/app/rag_eval.py"]
 
   worker:
@@ -145,7 +155,40 @@ services:
     ports:
       - "127.0.0.1:3000:3000"
 
+  # Scrapes the API and worker metrics on the internal network (9464 for the API and each
+  # worker child, plus the child index). Nothing from the app is published to the host here.
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=15d
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    ports:
+      - "127.0.0.1:9090:9090"
+    depends_on:
+      - api
+      - worker
+
+  # Dashboards at http://127.0.0.1:3001. Port 3000 is the web app.
+  grafana:
+    image: grafana/grafana:11.3.0
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?Set GRAFANA_ADMIN_PASSWORD in .env}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+    ports:
+      - "127.0.0.1:3001:3000"
+    depends_on:
+      - prometheus
+
 volumes:
   postgres-data:
   opensearch-data:
   hf-cache:
+  prometheus-data:
+  grafana-data:

@@ -1,0 +1,1179 @@
+[
+  {
+    "patient_id": "SYN-0001",
+    "name": "Kavya Pillai",
+    "date_of_birth": "1963-07-15",
+    "age": 63,
+    "sex": "male",
+    "blood_group": "A-",
+    "diagnoses": [
+      {
+        "description": "Type 2 diabetes mellitus",
+        "icd10": "E11.9"
+      },
+      {
+        "description": "Osteoarthritis of knee",
+        "icd10": "M17.9"
+      }
+    ],
+    "medications": [
+      {
+        "name": "Metformin",
+        "dose": "500 mg",
+        "frequency": "twice daily",
+        "indication": "Type 2 diabetes mellitus"
+      },
+      {
+        "name": "Paracetamol",
+        "dose": "500 mg",
+        "frequency": "as needed, max 3 doses/day",
+        "indication": "Osteoarthritis of knee"
+      }
+    ],
+    "allergies": [
+      "Peanuts"
+    ],
+    "visits": [
+      {
+        "visit_date": "2026-02-18",
+        "visit_type": "Routine check-up",
+        "vitals": {
+          "systolic_bp_mmHg": 147,
+          "diastolic_bp_mmHg": 71,
+          "heart_rate_bpm": 90,
+          "temperature_C": 36.5,
+          "weight_kg": 52.1,
+          "spo2_percent": 98
+        },
+        "labs": {
+          "hba1c_percent": 5.5,
+          "fasting_glucose_mg_dL": 105,
+          "ldl_mg_dL": 140,
+          "hemoglobin_g_dL": 12.7,
+          "tsh_mIU_L": 5.2
+        },
+        "notes": "Patient reports stable symptoms. Continue current regimen."
+      },
+      {
+        "visit_date": "2026-04-25",
+        "visit_type": "Telehealth consult",
+        "vitals": {
+          "systolic_bp_mmHg": 150,
+          "diastolic_bp_mmHg": 88,
+          "heart_rate_bpm": 61,
+          "temperature_C": 37.0,
+          "weight_kg": 67.0,
+          "spo2_percent": 96
+        },
+        "labs": {
+          "hba1c_percent": 5.4,
+          "fasting_glucose_mg_dL": 116,
+          "ldl_mg_dL": 107,
+          "hemoglobin_g_dL": 12.7,
+          "tsh_mIU_L": 3.54
+        },
+        "notes": "Reviewed lab results; dose adjustment discussed."
+      },
+      {
+        "visit_date": "2026-10-14",
+        "visit_type": "Telehealth consult",
+        "vitals": {
+          "systolic_bp_mmHg": 121,
+          "diastolic_bp_mmHg": 73,
+          "heart_rate_bpm": 95,
+          "temperature_C": 37.0,
+          "weight_kg": 57.0,
+          "spo2_percent": 95
+        },
+        "labs": {
+          "hba1c_percent": 7.3,
+          "fasting_glucose_mg_dL": 98,
+          "ldl_mg_dL": 142,
+          "hemoglobin_g_dL": 10.8,
+          "tsh_mIU_L": 1.59
+        },
+        "notes": "No new complaints. Routine monitoring scheduled."
+      }
+    ]
+  },
+  {
+    "patient_id": "SYN-0002",
+    "name": "Ravi Pillai",
+    "date_of_birth": "1976-11-22",
+    "age": 50,
+    "sex": "male",
+    "blood_group": "O+",
+    "diagnoses": [
+      {
+        "description": "Hyperlipidemia",
+        "icd10": "E78.5"
+      }
+    ],
+    "medications": [
+      {
+        "name": "Atorvastatin",
+        "dose": "20 mg",
+        "frequency": "at bedtime",
+        "indication": "Hyperlipidemia"
+      }
+    ],
+    "allergies": [
+      "Penicillin"
+    ],
+    "visits": [
+      {
+        "visit_date": "2026-05-05",
+        "visit_type": "Outpatient follow-up",
+        "vitals": {
+          "systolic_bp_mmHg": 146,
+          "diastolic_bp_mmHg": 79,
+          "heart_rate_bpm": 91,
+          "temperature_C": 36.9,
+          "weight_kg": 64.5,
+          "spo2_percent": 98
+        },
+        "labs": {
+          "hba1c_percent": 6.3,
+          "fasting_glucose_mg_dL": 100,
+          "ldl_mg_dL": 85,
+          "hemoglobin_g_dL": 13.2,
+          "tsh_mIU_L": 1.36
+        },
+        "notes": "Reviewed lab results; dose adjustment discussed."
+      },
+      {
+        "visit_date": "2026-03-19",
+        "visit_type": "Routine check-up",
+        "vitals": {
+          "systolic_bp_mmHg": 136,
+          "diastolic_bp_mmHg": 71,
+          "heart_rate_bpm": 62,
+          "temperature_C": 37.3,
+          "weight_kg": 75.5,
+          "spo2_percent": 97
+        },
+        "labs": {
+          "hba1c_percent": 6.5,
+          "fasting_glucose_mg_dL": 171,
+          "ldl_mg_dL": 146,
+          "hemoglobin_g_dL": 13.1,
+          "tsh_mIU_L": 5.02
+        },
+        "notes": "Patient reports stable symptoms. Continue current regimen."
+      },
+      {
+        "visit_date": "2026-02-17",
+        "visit_type": "Routine check-up",
+        "vitals": {
+          "systolic_bp_mmHg": 140,
+          "diastolic_bp_mmHg": 92,
+          "heart_rate_bpm": 62,
+          "temperature_C": 36.3,
+          "weight_kg": 81.7,
+          "spo2_percent": 100
+        },
+        "labs": {
+          "hba1c_percent": 7.5,
+          "fasting_glucose_mg_dL": 196,
+          "ldl_mg_dL": 106,
+          "hemoglobin_g_dL": 14.3,
+          "tsh_mIU_L": 5.54
+        },
+        "notes": "Reviewed lab results; dose adjustment discussed."
+      }
+    ]
+  },
+  {
+    "patient_id": "SYN-0003",
+    "name": "Ravi Mehta",
+    "date_of_birth": "1994-04-17",
+    "age": 32,
+    "sex": "female",
+    "blood_group": "AB+",
+    "diagnoses": [
+      {
+        "description": "Asthma, mild persistent",
+        "icd10": "J45.20"
+      }
+    ],
+    "medications": [
+      {
+        "name": "Salbutamol inhaler",
+        "dose": "100 mcg/puff",
+        "frequency": "as needed",
+        "indication": "Asthma, mild persistent"
+      }
+    ],
+    "allergies": [
+      "Sulfa drugs"
+    ],
+    "visits": [
+      {
+        "visit_date": "2026-03-08",
+        "visit_type": "Telehealth consult",
+        "vitals": {
+          "systolic_bp_mmHg": 125,
+          "diastolic_bp_mmHg": 82,
+          "heart_rate_bpm": 83,
+          "temperature_C": 37.5,
+          "weight_kg": 71.8,
+          "spo2_percent": 96
+        },
+        "labs": {
+          "hba1c_percent": 7.0,
+          "fasting_glucose_mg_dL": 153,
+          "ldl_mg_dL": 87,
+          "hemoglobin_g_dL": 14.8,
+          "tsh_mIU_L": 5.41
+        },
+        "notes": "Reviewed lab results; dose adjustment discussed."
+      },
+      {
+        "visit_date": "2026-08-01",
+        "visit_type": "Routine check-up",
+        "vitals": {
+          "systolic_bp_mmHg": 153,
+          "diastolic_bp_mmHg": 82,
+          "heart_rate_bpm": 72,
+          "temperature_C": 36.4,
+          "weight_kg": 56.5,
+          "spo2_percent": 96
+        },
+        "labs": {
+          "hba1c_percent": 7.8,
+          "fasting_glucose_mg_dL": 85,
+          "ldl_mg_dL": 132,
+          "hemoglobin_g_dL": 14.9,
+          "tsh_mIU_L": 1.46
+        },
+        "notes": "Reviewed lab results; dose adjustment discussed."
+      }
+    ]
+  },
+  {
+    "patient_id": "SYN-0004",
+    "name": "Divya Mehta",
+    "date_of_birth": "1961-04-05",
+    "age": 65,
+    "sex": "male",
+    "blood_group": "A-",
+    "diagnoses": [
+      {
+        "description": "Type 2 diabetes mellitus",
+        "icd10": "E11.9"
+      },
+      {
+        "description": "Asthma, mild persistent",
+        "icd10": "J45.20"
+      },
+      {
+        "description": "Iron deficiency anemia",
+        "icd10": "D50.9"
+      }
+    ],
+    "medications": [
+      {
+        "name": "Metformin",
+        "dose": "500 mg",
+        "frequency": "twice daily",
+        "indication": "Type 2 diabetes mellitus"
+      },
+      {
+        "name": "Salbutamol inhaler",
+        "dose": "100 mcg/puff",
+        "frequency": "as needed",
+        "indication": "Asthma, mild persistent"
+      },
+      {
+        "name": "Ferrous sulfate",
+        "dose": "200 mg",
+        "frequency": "once daily",
+        "indication": "Iron deficiency anemia"
+      }
+    ],
+    "allergies": [],
+    "visits": [
+      {
+        "visit_date": "2026-07-20",
+        "visit_type": "Routine check-up",
+        "vitals": {
+          "systolic_bp_mmHg": 135,
+          "diastolic_bp_mmHg": 82,
+          "heart_rate_bpm": 64,
+          "temperature_C": 36.9,
+          "weight_kg": 67.2,
+          "spo2_percent": 96
+        },
+        "labs": {
+          "hba1c_percent": 5.5,
+          "fasting_glucose_mg_dL": 135,
+          "ldl_mg_dL": 126,
+          "hemoglobin_g_dL": 11.4,
+          "tsh_mIU_L": 2.37
+        },
+        "notes": "Patient reports stable symptoms. Continue current regimen."
+      },
+      {
+        "visit_date": "2026-02-22",
+        "visit_type": "Outpatient follow-up",
+        "vitals": {
+          "systolic_bp_mmHg": 146,
+          "diastolic_bp_mmHg": 74,
+          "heart_rate_bpm": 92,
+          "temperature_C": 36.3,
+          "weight_kg": 65.5,
+          "spo2_percent": 95
+        },
+        "labs": {
+          "hba1c_percent": 5.5,
+          "fasting_glucose_mg_dL": 135,
+          "ldl_mg_dL": 148,
+          "hemoglobin_g_dL": 12.5,
+          "tsh_mIU_L": 4.08
+        },
+        "notes": "Reviewed lab results; dose adjustment discussed."
+      },
+      {
+        "visit_date": "2026-11-05",
+        "visit_type": "Routine check-up",
+        "vitals": {
+          "systolic_bp_mmHg": 140,
+          "diastolic_bp_mmHg": 73,
+          "heart_rate_bpm": 65,
+          "temperature_C": 37.4,
+          "weight_kg": 95.7,
+          "spo2_percent": 98
+        },
+        "labs": {
+          "hba1c_percent": 7.1,
+          "fasting_glucose_mg_dL": 161,
+          "ldl_mg_dL": 80,
+          "hemoglobin_g_dL": 11.3,
+          "tsh_mIU_L": 4.75
+        },
+        "notes": "Reviewed lab results; dose adjustment discussed."
+      }
+    ]
+  },
+  {
+    "patient_id": "SYN-0005",
+    "name": "Kavya Joseph",
+    "date_of_birth": "1997-05-23",
+    "age": 29,
+    "sex": "female",
+    "blood_group": "AB+",
+    "diagnoses": [
+      {
+        "description": "Hyperlipidemia",
+        "icd10": "E78.5"
+      },
+      {
+        "description": "Iron deficiency anemia",
+        "icd10": "D50.9"
+      }
+    ],
+    "medications": [
+      {
+        "name": "Atorvastatin",
+        "dose": "20 mg",
+        "frequency": "at bedtime",
+        "indication": "Hyperlipidemia"
+      },
+      {
+        "name": "Ferrous sulfate",
+        "dose": "200 mg",
+        "frequency": "once daily",
+        "indication": "Iron deficiency anemia"
+      }
+    ],
+    "allergies": [],
+    "visits": [
+      {
+        "visit_date": "2026-01-14",
+        "visit_type": "Telehealth consult",
+        "vitals": {
+          "systolic_bp_mmHg": 129,
+          "diastolic_bp_mmHg": 90,
+          "heart_rate_bpm": 63,
+          "temperature_C": 37.2,
+          "weight_kg": 60.5,
+          "spo2_percent": 97
+        },
+        "labs": {
+          "hba1c_percent": 8.7,
+          "fasting_glucose_mg_dL": 173,
+          "ldl_mg_dL": 168,
+          "hemoglobin_g_dL": 11.7,
+          "tsh_mIU_L": 3.54
+        },
+        "notes": "Reviewed lab results; dose adjustment discussed."
+      },
+      {
+        "visit_date": "2026-11-22",
+        "visit_type": "Outpatient follow-up",
+        "vitals": {
+          "systolic_bp_mmHg": 149,
+          "diastolic_bp_mmHg": 95,
+          "heart_rate_bpm": 70,
+          "temperature_C": 37.3,
+          "weight_kg": 87.3,
+          "spo2_percent": 100
+        },
+        "labs": {
+          "hba1c_percent": 8.3,
+          "fasting_glucose_mg_dL": 133,
+          "ldl_mg_dL": 136,
+          "hemoglobin_g_dL": 13.1,
+          "tsh_mIU_L": 4.64
+        },
+        "notes": "Patient reports stable symptoms. Continue current regimen."
+      },
+      {
+        "visit_date": "2026-05-24",
+        "visit_type": "Routine check-up",
+        "vitals": {
+          "systolic_bp_mmHg": 126,
+          "diastolic_bp_mmHg": 76,
+          "heart_rate_bpm": 96,
+          "temperature_C": 37.5,
+          "weight_kg": 69.5,
+          "spo2_percent": 100
+        },
+        "labs": {
+          "hba1c_percent": 9.1,
+          "fasting_glucose_mg_dL": 175,
+          "ldl_mg_dL": 80,
+          "hemoglobin_g_dL": 11.7,
+          "tsh_mIU_L": 1.72
+        },
+        "notes": "Blood pressure slightly elevated; lifestyle counselling provided."
+      }
+    ]
+  },
+  {
+    "patient_id": "SYN-0006",
+    "name": "Anita Bhat",
+    "date_of_birth": "2008-07-31",
+    "age": 18,
+    "sex": "male",
+    "blood_group": "O+",
+    "diagnoses": [
+      {
+        "description": "Essential hypertension",
+        "icd10": "I10"
+      },
+      {
+        "description": "Gastroesophageal reflux disease",
+        "icd10": "K21.9"
+      }
+    ],
+    "medications": [
+      {
+        "name": "Amlodipine",
+        "dose": "5 mg",
+        "frequency": "once daily",
+        "indication": "Essential hypertension"
+      },
+      {
+        "name": "Pantoprazole",
+        "dose": "40 mg",
+        "frequency": "once daily before breakfast",
+        "indication": "Gastroesophageal reflux disease"
+      }
+    ],
+    "allergies": [
+      "Peanuts"
+    ],
+    "visits": [
+      {
+        "visit_date": "2026-03-03",
+        "visit_type": "Routine check-up",
+        "vitals": {
+          "systolic_bp_mmHg": 155,
+          "diastolic_bp_mmHg": 94,
+          "heart_rate_bpm": 70,
+          "temperature_C": 36.9,
+          "weight_kg": 56.6,
+          "spo2_percent": 100
+        },
+        "labs": {
+          "hba1c_percent": 6.5,
+          "fasting_glucose_mg_dL": 183,
+          "ldl_mg_dL": 129,
+          "hemoglobin_g_dL": 12.6,
+          "tsh_mIU_L": 5.89
+        },
+        "notes": "Blood pressure slightly elevated; lifestyle counselling provided."
+      },
+      {
+        "visit_date": "2026-03-29",
+        "visit_type": "Outpatient follow-up",
+        "vitals": {
+          "systolic_bp_mmHg": 111,
+          "diastolic_bp_mmHg": 74,
+          "heart_rate_bpm": 95,
+          "temperature_C": 37.5,
+          "weight_kg": 86.7,
+          "spo2_percent": 96
+        },
+        "labs": {
+          "hba1c_percent": 7.6,
+          "fasting_glucose_mg_dL": 203,
+          "ldl_mg_dL": 154,
+          "hemoglobin_g_dL": 15.5,
+          "tsh_mIU_L": 1.3
+        },
+        "notes": "Blood pressure slightly elevated; lifestyle counselling provided."
+      },
+      {
+        "visit_date": "2026-01-11",
+        "visit_type": "Outpatient follow-up",
+        "vitals": {
+          "systolic_bp_mmHg": 156,
+          "diastolic_bp_mmHg": 90,
+          "heart_rate_bpm": 64,
+          "temperature_C": 36.9,
+          "weight_kg": 92.8,
+          "spo2_percent": 98
+        },
+        "labs": {
+          "hba1c_percent": 9.0,
+          "fasting_glucose_mg_dL": 131,
+          "ldl_mg_dL": 97,
+          "hemoglobin_g_dL": 10.6,
+          "tsh_mIU_L": 1.63
+        },
+        "notes": "Blood pressure slightly elevated; lifestyle counselling provided."
+      }
+    ]
+  },
+  {
+    "patient_id": "SYN-0007",
+    "name": "Suresh Joseph",
+    "date_of_birth": "1955-06-19",
+    "age": 71,
+    "sex": "female",
+    "blood_group": "O-",
+    "diagnoses": [
+      {
+        "description": "Iron deficiency anemia",
+        "icd10": "D50.9"
+      },
+      {
+        "description": "Asthma, mild persistent",
+        "icd10": "J45.20"
+      },
+      {
+        "description": "Osteoarthritis of knee",
+        "icd10": "M17.9"
+      }
+    ],
+    "medications": [
+      {
+        "name": "Ferrous sulfate",
+        "dose": "200 mg",
+        "frequency": "once daily",
+        "indication": "Iron deficiency anemia"
+      },
+      {
+        "name": "Salbutamol inhaler",
+        "dose": "100 mcg/puff",
+        "frequency": "as needed",
+        "indication": "Asthma, mild persistent"
+      },
+      {
+        "name": "Paracetamol",
+        "dose": "500 mg",
+        "frequency": "as needed, max 3 doses/day",
+        "indication": "Osteoarthritis of knee"
+      }
+    ],
+    "allergies": [
+      "Sulfa drugs"
+    ],
+    "visits": [
+      {
+        "visit_date": "2026-09-22",
+        "visit_type": "Routine check-up",
+        "vitals": {
+          "systolic_bp_mmHg": 142,
+          "diastolic_bp_mmHg": 74,
+          "heart_rate_bpm": 92,
+          "temperature_C": 36.4,
+          "weight_kg": 72.5,
+          "spo2_percent": 98
+        },
+        "labs": {
+          "hba1c_percent": 8.2,
+          "fasting_glucose_mg_dL": 83,
+          "ldl_mg_dL": 169,
+          "hemoglobin_g_dL": 14.7,
+          "tsh_mIU_L": 1.4
+        },
+        "notes": "No new complaints. Routine monitoring scheduled."
+      },
+      {
+        "visit_date": "2026-11-13",
+        "visit_type": "Telehealth consult",
+        "vitals": {
+          "systolic_bp_mmHg": 117,
+          "diastolic_bp_mmHg": 87,
+          "heart_rate_bpm": 61,
+          "temperature_C": 36.7,
+          "weight_kg": 72.9,
+          "spo2_percent": 99
+        },
+        "labs": {
+          "hba1c_percent": 7.1,
+          "fasting_glucose_mg_dL": 109,
+          "ldl_mg_dL": 141,
+          "hemoglobin_g_dL": 10.8,
+          "tsh_mIU_L": 1.51
+        },
+        "notes": "Patient reports stable symptoms. Continue current regimen."
+      },
+      {
+        "visit_date": "2026-02-20",
+        "visit_type": "Telehealth consult",
+        "vitals": {
+          "systolic_bp_mmHg": 138,
+          "diastolic_bp_mmHg": 87,
+          "heart_rate_bpm": 59,
+          "temperature_C": 37.3,
+          "weight_kg": 91.8,
+          "spo2_percent": 98
+        },
+        "labs": {
+          "hba1c_percent": 6.5,
+          "fasting_glucose_mg_dL": 133,
+          "ldl_mg_dL": 158,
+          "hemoglobin_g_dL": 12.0,
+          "tsh_mIU_L": 3.35
+        },
+        "notes": "No new complaints. Routine monitoring scheduled."
+      }
+    ]
+  },
+  {
+    "patient_id": "SYN-0008",
+    "name": "Arun Pillai",
+    "date_of_birth": "1990-02-24",
+    "age": 36,
+    "sex": "female",
+    "blood_group": "B+",
+    "diagnoses": [
+      {
+        "description": "Gastroesophageal reflux disease",
+        "icd10": "K21.9"
+      }
+    ],
+    "medications": [
+      {
+        "name": "Pantoprazole",
+        "dose": "40 mg",
+        "frequency": "once daily before breakfast",
+        "indication": "Gastroesophageal reflux disease"
+      }
+    ],
+    "allergies": [],
+    "visits": [
+      {
+        "visit_date": "2026-07-20",
+        "visit_type": "Routine check-up",
+        "vitals": {
+          "systolic_bp_mmHg": 130,
+          "diastolic_bp_mmHg": 72,
+          "heart_rate_bpm": 73,
+          "temperature_C": 36.8,
+          "weight_kg": 58.2,
+          "spo2_percent": 97
+        },
+        "labs": {
+          "hba1c_percent": 8.3,
+          "fasting_glucose_mg_dL": 121,
+          "ldl_mg_dL": 161,
+          "hemoglobin_g_dL": 13.9,
+          "tsh_mIU_L": 2.52
+        },
+        "notes": "Reviewed lab results; dose adjustment discussed."
+      }
+    ]
+  },
+  {
+    "patient_id": "SYN-0009",
+    "name": "Kavya Kulkarni",
+    "date_of_birth": "1993-09-18",
+    "age": 33,
+    "sex": "male",
+    "blood_group": "A-",
+    "diagnoses": [
+      {
+        "description": "Asthma, mild persistent",
+        "icd10": "J45.20"
+      }
+    ],
+    "medications": [
+      {
+        "name": "Salbutamol inhaler",
+        "dose": "100 mcg/puff",
+        "frequency": "as needed",
+        "indication": "Asthma, mild persistent"
+      }
+    ],
+    "allergies": [
+      "Sulfa drugs"
+    ],
+    "visits": [
+      {
+        "visit_date": "2026-08-09",
+        "visit_type": "Telehealth consult",
+        "vitals": {
+          "systolic_bp_mmHg": 135,
+          "diastolic_bp_mmHg": 80,
+          "heart_rate_bpm": 84,
+          "temperature_C": 36.5,
+          "weight_kg": 63.3,
+          "spo2_percent": 100
+        },
+        "labs": {
+          "hba1c_percent": 6.6,
+          "fasting_glucose_mg_dL": 168,
+          "ldl_mg_dL": 140,
+          "hemoglobin_g_dL": 12.9,
+          "tsh_mIU_L": 4.48
+        },
+        "notes": "No new complaints. Routine monitoring scheduled."
+      }
+    ]
+  },
+  {
+    "patient_id": "SYN-0010",
+    "name": "Kavya Rao",
+    "date_of_birth": "1960-02-15",
+    "age": 66,
+    "sex": "female",
+    "blood_group": "O+",
+    "diagnoses": [
+      {
+        "description": "Essential hypertension",
+        "icd10": "I10"
+      }
+    ],
+    "medications": [
+      {
+        "name": "Amlodipine",
+        "dose": "5 mg",
+        "frequency": "once daily",
+        "indication": "Essential hypertension"
+      }
+    ],
+    "allergies": [],
+    "visits": [
+      {
+        "visit_date": "2026-05-16",
+        "visit_type": "Routine check-up",
+        "vitals": {
+          "systolic_bp_mmHg": 112,
+          "diastolic_bp_mmHg": 94,
+          "heart_rate_bpm": 69,
+          "temperature_C": 36.6,
+          "weight_kg": 54.2,
+          "spo2_percent": 98
+        },
+        "labs": {
+          "hba1c_percent": 8.5,
+          "fasting_glucose_mg_dL": 148,
+          "ldl_mg_dL": 121,
+          "hemoglobin_g_dL": 11.3,
+          "tsh_mIU_L": 5.73
+        },
+        "notes": "No new complaints. Routine monitoring scheduled."
+      }
+    ]
+  },
+  {
+    "patient_id": "SYN-0011",
+    "name": "Ravi Kulkarni",
+    "date_of_birth": "1988-02-27",
+    "age": 38,
+    "sex": "female",
+    "blood_group": "O-",
+    "diagnoses": [
+      {
+        "description": "Hypothyroidism",
+        "icd10": "E03.9"
+      }
+    ],
+    "medications": [
+      {
+        "name": "Levothyroxine",
+        "dose": "50 mcg",
+        "frequency": "once daily, empty stomach",
+        "indication": "Hypothyroidism"
+      }
+    ],
+    "allergies": [
+      "Penicillin"
+    ],
+    "visits": [
+      {
+        "visit_date": "2026-11-21",
+        "visit_type": "Outpatient follow-up",
+        "vitals": {
+          "systolic_bp_mmHg": 126,
+          "diastolic_bp_mmHg": 72,
+          "heart_rate_bpm": 96,
+          "temperature_C": 37.4,
+          "weight_kg": 51.2,
+          "spo2_percent": 95
+        },
+        "labs": {
+          "hba1c_percent": 7.0,
+          "fasting_glucose_mg_dL": 168,
+          "ldl_mg_dL": 140,
+          "hemoglobin_g_dL": 12.7,
+          "tsh_mIU_L": 5.71
+        },
+        "notes": "Blood pressure slightly elevated; lifestyle counselling provided."
+      }
+    ]
+  },
+  {
+    "patient_id": "SYN-0012",
+    "name": "Suresh Pillai",
+    "date_of_birth": "1964-06-26",
+    "age": 62,
+    "sex": "female",
+    "blood_group": "B+",
+    "diagnoses": [
+      {
+        "description": "Type 2 diabetes mellitus",
+        "icd10": "E11.9"
+      },
+      {
+        "description": "Essential hypertension",
+        "icd10": "I10"
+      }
+    ],
+    "medications": [
+      {
+        "name": "Metformin",
+        "dose": "500 mg",
+        "frequency": "twice daily",
+        "indication": "Type 2 diabetes mellitus"
+      },
+      {
+        "name": "Amlodipine",
+        "dose": "5 mg",
+        "frequency": "once daily",
+        "indication": "Essential hypertension"
+      }
+    ],
+    "allergies": [
+      "Peanuts"
+    ],
+    "visits": [
+      {
+        "visit_date": "2026-06-09",
+        "visit_type": "Telehealth consult",
+        "vitals": {
+          "systolic_bp_mmHg": 129,
+          "diastolic_bp_mmHg": 86,
+          "heart_rate_bpm": 71,
+          "temperature_C": 36.6,
+          "weight_kg": 72.0,
+          "spo2_percent": 96
+        },
+        "labs": {
+          "hba1c_percent": 6.3,
+          "fasting_glucose_mg_dL": 86,
+          "ldl_mg_dL": 102,
+          "hemoglobin_g_dL": 10.7,
+          "tsh_mIU_L": 0.51
+        },
+        "notes": "Blood pressure slightly elevated; lifestyle counselling provided."
+      }
+    ]
+  },
+  {
+    "patient_id": "SYN-0013",
+    "name": "Imran Rao",
+    "date_of_birth": "2009-01-22",
+    "age": 17,
+    "sex": "female",
+    "blood_group": "AB+",
+    "diagnoses": [
+      {
+        "description": "Gastroesophageal reflux disease",
+        "icd10": "K21.9"
+      },
+      {
+        "description": "Iron deficiency anemia",
+        "icd10": "D50.9"
+      },
+      {
+        "description": "Asthma, mild persistent",
+        "icd10": "J45.20"
+      }
+    ],
+    "medications": [
+      {
+        "name": "Pantoprazole",
+        "dose": "40 mg",
+        "frequency": "once daily before breakfast",
+        "indication": "Gastroesophageal reflux disease"
+      },
+      {
+        "name": "Ferrous sulfate",
+        "dose": "200 mg",
+        "frequency": "once daily",
+        "indication": "Iron deficiency anemia"
+      },
+      {
+        "name": "Salbutamol inhaler",
+        "dose": "100 mcg/puff",
+        "frequency": "as needed",
+        "indication": "Asthma, mild persistent"
+      }
+    ],
+    "allergies": [
+      "Sulfa drugs"
+    ],
+    "visits": [
+      {
+        "visit_date": "2026-07-21",
+        "visit_type": "Telehealth consult",
+        "vitals": {
+          "systolic_bp_mmHg": 129,
+          "diastolic_bp_mmHg": 92,
+          "heart_rate_bpm": 71,
+          "temperature_C": 37.6,
+          "weight_kg": 64.4,
+          "spo2_percent": 100
+        },
+        "labs": {
+          "hba1c_percent": 8.0,
+          "fasting_glucose_mg_dL": 117,
+          "ldl_mg_dL": 121,
+          "hemoglobin_g_dL": 15.7,
+          "tsh_mIU_L": 6.09
+        },
+        "notes": "Blood pressure slightly elevated; lifestyle counselling provided."
+      },
+      {
+        "visit_date": "2026-01-08",
+        "visit_type": "Outpatient follow-up",
+        "vitals": {
+          "systolic_bp_mmHg": 150,
+          "diastolic_bp_mmHg": 93,
+          "heart_rate_bpm": 74,
+          "temperature_C": 36.8,
+          "weight_kg": 50.7,
+          "spo2_percent": 100
+        },
+        "labs": {
+          "hba1c_percent": 8.5,
+          "fasting_glucose_mg_dL": 154,
+          "ldl_mg_dL": 146,
+          "hemoglobin_g_dL": 11.8,
+          "tsh_mIU_L": 2.1
+        },
+        "notes": "No new complaints. Routine monitoring scheduled."
+      },
+      {
+        "visit_date": "2026-04-05",
+        "visit_type": "Outpatient follow-up",
+        "vitals": {
+          "systolic_bp_mmHg": 127,
+          "diastolic_bp_mmHg": 84,
+          "heart_rate_bpm": 58,
+          "temperature_C": 36.6,
+          "weight_kg": 94.2,
+          "spo2_percent": 99
+        },
+        "labs": {
+          "hba1c_percent": 6.5,
+          "fasting_glucose_mg_dL": 90,
+          "ldl_mg_dL": 109,
+          "hemoglobin_g_dL": 11.7,
+          "tsh_mIU_L": 1.46
+        },
+        "notes": "Reviewed lab results; dose adjustment discussed."
+      }
+    ]
+  },
+  {
+    "patient_id": "SYN-0014",
+    "name": "Kavya Pillai",
+    "date_of_birth": "1972-04-07",
+    "age": 54,
+    "sex": "female",
+    "blood_group": "B+",
+    "diagnoses": [
+      {
+        "description": "Type 2 diabetes mellitus",
+        "icd10": "E11.9"
+      },
+      {
+        "description": "Osteoarthritis of knee",
+        "icd10": "M17.9"
+      },
+      {
+        "description": "Hyperlipidemia",
+        "icd10": "E78.5"
+      }
+    ],
+    "medications": [
+      {
+        "name": "Metformin",
+        "dose": "500 mg",
+        "frequency": "twice daily",
+        "indication": "Type 2 diabetes mellitus"
+      },
+      {
+        "name": "Paracetamol",
+        "dose": "500 mg",
+        "frequency": "as needed, max 3 doses/day",
+        "indication": "Osteoarthritis of knee"
+      },
+      {
+        "name": "Atorvastatin",
+        "dose": "20 mg",
+        "frequency": "at bedtime",
+        "indication": "Hyperlipidemia"
+      }
+    ],
+    "allergies": [
+      "Sulfa drugs"
+    ],
+    "visits": [
+      {
+        "visit_date": "2026-03-15",
+        "visit_type": "Routine check-up",
+        "vitals": {
+          "systolic_bp_mmHg": 147,
+          "diastolic_bp_mmHg": 71,
+          "heart_rate_bpm": 83,
+          "temperature_C": 36.2,
+          "weight_kg": 62.6,
+          "spo2_percent": 96
+        },
+        "labs": {
+          "hba1c_percent": 5.5,
+          "fasting_glucose_mg_dL": 121,
+          "ldl_mg_dL": 154,
+          "hemoglobin_g_dL": 15.2,
+          "tsh_mIU_L": 4.95
+        },
+        "notes": "No new complaints. Routine monitoring scheduled."
+      }
+    ]
+  },
+  {
+    "patient_id": "SYN-0015",
+    "name": "Imran Rao",
+    "date_of_birth": "1953-12-05",
+    "age": 73,
+    "sex": "female",
+    "blood_group": "AB+",
+    "diagnoses": [
+      {
+        "description": "Gastroesophageal reflux disease",
+        "icd10": "K21.9"
+      },
+      {
+        "description": "Iron deficiency anemia",
+        "icd10": "D50.9"
+      },
+      {
+        "description": "Osteoarthritis of knee",
+        "icd10": "M17.9"
+      }
+    ],
+    "medications": [
+      {
+        "name": "Pantoprazole",
+        "dose": "40 mg",
+        "frequency": "once daily before breakfast",
+        "indication": "Gastroesophageal reflux disease"
+      },
+      {
+        "name": "Ferrous sulfate",
+        "dose": "200 mg",
+        "frequency": "once daily",
+        "indication": "Iron deficiency anemia"
+      },
+      {
+        "name": "Paracetamol",
+        "dose": "500 mg",
+        "frequency": "as needed, max 3 doses/day",
+        "indication": "Osteoarthritis of knee"
+      }
+    ],
+    "allergies": [
+      "Sulfa drugs"
+    ],
+    "visits": [
+      {
+        "visit_date": "2026-03-13",
+        "visit_type": "Telehealth consult",
+        "vitals": {
+          "systolic_bp_mmHg": 158,
+          "diastolic_bp_mmHg": 86,
+          "heart_rate_bpm": 94,
+          "temperature_C": 37.4,
+          "weight_kg": 86.6,
+          "spo2_percent": 100
+        },
+        "labs": {
+          "hba1c_percent": 7.5,
+          "fasting_glucose_mg_dL": 140,
+          "ldl_mg_dL": 80,
+          "hemoglobin_g_dL": 10.7,
+          "tsh_mIU_L": 1.17
+        },
+        "notes": "Reviewed lab results; dose adjustment discussed."
+      },
+      {
+        "visit_date": "2026-02-23",
+        "visit_type": "Routine check-up",
+        "vitals": {
+          "systolic_bp_mmHg": 138,
+          "diastolic_bp_mmHg": 87,
+          "heart_rate_bpm": 61,
+          "temperature_C": 37.1,
+          "weight_kg": 78.1,
+          "spo2_percent": 100
+        },
+        "labs": {
+          "hba1c_percent": 6.2,
+          "fasting_glucose_mg_dL": 149,
+          "ldl_mg_dL": 70,
+          "hemoglobin_g_dL": 12.9,
+          "tsh_mIU_L": 0.81
+        },
+        "notes": "Patient reports stable symptoms. Continue current regimen."
+      },
+      {
+        "visit_date": "2026-09-27",
+        "visit_type": "Outpatient follow-up",
+        "vitals": {
+          "systolic_bp_mmHg": 157,
+          "diastolic_bp_mmHg": 93,
+          "heart_rate_bpm": 88,
+          "temperature_C": 36.6,
+          "weight_kg": 51.6,
+          "spo2_percent": 97
+        },
+        "labs": {
+          "hba1c_percent": 6.1,
+          "fasting_glucose_mg_dL": 134,
+          "ldl_mg_dL": 99,
+          "hemoglobin_g_dL": 14.4,
+          "tsh_mIU_L": 6.06
+        },
+        "notes": "No new complaints. Routine monitoring scheduled."
+      }
+    ]
+  }
+]

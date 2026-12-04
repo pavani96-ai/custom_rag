@@ -1,50 +1,128 @@
-"""Tests for routing chat turns to a table answer. Routers, databases, and models are fakes."""
+"""Tests for routing chat turns to a table answer or to document chat.
+
+Routers, databases, and models are fakes.
+"""
 
 from types import SimpleNamespace
 from unittest.mock import Mock
 from uuid import uuid4
 
 from app.api import answer_pipeline, question_router, routes
+from app.observability.timing import StageClock
+from app.schema.models import Answer
 
 
 def _table_decision() -> SimpleNamespace:
     """Build a router decision that names one table."""
-    return SimpleNamespace(route="table", dataset_number=1, sub_questions=[], reason="test")
+    return SimpleNamespace(route="sql", dataset_number=1, reason="test")
 
 
-def test_routed_table_answer_returns_text_for_table_route(monkeypatch) -> None:
-    """A table decision returns the table answer text."""
-    monkeypatch.setattr(question_router, "list_datasets", lambda conn, cid: [])
-    monkeypatch.setattr(question_router, "_decide", lambda s, q, d: _table_decision())
+def _route_chat(monkeypatch, decision, **patches) -> question_router.RoutedChat | None:
+    """Run routed_chat_answer with the given router decision and patched helpers."""
+    monkeypatch.setattr(question_router, "list_datasets", lambda conn, cid: [object()])
+    monkeypatch.setattr(question_router, "ready_documents", lambda conn, cid: [])
+    monkeypatch.setattr(question_router, "_decide", lambda s, q, d, docs: decision)
+    for name, value in patches.items():
+        monkeypatch.setattr(question_router, name, value)
+    return question_router.routed_chat_answer(Mock(), Mock(), uuid4(), "Question?", Mock())
+
+
+def _patch_turn(monkeypatch, conversation_id=None) -> dict:
+    """Patch the conversation open and the save; return the dict that collects the save."""
+    saved: dict = {}
     monkeypatch.setattr(
-        question_router,
-        "_answer_table",
-        lambda *args: SimpleNamespace(answer="12 Europe pending"),
+        answer_pipeline, "_open_turn", lambda *args: (conversation_id or uuid4(), [], "")
     )
-    text = question_router.routed_table_answer(Mock(), Mock(), uuid4(), "How many?")
-    assert text == "12 Europe pending"
+
+    def fake_persist(settings, cid, question, answer, citations) -> str:
+        saved.update(question=question, answer=answer, citations=citations)
+        return "message-1"
+
+    monkeypatch.setattr(answer_pipeline, "persist_turn", fake_persist)
+    return saved
 
 
-def test_routed_table_answer_returns_none_for_documents_route(monkeypatch) -> None:
-    """A documents decision leaves the question to the document path."""
-    monkeypatch.setattr(question_router, "list_datasets", lambda conn, cid: [])
-    monkeypatch.setattr(
-        question_router,
-        "_decide",
-        lambda s, q, d: SimpleNamespace(route="documents", sub_questions=[]),
+def test_routed_chat_answer_yields_table_answer(monkeypatch) -> None:
+    """A sql decision yields the table answer as one delta."""
+    answer = Answer(answer="12 Europe pending", sources=[], retrieved_contexts=None)
+    result = _route_chat(monkeypatch, _table_decision(), _answer_table=lambda *args: answer)
+    assert result.route == "sql"
+    assert list(result.deltas) == ["12 Europe pending"]
+
+
+def test_routed_chat_answer_returns_none_for_hybrid_route(monkeypatch) -> None:
+    """A hybrid decision leaves the question to the document path."""
+    decision = SimpleNamespace(route="hybrid", dataset_number=None)
+    assert _route_chat(monkeypatch, decision) is None
+
+
+def test_routed_chat_answer_streams_the_multistep_answer(monkeypatch) -> None:
+    """A multistep decision runs the plan first, then streams the final answer in pieces."""
+    decision = SimpleNamespace(route="multistep", dataset_number=None)
+    results = [object()]
+    seen: list = []
+    monkeypatch.setattr(question_router, "build_plan_llm", lambda settings, level: "llm")
+
+    def stream(llm, question, step_results):
+        """Record the step results and stream two pieces."""
+        seen.append(step_results)
+        return iter(["com", "bined"])
+
+    result = _route_chat(
+        monkeypatch,
+        decision,
+        _run_multistep=lambda *args: results,
+        synthesize_stream=stream,
     )
-    assert question_router.routed_table_answer(Mock(), Mock(), uuid4(), "Why?") is None
+    assert seen == [results]
+    assert result.route == "multistep"
+    assert list(result.deltas) == ["com", "bined"]
 
 
-def test_routed_table_answer_returns_none_when_table_fails(monkeypatch) -> None:
+def test_routed_chat_answer_leaves_failed_plans_to_document_chat(monkeypatch) -> None:
+    """When planning fails, chat uses its streamed document path."""
+    decision = SimpleNamespace(route="multistep", dataset_number=None)
+    assert _route_chat(monkeypatch, decision, _run_multistep=lambda *args: None) is None
+
+
+def test_routed_chat_answer_streams_the_summary(monkeypatch) -> None:
+    """A summary streams its heading, the summary pieces, then the note about left-out chunks."""
+    decision = SimpleNamespace(route="summary", document_number=1)
+    document = SimpleNamespace(document_id="doc-1", filename="policy.pdf")
+    monkeypatch.setattr(question_router, "document_for", lambda d, docs: document)
+    result = _route_chat(
+        monkeypatch,
+        decision,
+        fetch_summary_texts=lambda settings, ids: (["a", "b"], 3),
+        _profile_text=lambda *args: "",
+        stream_summary=lambda settings, question, texts, profile: iter(["Returns ", "30 days."]),
+    )
+    assert result.route == "summary"
+    pieces = list(result.deltas)
+    assert pieces[:3] == ["## policy.pdf\n\n", "Returns ", "30 days."]
+    assert "2 of 3 chunks" in pieces[3]
+
+
+def test_routed_chat_answer_leaves_failed_summaries_to_document_chat(monkeypatch) -> None:
+    """A summary that fails before streaming leaves the turn to document chat."""
+    decision = SimpleNamespace(route="summary", document_number=1)
+    document = SimpleNamespace(document_id="doc-1", filename="policy.pdf")
+    monkeypatch.setattr(question_router, "document_for", lambda d, docs: document)
+
+    def broken(settings, ids):
+        """Fail like a search outage."""
+        raise RuntimeError("search down")
+
+    result = _route_chat(monkeypatch, decision, fetch_summary_texts=broken)
+    assert result is None
+
+
+def test_routed_chat_answer_returns_none_when_table_fails(monkeypatch) -> None:
     """If the table query fails, the caller falls back to documents."""
-    monkeypatch.setattr(question_router, "list_datasets", lambda conn, cid: [])
-    monkeypatch.setattr(question_router, "_decide", lambda s, q, d: _table_decision())
-    monkeypatch.setattr(question_router, "_answer_table", lambda *args: None)
-    assert question_router.routed_table_answer(Mock(), Mock(), uuid4(), "How many?") is None
+    assert _route_chat(monkeypatch, _table_decision(), _answer_table=lambda *args: None) is None
 
 
-def test_table_chat_opens_turn_before_streaming(monkeypatch) -> None:
+def test_routed_chat_events_opens_turn_before_streaming(monkeypatch) -> None:
     """The conversation is opened when the events are built, not when they are streamed.
 
     The route's database connection closes after the route returns, so a lazy open fails.
@@ -57,25 +135,18 @@ def test_table_chat_opens_turn_before_streaming(monkeypatch) -> None:
 
     monkeypatch.setattr(answer_pipeline, "_open_turn", fake_open)
     body = SimpleNamespace(query="How many?", conversation_id=None)
-    answer_pipeline.table_chat_events(Mock(), uuid4(), "ws", body, Mock(), uuid4(), "12")
+    answer_pipeline.routed_chat_events(Mock(), uuid4(), "ws", body, Mock(), uuid4(), iter(["12"]))
     assert opened == [True]
 
 
-def test_table_chat_events_streams_and_saves_turn(monkeypatch) -> None:
-    """A table answer streams as one delta and is saved with no citations."""
+def test_routed_chat_events_streams_and_saves_turn(monkeypatch) -> None:
+    """A routed answer streams as one delta and is saved with no citations."""
     conversation_id = uuid4()
-    saved: dict = {}
-    monkeypatch.setattr(answer_pipeline, "_open_turn", lambda *args: (conversation_id, [], ""))
-
-    def fake_persist(settings, cid, question, answer, citations) -> str:
-        saved.update(question=question, answer=answer, citations=citations)
-        return "message-1"
-
-    monkeypatch.setattr(answer_pipeline, "persist_turn", fake_persist)
+    saved = _patch_turn(monkeypatch, conversation_id)
     body = SimpleNamespace(query="How many Europe pending?", conversation_id=None)
     events = list(
-        answer_pipeline.table_chat_events(
-            Mock(), uuid4(), "ws", body, Mock(), uuid4(), "12 Europe pending"
+        answer_pipeline.routed_chat_events(
+            Mock(), uuid4(), "ws", body, Mock(), uuid4(), iter(["12 Europe pending"])
         )
     )
     assert len(events) == 3
@@ -89,29 +160,133 @@ def test_table_chat_events_streams_and_saves_turn(monkeypatch) -> None:
     }
 
 
-def test_chat_stream_uses_table_path_when_router_picks_table(monkeypatch) -> None:
-    """The chat route streams the table path and skips document chat."""
-    table_events = Mock(return_value=iter([]))
-    document_events = Mock(return_value=iter([]))
+def test_routed_chat_events_sends_each_delta(monkeypatch) -> None:
+    """Each delta is its own SSE delta frame, then the turn is saved once."""
+    saved = _patch_turn(monkeypatch)
+    body = SimpleNamespace(query="Which patient?", conversation_id=None)
+    events = list(
+        answer_pipeline.routed_chat_events(
+            Mock(), uuid4(), "ws", body, Mock(), uuid4(), iter(["SYN-0014", " has 154"])
+        )
+    )
+    assert [event.split("\n")[0] for event in events] == [
+        "event: conversation",
+        "event: delta",
+        "event: delta",
+        "event: done",
+    ]
+    assert saved["answer"] == "SYN-0014 has 154"
+
+
+def test_routed_chat_events_removes_citation_markers(monkeypatch) -> None:
+    """Citation markers are removed, so the turn saves without citations."""
+    saved = _patch_turn(monkeypatch)
+    body = SimpleNamespace(query="Which patient?", conversation_id=None)
+    deltas = iter(["SYN-0014 has 154 mg/dL [", "1]."])
+    events = list(
+        answer_pipeline.routed_chat_events(Mock(), uuid4(), "ws", body, Mock(), uuid4(), deltas)
+    )
+    assert "[1]" not in saved["answer"]
+    assert saved["citations"] == []
+    assert all("[1]" not in event for event in events)
+
+
+def _patch_chat_stream(monkeypatch, rewritten: str = "How many?") -> SimpleNamespace:
+    """Patch the collection check, turn opening, and rewrite; return the opened turn."""
+    turn = SimpleNamespace(conversation_id=uuid4(), history=[], summary="")
     monkeypatch.setattr(routes, "authorize_collection", lambda *args, **kwargs: "ws")
-    monkeypatch.setattr(routes, "routed_table_answer", lambda *args: "12")
-    monkeypatch.setattr(routes, "table_chat_events", table_events)
+    monkeypatch.setattr(routes, "open_chat_turn", lambda *args: turn)
+    monkeypatch.setattr(routes, "rewrite_follow_up", lambda *args: rewritten)
+    return turn
+
+
+def test_chat_stream_routes_the_rewritten_follow_up(monkeypatch) -> None:
+    """The router and document search get the rewritten question; the turn is opened once."""
+    turn = _patch_chat_stream(monkeypatch, rewritten="Average hourly rate at store S03?")
+    asked: list[str] = []
+    document_events = Mock(return_value=iter([]))
+    monkeypatch.setattr(
+        routes, "routed_chat_answer", lambda conn, emb, cid, question, s: asked.append(question)
+    )
+    monkeypatch.setattr(routes, "chat_events", document_events)
+    body = SimpleNamespace(query="What is their average rate?", conversation_id=uuid4())
+    routes.chat_stream(uuid4(), body, Mock(), Mock(), Mock(), uuid4())
+    assert asked == ["Average hourly rate at store S03?"]
+    kwargs = document_events.call_args.kwargs
+    assert kwargs["turn"] is turn
+    assert kwargs["search_query"] == "Average hourly rate at store S03?"
+    assert isinstance(kwargs["clock"], StageClock)
+
+
+def test_chat_stream_uses_routed_path_when_router_answers(monkeypatch) -> None:
+    """A table answer streams through the routed path and skips document chat."""
+    routed_events = Mock(return_value=iter([]))
+    document_events = Mock(return_value=iter([]))
+    _patch_chat_stream(monkeypatch)
+    routed = question_router.RoutedChat("sql", iter(["table answer"]))
+    monkeypatch.setattr(routes, "routed_chat_answer", lambda *args: routed)
+    monkeypatch.setattr(routes, "routed_chat_events", routed_events)
     monkeypatch.setattr(routes, "chat_events", document_events)
     body = SimpleNamespace(query="How many?", conversation_id=None)
     routes.chat_stream(uuid4(), body, Mock(), Mock(), Mock(), uuid4())
-    table_events.assert_called_once()
+    routed_events.assert_called_once()
     document_events.assert_not_called()
 
 
 def test_chat_stream_uses_document_path_otherwise(monkeypatch) -> None:
-    """Without a table answer, the chat route uses document chat as before."""
-    table_events = Mock(return_value=iter([]))
+    """Without a routed answer, the chat route uses document chat as before."""
+    routed_events = Mock(return_value=iter([]))
     document_events = Mock(return_value=iter([]))
-    monkeypatch.setattr(routes, "authorize_collection", lambda *args, **kwargs: "ws")
-    monkeypatch.setattr(routes, "routed_table_answer", lambda *args: None)
-    monkeypatch.setattr(routes, "table_chat_events", table_events)
+    _patch_chat_stream(monkeypatch)
+    monkeypatch.setattr(routes, "routed_chat_answer", lambda *args: None)
+    monkeypatch.setattr(routes, "routed_chat_events", routed_events)
     monkeypatch.setattr(routes, "chat_events", document_events)
     body = SimpleNamespace(query="Why?", conversation_id=None)
     routes.chat_stream(uuid4(), body, Mock(), Mock(), Mock(), uuid4())
     document_events.assert_called_once()
-    table_events.assert_not_called()
+    routed_events.assert_not_called()
+
+
+def test_routed_turn_records_first_token_with_its_route(monkeypatch) -> None:
+    """A routed turn records its first-token time on the request's clock, labeled by route."""
+    _patch_turn(monkeypatch)
+    recorded: list[tuple[float, str]] = []
+    monkeypatch.setattr(
+        answer_pipeline, "record_first_token", lambda ms, route: recorded.append((ms, route))
+    )
+    clock = StageClock()
+    body = SimpleNamespace(query="How many?", conversation_id=None)
+    events = answer_pipeline.routed_chat_events(
+        Mock(), uuid4(), "ws", body, Mock(), uuid4(), iter(["9"]), route="multistep", clock=clock
+    )
+    list(events)
+    assert [route for _, route in recorded] == ["multistep"]
+    assert recorded[0][0] == clock.elapsed_ms("first_token")
+
+
+def test_chat_stream_starts_the_clock_before_rewrite_and_routing(monkeypatch) -> None:
+    """The first-token clock starts when the request arrives, so it includes the rewrite and
+    the router, and the same clock reaches the routed turn."""
+    order: list[str] = []
+    clocks: list = []
+
+    def make_clock() -> StageClock:
+        """Record when the clock is created."""
+        order.append("clock")
+        clocks.append(StageClock())
+        return clocks[-1]
+
+    _patch_chat_stream(monkeypatch)
+    monkeypatch.setattr(routes, "StageClock", make_clock)
+    monkeypatch.setattr(
+        routes, "rewrite_follow_up", lambda *args: order.append("rewrite") or "How many?"
+    )
+    routed = question_router.RoutedChat("sql", iter(["9"]))
+    monkeypatch.setattr(routes, "routed_chat_answer", lambda *args: order.append("route") or routed)
+    routed_events = Mock(return_value=iter([]))
+    monkeypatch.setattr(routes, "routed_chat_events", routed_events)
+    body = SimpleNamespace(query="How many?", conversation_id=None)
+    routes.chat_stream(uuid4(), body, Mock(), Mock(), Mock(), uuid4())
+    assert order == ["clock", "rewrite", "route"]
+    assert routed_events.call_args.kwargs["clock"] is clocks[0]
+    assert routed_events.call_args.kwargs["route"] == "sql"

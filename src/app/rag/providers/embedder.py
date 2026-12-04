@@ -9,7 +9,13 @@ from llama_index.embeddings.jinaai import JinaEmbedding
 
 from app.config.settings import Settings, get_settings
 from app.exception_handling.exceptions import EmbeddingError
+from app.observability.metrics import (
+    record_provider_error,
+    record_provider_retry,
+    record_rate_limited,
+)
 
+JINA_PROVIDER = "jina"
 RATE_LIMIT_RETRIES = 3
 RATE_LIMIT_WAIT_SECONDS = 62
 
@@ -48,6 +54,7 @@ class JinaEmbedder:
         try:
             return self._embed_with_retry(texts)
         except (RuntimeError, KeyError, requests.RequestException) as error:
+            record_provider_error(JINA_PROVIDER, error)
             raise EmbeddingError("Jina embedding request failed.") from error
 
     def _embed_with_retry(self, texts: list[str]) -> list[list[float]]:
@@ -56,8 +63,12 @@ class JinaEmbedder:
             try:
                 return self._model.get_text_embedding_batch(texts)
             except RuntimeError as error:
-                if not _is_rate_limit(error) or attempt == RATE_LIMIT_RETRIES - 1:
+                if not _is_rate_limit(error):
                     raise
+                record_rate_limited(JINA_PROVIDER)
+                if attempt == RATE_LIMIT_RETRIES - 1:
+                    raise
+                record_provider_retry(JINA_PROVIDER)
                 time.sleep(RATE_LIMIT_WAIT_SECONDS)
         raise RuntimeError("Jina retry loop ended without a result.")
 

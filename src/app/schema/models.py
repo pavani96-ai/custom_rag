@@ -4,7 +4,7 @@ from datetime import datetime
 from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, FiniteFloat
+from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, model_validator
 
 ResponseFormat = Literal["auto", "prose", "bullets"]
 ResponseLength = Literal["brief", "standard", "detailed"]
@@ -76,6 +76,32 @@ class SearchIn(BaseModel):
     top_k: int = Field(default=5, ge=1, le=20)
 
 
+class HistoryMessage(BaseModel):
+    """One earlier message of a conversation, sent with an /ask follow-up."""
+
+    role: Literal["user", "assistant"]
+    content: str = Field(min_length=1, max_length=8000)
+
+
+class AskIn(SearchIn):
+    """One question for /ask, optionally a follow-up in a conversation.
+
+    Send history (earlier messages, oldest first) or the conversation_id of a saved chat, not
+    both. Either one lets a follow-up be rewritten into a question that stands on its own.
+    /ask reads the conversation but never saves to it.
+    """
+
+    history: list[HistoryMessage] = Field(default_factory=list, max_length=20)
+    conversation_id: UUID | None = None
+
+    @model_validator(mode="after")
+    def one_history_source(self) -> "AskIn":
+        """Reject a request that sends both history and a conversation ID."""
+        if self.history and self.conversation_id is not None:
+            raise ValueError("Send history or conversation_id, not both.")
+        return self
+
+
 class Passage(BaseModel):
     chunk_id: UUID
     document_id: UUID
@@ -97,9 +123,18 @@ class CitedPassage(BaseModel):
 
 
 class Answer(BaseModel):
+    """An answer, its cited passages, and the route that answered it (None when not routed).
+
+    route is the pipeline that produced the answer, so a table or summary that fell back to
+    document search reports hybrid. standalone_question is the follow-up as it was rewritten
+    and answered; it is set only when the rewrite changed the question.
+    """
+
     answer: str
     sources: list[CitedPassage]
     retrieved_contexts: list[CitedPassage] | None = None
+    route: Literal["hybrid", "sql", "summary", "multistep"] | None = None
+    standalone_question: str | None = None
 
 
 class EmbeddingItem(BaseModel):
@@ -164,8 +199,7 @@ class ConversationDetail(BaseModel):
     messages: list[MessageOut]
 
 
-RouteKind = Literal["documents", "table", "parallel", "multistep"]
-SourceKind = Literal["documents", "table"]
+RouteKind = Literal["hybrid", "sql", "summary", "multistep"]
 
 
 class DatasetSummary(BaseModel):
@@ -177,22 +211,67 @@ class DatasetSummary(BaseModel):
     columns: list[str]
 
 
-class SubQuestion(BaseModel):
-    """One part of a composed question. dataset_number is 1-based and set for table sources."""
+class DocumentSummary(BaseModel):
+    """One ready document in a collection, as the question router sees it."""
 
-    text: str = Field(max_length=500)
-    source: SourceKind
-    dataset_number: int | None = None
+    document_id: str
+    filename: str
+
+
+class StepInput(BaseModel):
+    """A value one plan step takes from an earlier step, under a variable name."""
+
+    name: str = Field(description="Variable name, as used in {name} in the step question.")
+    step: int = Field(description="ID of the earlier step whose answer fills this variable.")
+
+
+class PlanStep(BaseModel):
+    """One sub-question of a plan, its source, and the earlier steps it needs."""
+
+    id: int = Field(description="Step number, starting at 1, in the order the steps run.")
+    question: str = Field(description="The sub-question. Write {name} for each input value.")
+    source: Literal["table", "documents"] = Field(
+        description="table for a numbered table; documents for the uploaded documents."
+    )
+    table_number: int | None = Field(
+        default=None, description="Number of the table a table step uses. None for documents."
+    )
+    join_tables: list[int] = Field(
+        default_factory=list,
+        description=(
+            "Numbers of other tables this table step joins with table_number, only when one "
+            "table does not hold every column the step needs. Empty for most steps."
+        ),
+    )
+    output: str = Field(
+        default="", description="Short name of the value this step produces, e.g. patient ID."
+    )
+    depends_on: list[int] = Field(
+        default_factory=list, description="IDs of earlier steps that must finish first."
+    )
+    inputs: list[StepInput] = Field(
+        default_factory=list, description="Values taken from earlier steps."
+    )
+
+
+class QueryPlan(BaseModel):
+    """The sub-questions that together answer one user question."""
+
+    steps: list[PlanStep]
 
 
 class RouteDecision(BaseModel):
-    """The router's choice for one question. dataset_number is 1-based in the prompt list.
+    """The router's choice for one question. The router writes no query text.
 
-    The parallel and multistep routes carry ordered sub_questions. Parallel parts need no
-    answer from each other; multistep parts run in order and each may use the earlier answers.
+    hybrid: keyword and vector search over the documents.
+    sql: a question over one table; dataset_number is 1-based in the router's list.
+    summary: summarizes one document; document_number is 1-based in the router's list.
+    multistep: several parts, or one part needs another's answer, from tables, documents, or
+    both. Answered by plan-and-execute.
     """
 
     route: RouteKind
     dataset_number: int | None = None
-    sub_questions: list[SubQuestion] = Field(default_factory=list)
+    document_number: int | None = None
+    confidence: float = Field(default=0.0, ge=0.0, le=1.0)
     reason: str = Field(default="", max_length=300)

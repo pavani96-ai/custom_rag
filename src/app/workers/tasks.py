@@ -8,12 +8,14 @@ from opensearchpy import OpenSearch
 
 from app.config.settings import Settings, get_settings
 from app.observability import get_logger
+from app.observability.metrics import record_job_outcome
 from app.rag.ingestion.indexing import IndexJob, index_document
 from app.rag.providers.embedder import JinaEmbedder
 from app.rag.storage.document_storage import build_storage
 from app.workers.celery_app import celery_app
 
 logger = get_logger(__name__)
+INDEX_TASK_NAME = "ingestion.index_document"
 
 
 @celery_app.task(name="ingestion.heartbeat")
@@ -35,16 +37,22 @@ def index_document_task(
     """Index one stored document. Connections are opened per task and closed on exit."""
     settings = get_settings()
     job = IndexJob(job_id, document_id, collection_id, workspace_id, filename, storage_key)
-    with _task_clients(settings) as (conn, search):
-        _lock_document(conn, document_id)
-        return index_document(
-            conn=conn,
-            storage=build_storage(settings),
-            embedder=JinaEmbedder(settings, "retrieval.passage"),
-            search=search,
-            job=job,
-            settings=settings,
-        )
+    try:
+        with _task_clients(settings) as (conn, search):
+            _lock_document(conn, document_id)
+            chunk_count = index_document(
+                conn=conn,
+                storage=build_storage(settings),
+                embedder=JinaEmbedder(settings, "retrieval.passage"),
+                search=search,
+                job=job,
+                settings=settings,
+            )
+    except Exception:
+        record_job_outcome(INDEX_TASK_NAME, "raised")
+        raise
+    record_job_outcome(INDEX_TASK_NAME, "completed")
+    return chunk_count
 
 
 @contextmanager

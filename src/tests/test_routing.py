@@ -1,163 +1,260 @@
-"""Tests for the question router. The model is a fake; no provider call is made."""
+"""Tests for the decision-model router: query types, table numbers, decomposition, fallbacks.
+
+The TypeSafe client is a fake. No provider calls are made.
+"""
 
 from types import SimpleNamespace
 from typing import Any
 
-from app.rag.routing.classifier import (
-    FALLBACK_REASON,
-    classify_question,
-    table_for,
-)
-from app.schema.models import DatasetSummary, RouteDecision, SubQuestion
+import pytest
+from pydantic import SecretStr
+
+from app.config.settings import get_settings
+from app.rag.providers import typesafe
+from app.rag.routing import classifier
+from app.rag.routing.classifier import classify_question, table_for
+from app.schema.models import DatasetSummary, DocumentSummary, RouteDecision
 
 DATASETS = [
     DatasetSummary(
         table_name="d_aaa", sheet_name="Jan", filename="sales.xlsx", columns=["item", "revenue"]
     ),
     DatasetSummary(
-        table_name="d_bbb", sheet_name="data", filename="feedback.csv", columns=["product"]
+        table_name="d_bbb", sheet_name="Patients", filename="records.json", columns=["id", "age"]
     ),
 ]
 
 
-class FakeStructuredLLM:
-    """Returns a fixed parsed object from complete(), or raises when given an exception."""
+class FakeClient:
+    """Stands in for the TypeSafe client. Returns the configured answers."""
 
-    def __init__(self, raw: Any = None, error: Exception | None = None) -> None:
-        self.raw = raw
+    def __init__(
+        self,
+        query_type: str | None = "hybrid",
+        dataset: str | None = None,
+        whole_document: float | None = 1.0,
+        error: Exception | None = None,
+        document: str | None = None,
+    ) -> None:
+        self.query_type = query_type
+        self.dataset = dataset
+        self.document = document
+        self.whole_document = whole_document
         self.error = error
-        self.prompts: list[str] = []
+        self.calls: list[dict[str, Any]] = []
 
-    def as_structured_llm(self, output_cls: type) -> "FakeStructuredLLM":
-        """Return self, asserting the router asks for a RouteDecision."""
-        assert output_cls is RouteDecision
-        return self
-
-    def complete(self, prompt: str) -> SimpleNamespace:
-        """Record the prompt and return the scripted object, or raise the scripted error."""
-        self.prompts.append(prompt)
+    def system_one(self, state: str, questions: dict, model: str | None = None) -> Any:
+        """Record the request and return a response with the configured answers."""
+        self.calls.append({"state": state, "questions": questions, "model": model})
         if self.error is not None:
             raise self.error
-        return SimpleNamespace(raw=self.raw)
+        answers = {}
+        if self.query_type is not None:
+            answers["query_type"] = SimpleNamespace(
+                type="choice", choice=self.query_type, confidence=0.9
+            )
+        if self.dataset is not None:
+            answers["dataset"] = SimpleNamespace(type="choice", choice=self.dataset, confidence=0.8)
+        if self.document is not None:
+            answers["document"] = SimpleNamespace(
+                type="choice", choice=self.document, confidence=0.8
+            )
+        if self.whole_document is not None:
+            answers["whole_document"] = SimpleNamespace(type="noul", noul=self.whole_document)
+        return SimpleNamespace(model=model, answers=answers)
 
 
-def test_documents_route_is_returned_as_is() -> None:
-    """A documents answer needs no dataset and passes through unchanged."""
-    llm = FakeStructuredLLM(RouteDecision(route="documents", reason="policy text"))
-    decision = classify_question(llm, "What is the leave policy?", DATASETS)
-    assert decision.route == "documents"
-    assert table_for(decision, DATASETS) is None
-
-
-def test_table_route_maps_number_to_internal_table_name() -> None:
-    """The model answers with a dataset number, and the router maps it to the table name."""
-    llm = FakeStructuredLLM(RouteDecision(route="table", dataset_number=1, reason="sums revenue"))
-    decision = classify_question(llm, "Total revenue?", DATASETS)
-    assert decision.route == "table"
-    assert table_for(decision, DATASETS) == "d_aaa"
-
-
-def test_prompt_lists_datasets_without_internal_ids() -> None:
-    """Table names are operational IDs, so the prompt shows numbers, files, and columns only."""
-    llm = FakeStructuredLLM(RouteDecision(route="documents"))
-    classify_question(llm, "Q?", DATASETS)
-    prompt = llm.prompts[0]
-    assert "1. file: sales.xlsx, sheet: Jan, columns: item, revenue" in prompt
-    assert "d_aaa" not in prompt and "d_bbb" not in prompt
-
-
-def test_model_error_falls_back_to_documents() -> None:
-    """A failed model call never fails the turn; it routes to documents."""
-    llm = FakeStructuredLLM(error=RuntimeError("provider down"))
-    decision = classify_question(llm, "Total?", DATASETS)
-    assert decision.route == "documents"
-    assert decision.reason == FALLBACK_REASON
-
-
-def test_unexpected_answer_type_falls_back_to_documents() -> None:
-    """A reply that is not a RouteDecision is treated as no answer."""
-    llm = FakeStructuredLLM(raw="table please")
-    assert classify_question(llm, "Total?", DATASETS).route == "documents"
-
-
-def test_table_route_with_unknown_number_falls_back_to_documents() -> None:
-    """A table answer that points at no dataset is not trusted."""
-    llm = FakeStructuredLLM(RouteDecision(route="table", dataset_number=9))
-    decision = classify_question(llm, "Total?", DATASETS)
-    assert decision.route == "documents"
-    assert table_for(decision, DATASETS) is None
-
-
-def part(text: str, source: str = "documents", number: int | None = None) -> SubQuestion:
-    """Build one sub-question for a router answer."""
-    return SubQuestion(text=text, source=source, dataset_number=number)  # type: ignore[arg-type]
-
-
-def test_parallel_route_keeps_ordered_parts_with_their_tables() -> None:
-    """Independent parts keep their order, and table parts resolve to their table names."""
-    raw = RouteDecision(
-        route="parallel",
-        sub_questions=[part("total revenue", "table", 1), part("leave policy")],
+def capture_warnings(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, dict]]:
+    """Record every warning event and its fields."""
+    events: list[tuple[str, dict]] = []
+    monkeypatch.setattr(
+        classifier.logger, "warning", lambda event, **details: events.append((event, details))
     )
-    decision = classify_question(FakeStructuredLLM(raw), "Revenue and policy?", DATASETS)
-    assert decision.route == "parallel"
-    assert [p.text for p in decision.sub_questions] == ["total revenue", "leave policy"]
-    assert decision.sub_questions[0].dataset_number == 1
-
-
-def test_multistep_route_keeps_part_order() -> None:
-    """Dependent parts keep the order the router gave them."""
-    raw = RouteDecision(
-        route="multistep",
-        sub_questions=[part("which product sold most", "table", 1), part("what does the note say")],
-    )
-    decision = classify_question(FakeStructuredLLM(raw), "Q?", DATASETS)
-    assert decision.route == "multistep"
-    assert [p.text for p in decision.sub_questions][0] == "which product sold most"
-
-
-def test_table_part_with_unknown_number_becomes_a_document_part() -> None:
-    """A table part that names no dataset is answered from documents instead."""
-    raw = RouteDecision(
-        route="parallel",
-        sub_questions=[part("total", "table", 9), part("policy")],
-    )
-    decision = classify_question(FakeStructuredLLM(raw), "Q?", DATASETS)
-    assert decision.sub_questions[0].source == "documents"
-
-
-def test_single_table_part_collapses_to_table_route() -> None:
-    """A composed answer with one usable table part is just a table question."""
-    raw = RouteDecision(route="multistep", sub_questions=[part("total", "table", 1)])
-    decision = classify_question(FakeStructuredLLM(raw), "Total?", DATASETS)
-    assert decision.route == "table"
-    assert table_for(decision, DATASETS) == "d_aaa"
-
-
-def test_single_document_part_collapses_to_documents_route() -> None:
-    """A composed answer with one document part is just a document question."""
-    raw = RouteDecision(route="parallel", sub_questions=[part("policy")])
-    assert classify_question(FakeStructuredLLM(raw), "Q?", DATASETS).route == "documents"
-
-
-def test_composed_route_with_no_parts_falls_back_to_documents() -> None:
-    """A parallel answer with no sub-questions is not trusted."""
-    raw = RouteDecision(route="parallel", sub_questions=[part("   ")])
-    decision = classify_question(FakeStructuredLLM(raw), "Q?", DATASETS)
-    assert decision.route == "documents"
-    assert decision.reason == FALLBACK_REASON
-
-
-def test_composed_route_keeps_at_most_four_parts() -> None:
-    """More than four parts is cut to four, so one question cannot fan out without limit."""
-    raw = RouteDecision(route="parallel", sub_questions=[part(f"part {i}") for i in range(6)])
-    decision = classify_question(FakeStructuredLLM(raw), "Q?", DATASETS)
-    assert len(decision.sub_questions) == 4
+    return events
 
 
 def test_no_tables_skips_the_model() -> None:
-    """With no datasets in the collection, the model is not called at all."""
-    llm = FakeStructuredLLM(RouteDecision(route="table", dataset_number=1))
-    decision = classify_question(llm, "Total?", [])
-    assert decision.route == "documents"
-    assert llm.prompts == []
+    """Without tables the model is not called, and the question is answered by hybrid search."""
+    client = FakeClient(query_type="sql", dataset="1")
+    decision = classify_question(client, "jev-latest", "How many?", [])
+    assert decision.route == "hybrid"
+    assert client.calls == []
+
+
+def test_hybrid_route_passes_through() -> None:
+    """A hybrid choice is returned without a table number."""
+    decision = classify_question(FakeClient(query_type="hybrid"), "m", "Why?", DATASETS)
+    assert decision.route == "hybrid"
+    assert decision.dataset_number is None
+
+
+def test_multistep_route_passes_through() -> None:
+    """A multistep choice is returned as chosen, for plan-and-execute, with no table number."""
+    decision = classify_question(FakeClient(query_type="multistep"), "m", "A and B?", DATASETS)
+    assert decision.route == "multistep"
+    assert decision.dataset_number is None
+
+
+@pytest.mark.parametrize("removed", ["graph", "mixed"])
+def test_removed_routes_fall_back_to_hybrid(
+    monkeypatch: pytest.MonkeyPatch, removed: str
+) -> None:
+    """graph and mixed are no longer routes, so either choice falls back to hybrid and is logged."""
+    events = capture_warnings(monkeypatch)
+    decision = classify_question(FakeClient(query_type=removed), "m", "Q?", DATASETS)
+    assert decision.route == "hybrid"
+    assert events == [("router_route_unknown", {"choice": removed})]
+
+
+def test_sql_route_takes_the_chosen_table() -> None:
+    """A sql choice with a valid table number returns that table."""
+    decision = classify_question(FakeClient(query_type="sql", dataset="2"), "m", "Ages?", DATASETS)
+    assert decision.route == "sql"
+    assert decision.dataset_number == 2
+    assert table_for(decision, DATASETS) == "d_bbb"
+
+
+def test_sql_with_unknown_table_falls_back_and_logs(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A table number outside the list falls back to hybrid, and the log says why."""
+    events = capture_warnings(monkeypatch)
+    decision = classify_question(FakeClient(query_type="sql", dataset="9"), "m", "Ages?", DATASETS)
+    assert decision.route == "hybrid"
+    assert events == [("router_table_unknown", {"dataset_count": 2, "choice": "9"})]
+
+
+def test_sql_without_table_answer_falls_back(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A sql choice with no table answer falls back to hybrid."""
+    events = capture_warnings(monkeypatch)
+    decision = classify_question(FakeClient(query_type="sql"), "m", "Ages?", DATASETS)
+    assert decision.route == "hybrid"
+    assert events == [("router_table_unknown", {"dataset_count": 2, "choice": None})]
+
+
+def test_unknown_query_type_falls_back_and_logs(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A label outside the four routes falls back to hybrid, and the log names the label."""
+    events = capture_warnings(monkeypatch)
+    decision = classify_question(FakeClient(query_type="multiquery"), "m", "Q?", DATASETS)
+    assert decision.route == "hybrid"
+    assert events == [("router_route_unknown", {"choice": "multiquery"})]
+
+
+def test_response_without_type_answer_falls_back_and_logs(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A response with no query type answer falls back to hybrid, and the log says so."""
+    events = capture_warnings(monkeypatch)
+    decision = classify_question(FakeClient(query_type=None), "m", "Q?", DATASETS)
+    assert decision.route == "hybrid"
+    assert events == [("router_output_invalid", {"output_type": "SimpleNamespace"})]
+
+
+def test_model_error_falls_back_to_hybrid() -> None:
+    """A failing model call falls back to hybrid search instead of failing the turn."""
+    decision = classify_question(FakeClient(error=RuntimeError("down")), "m", "Q?", DATASETS)
+    assert decision.route == "hybrid"
+
+
+def test_request_sends_only_the_question_and_fixed_labels() -> None:
+    """The model gets the question text and fixed labels. It never gets a query to write."""
+    client = FakeClient(query_type="hybrid")
+    classify_question(client, "jev-latest", "What is ReLU?", DATASETS)
+    call = client.calls[0]
+    assert call["state"] == "What is ReLU?"
+    assert call["model"] == "jev-latest"
+    assert set(call["questions"]["query_type"]["criteria"]) == {
+        "hybrid",
+        "sql",
+        "summary",
+        "multistep",
+    }
+    assert set(call["questions"]["dataset"]["criteria"]) == {"1", "2"}
+    assert call["questions"]["whole_document"]["type"] == "noul"
+    assert "needs_decomposition" not in call["questions"]
+
+
+def test_decision_model_needs_a_key() -> None:
+    """Without an API key no client is built, so routing falls back to hybrid."""
+    settings = get_settings().model_copy(update={"typesafe_api_key": SecretStr("")})
+    assert typesafe.build_decision_client(settings) is None
+
+
+def test_decision_model_client_is_built_with_a_key() -> None:
+    """With a key, a client is built for the configured router model."""
+    settings = get_settings().model_copy(
+        update={"typesafe_api_key": SecretStr("test-key"), "typesafe_router_model": "jev-latest"}
+    )
+    assert typesafe.build_decision_client(settings) is not None
+
+
+def test_route_decision_has_no_query_text() -> None:
+    """The decision carries labels, a table number, and a reason, and no query text."""
+    assert set(RouteDecision.model_fields) == {
+        "route",
+        "dataset_number",
+        "document_number",
+        "confidence",
+        "reason",
+    }
+
+
+DOCUMENTS = [
+    DocumentSummary(document_id="doc-a", filename="a.pdf"),
+    DocumentSummary(document_id="doc-b", filename="b.pdf"),
+]
+
+
+def test_summary_route_names_a_document_by_number() -> None:
+    """The router names the document a summary covers, using its 1-based number."""
+    client = FakeClient(query_type="summary", document="2")
+    decision = classify_question(client, "jev-latest", "Summarize b", [], DOCUMENTS)
+    assert decision.route == "summary"
+    assert decision.document_number == 2
+    assert "document" in client.calls[0]["questions"]
+    assert "dataset" not in client.calls[0]["questions"]
+
+
+def test_summary_route_without_a_document_has_no_number() -> None:
+    """A summary the router cannot tie to one document has no document number."""
+    client = FakeClient(query_type="summary", document=None)
+    decision = classify_question(client, "jev-latest", "Summarize", [], DOCUMENTS)
+    assert decision.route == "summary"
+    assert decision.document_number is None
+
+
+@pytest.mark.parametrize("score", [0.2, None])
+def test_summary_without_whole_document_intent_becomes_hybrid(
+    monkeypatch: pytest.MonkeyPatch, score: float | None
+) -> None:
+    """A fact question about a named document is searched, not summarized, and the log says so."""
+    events: list[tuple[str, dict]] = []
+    monkeypatch.setattr(
+        classifier.logger, "info", lambda event, **details: events.append((event, details))
+    )
+    client = FakeClient(query_type="summary", document="1", whole_document=score)
+    question = "What examples does the guide give for IBAN data?"
+    decision = classify_question(client, "jev-latest", question, [], DOCUMENTS)
+    assert decision.route == "hybrid"
+    assert decision.document_number is None
+    assert ("router_summary_downgraded", {"whole_document": score}) in events
+
+
+def test_summary_with_whole_document_intent_stays_summary() -> None:
+    """A score of 0.5 or more keeps the summary route and its document."""
+    client = FakeClient(query_type="summary", document="1", whole_document=0.5)
+    decision = classify_question(client, "jev-latest", "Give me an overview of a", [], DOCUMENTS)
+    assert decision.route == "summary"
+    assert decision.document_number == 1
+
+
+def test_document_only_collection_is_routed_without_sql() -> None:
+    """A collection with documents but no tables is routed, and sql is not offered."""
+    client = FakeClient(query_type="summary", document="1")
+    classify_question(client, "jev-latest", "Summarize a", [], DOCUMENTS)
+    criteria = client.calls[0]["questions"]["query_type"]["criteria"]
+    assert set(criteria) == {"hybrid", "summary", "multistep"}
+
+
+def test_empty_collection_skips_the_decision_model() -> None:
+    """With no tables and no documents, the model is not called and the route is hybrid."""
+    client = FakeClient(query_type="summary", document="1")
+    decision = classify_question(client, "jev-latest", "Summarize", [], [])
+    assert decision.route == "hybrid"
+    assert client.calls == []

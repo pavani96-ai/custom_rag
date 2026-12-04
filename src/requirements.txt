@@ -31,6 +31,12 @@ google-auth==2.56.0
 google-cloud-documentai==3.17.0
 opentelemetry-api==1.29.0
 opentelemetry-sdk==1.29.0
+# Prometheus exporter release that matches opentelemetry-sdk 1.29 (local APP_MODE).
+opentelemetry-exporter-prometheus==0.50b0
+prometheus-client==0.26.0
+# Cloud Monitoring exporter (cloud APP_MODE). Only alpha releases match SDK 1.29; pinned exactly.
+opentelemetry-exporter-gcp-monitoring==1.9.0a0
 pandas==2.2.3
-llama-index-experimental==0.6.6
-polars==1.39.3
+# Table questions: model-written SQL runs on a locked in-memory DuckDB copy of one table.
+duckdb==2.0.1
+typesafe-sdk==0.7.6

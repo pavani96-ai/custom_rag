@@ -48,6 +48,7 @@ class Chunk:
     page: int
     text: str
     headings: str = ""
+    position: int = 0
 
 
 def normalize(text: str) -> str:
@@ -117,14 +118,15 @@ def _split_documents(documents: list[Document], settings: Settings) -> list[Base
 
 
 def _to_chunks(document_id: str, nodes: list[BaseNode]) -> list[Chunk]:
-    """Turn split nodes into chunks with stable IDs, numbered within each page."""
+    """Turn split nodes into chunks with stable IDs. Numbering restarts at each page."""
     chunks: list[Chunk] = []
     next_index: dict[int, int] = {}
-    for node in nodes:
+    for position, node in enumerate(nodes):
         page = node.metadata["page"]
         index = next_index.get(page, 0)
         text = node.get_content()
-        chunks.append(Chunk(chunk_id_for(document_id, page, index, text), page, text))
+        chunk_id = chunk_id_for(document_id, page, index, text)
+        chunks.append(Chunk(chunk_id, page, text, position=position))
         next_index[page] = index + 1
     return chunks
 

@@ -1,5 +1,8 @@
 """Retrieval steps: scoped vector and BM25 branches on the chunk index, fusion, reranking."""
 
+import contextvars
+from concurrent.futures import ThreadPoolExecutor
+
 import requests
 from llama_index.core import VectorStoreIndex
 from llama_index.core.schema import NodeWithScore, TextNode
@@ -9,6 +12,7 @@ from opensearchpy import OpenSearch
 
 from app.config.settings import Settings
 from app.exception_handling.exceptions import RerankError
+from app.observability.tracing import timed_stage
 from app.rag.ingestion.keyword import bm25_search
 from app.schema.models import CitedPassage, Passage
 
@@ -37,12 +41,52 @@ def fused_search(
     query: str,
     settings: Settings,
 ) -> list[NodeWithScore]:
-    """Run the vector and BM25 branches, merge them by weight, and return the top matches."""
+    """Run the vector and BM25 branches at the same time, merge them by weight, keep the top.
+
+    The branches are independent, so they run on two threads. Each thread gets a copy of the
+    caller's context, so tracing spans and log fields stay attached. An error in either branch
+    is raised here, as before.
+    """
     filters = build_search_filters(collection_id, document_ids)
-    vector_matches = index.as_retriever(similarity_top_k=top_k, filters=filters).retrieve(query)
-    keyword_matches = bm25_search(client, query, collection_id, document_ids, top_k, settings)
+    with timed_stage("hybrid_search"), ThreadPoolExecutor(max_workers=2) as pool:
+        vector = pool.submit(
+            contextvars.copy_context().run, _vector_branch, index, filters, top_k, query
+        )
+        keyword = pool.submit(
+            contextvars.copy_context().run,
+            _keyword_branch,
+            client,
+            query,
+            collection_id,
+            document_ids,
+            top_k,
+            settings,
+        )
+        vector_matches, keyword_matches = vector.result(), keyword.result()
     weights = [settings.retrieval_vector_weight, settings.retrieval_keyword_weight]
     return weighted_fusion([vector_matches, keyword_matches], weights, top_k)
+
+
+def _vector_branch(
+    index: VectorStoreIndex, filters: MetadataFilters, top_k: int, query: str
+) -> list[NodeWithScore]:
+    """Embed the query and run the scoped k-NN search."""
+    with timed_stage("vector_search"):
+        retriever = index.as_retriever(similarity_top_k=top_k, filters=filters)
+        return retriever.retrieve(query)
+
+
+def _keyword_branch(
+    client: OpenSearch,
+    query: str,
+    collection_id: str,
+    document_ids: list[str],
+    top_k: int,
+    settings: Settings,
+) -> list[NodeWithScore]:
+    """Run the scoped BM25 search."""
+    with timed_stage("keyword_search"):
+        return bm25_search(client, query, collection_id, document_ids, top_k, settings)
 
 
 def weighted_fusion(
@@ -121,7 +165,8 @@ def rerank_passages(
         NodeWithScore(node=TextNode(id_=chunk_id, text=passage.text), score=passage.score)
         for chunk_id, passage in by_id.items()
     ]
-    ranked = _run_rerank(nodes, query, top_n, settings)
+    with timed_stage("rerank"):
+        ranked = _run_rerank(nodes, query, top_n, settings)
     return [
         CitedPassage(
             source_id=index,

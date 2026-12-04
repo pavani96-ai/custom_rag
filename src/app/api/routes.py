@@ -13,9 +13,11 @@ from fastapi import APIRouter, Depends, HTTPException, UploadFile, status
 from fastapi.responses import Response, StreamingResponse
 
 from app.api.answer_pipeline import (
+    ask_history,
     chat_events,
-    search_passages,
-    table_chat_events,
+    open_chat_turn,
+    routed_chat_events,
+    search_reranked,
 )
 from app.api.auth import (
     authorize_collection,
@@ -23,7 +25,7 @@ from app.api.auth import (
     authorize_workspace_write,
     current_user_id,
 )
-from app.api.question_router import answer_routed, routed_table_answer
+from app.api.question_router import answer_routed, routed_chat_answer
 from app.api.upload_pipeline import (
     check_batch_size,
     process_upload,
@@ -41,10 +43,13 @@ from app.db.conversations import (
 )
 from app.db.jobs import job_status
 from app.exception_handling.exceptions import StorageError
+from app.observability.timing import StageClock
 from app.rag.providers.embedder import Embedder, get_embedder
+from app.rag.routing.rewriter import rewrite_follow_up
 from app.rag.storage.document_storage import ObjectStorage, get_storage
 from app.schema.models import (
     Answer,
+    AskIn,
     ChatIn,
     CollectionIn,
     CollectionOut,
@@ -156,9 +161,9 @@ def search_collection(
     settings: Settings = Depends(get_settings),
     user_id: UUID = Depends(current_user_id),
 ) -> list[Passage]:
-    """Rank passages from ready documents in the collection using semantic and keyword search."""
+    """Rank passages from ready documents: semantic and keyword search, then reranking."""
     authorize_collection(conn, collection_id, user_id)
-    return search_passages(conn, collection_id, body, embedder, settings)
+    return search_reranked(conn, collection_id, body, embedder, settings)
 
 
 @router.post(
@@ -166,16 +171,26 @@ def search_collection(
 )
 def ask_collection(
     collection_id: UUID,
-    body: SearchIn,
+    body: AskIn,
     conn: psycopg.Connection = Depends(get_db),
     embedder: Embedder = Depends(get_embedder),
     include_contexts: bool = False,
     settings: Settings = Depends(get_settings),
     user_id: UUID = Depends(current_user_id),
 ) -> Answer:
-    """Answer one question and identify the retrieved passages that support it."""
+    """Answer one question and identify the retrieved passages that support it.
+
+    A follow-up (sent with history or a conversation_id) is first rewritten to stand on its
+    own; the answer then reports the rewritten question in standalone_question.
+    """
     authorize_collection(conn, collection_id, user_id)
-    return answer_routed(conn, embedder, collection_id, body, include_contexts, settings)
+    history, summary = ask_history(conn, settings, body, collection_id, user_id)
+    question = rewrite_follow_up(settings, body.query, history, summary)
+    asked = SearchIn(query=question, top_k=body.top_k)
+    answer = answer_routed(conn, embedder, collection_id, asked, include_contexts, settings)
+    if question == body.query:
+        return answer
+    return answer.model_copy(update={"standalone_question": question})
 
 
 @router.post("/collections/{collection_id}/chat/stream")
@@ -187,16 +202,43 @@ def chat_stream(
     settings: Settings = Depends(get_settings),
     user_id: UUID = Depends(current_user_id),
 ) -> StreamingResponse:
-    """Answer a question in a conversation, streaming text deltas as server-sent events."""
+    """Answer a question in a conversation, streaming text deltas as server-sent events.
+
+    A follow-up is rewritten to stand on its own before routing and search; the turn is saved
+    with the user's own words.
+    """
+    clock = StageClock()
     workspace_id = authorize_collection(conn, collection_id, user_id)
-    table_text = routed_table_answer(conn, settings, collection_id, body.query)
+    turn = open_chat_turn(conn, body, collection_id, workspace_id, settings, user_id)
+    question = rewrite_follow_up(settings, body.query, turn.history, turn.summary)
+    routed = routed_chat_answer(conn, embedder, collection_id, question, settings)
     events: Iterator[str]
-    if table_text is not None:
-        events = table_chat_events(
-            conn, collection_id, workspace_id, body, settings, user_id, table_text
+    if routed is not None:
+        events = routed_chat_events(
+            conn,
+            collection_id,
+            workspace_id,
+            body,
+            settings,
+            user_id,
+            routed.deltas,
+            turn=turn,
+            route=routed.route,
+            clock=clock,
         )
     else:
-        events = chat_events(conn, embedder, collection_id, workspace_id, body, settings, user_id)
+        events = chat_events(
+            conn,
+            embedder,
+            collection_id,
+            workspace_id,
+            body,
+            settings,
+            user_id,
+            turn=turn,
+            search_query=question,
+            clock=clock,
+        )
     return StreamingResponse(
         events, media_type="text/event-stream", headers={"cache-control": "no-cache"}
     )

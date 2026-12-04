@@ -10,9 +10,9 @@ import requests
 
 from app.api import answer_pipeline, auth, question_router
 from app.api import routes as answers
-from app.api.routes import Passage, SearchIn
+from app.api.routes import Passage
 from app.config.settings import Settings
-from app.schema.models import GeneratedAnswer
+from app.schema.models import AskIn, GeneratedAnswer
 
 
 @pytest.fixture(autouse=True)
@@ -68,6 +68,7 @@ def test_answer_resolves_citation_to_passage(monkeypatch) -> None:
         )
 
     monkeypatch.setattr(question_router, "list_datasets", lambda conn, cid: [])
+    monkeypatch.setattr(question_router, "ready_documents", lambda conn, cid: [])
     monkeypatch.setattr(question_router, "search_passages", search)
     monkeypatch.setattr(requests.Session, "post", rerank)
     client = Mock()
@@ -78,14 +79,14 @@ def test_answer_resolves_citation_to_passage(monkeypatch) -> None:
             )
         )
     )
-    monkeypatch.setattr(answer_pipeline, "build_llm", lambda settings: client)
+    monkeypatch.setattr(answer_pipeline, "build_llm", lambda settings, **kwargs: client)
     monkeypatch.setattr(
         answer_pipeline, "collection_prompt_settings", lambda conn, cid: {"format": "bullets"}
     )
 
     result = answers.ask_collection(
         uuid4(),
-        SearchIn(query="Are internal memos sensitive?"),
+        AskIn(query="Are internal memos sensitive?"),
         Mock(),
         Mock(),
         include_contexts=True,
@@ -105,12 +106,13 @@ def test_answer_resolves_citation_to_passage(monkeypatch) -> None:
 
 def test_empty_retrieval_skips_gemini(monkeypatch) -> None:
     monkeypatch.setattr(question_router, "list_datasets", lambda conn, cid: [])
+    monkeypatch.setattr(question_router, "ready_documents", lambda conn, cid: [])
     monkeypatch.setattr(question_router, "search_passages", lambda *args: [])
     client_factory = Mock()
     monkeypatch.setattr(answer_pipeline, "build_llm", client_factory)
 
     result = answers.ask_collection(
-        uuid4(), SearchIn(query="question"), Mock(), Mock(), settings=Settings()
+        uuid4(), AskIn(query="question"), Mock(), Mock(), settings=Settings()
     )
 
     assert result.sources == []

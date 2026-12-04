@@ -1,6 +1,7 @@
 """Tests for search routing through the LlamaIndex chunk index. No real OpenSearch is called."""
 
 import json
+from typing import Any
 from unittest.mock import Mock
 from uuid import UUID, uuid4
 
@@ -12,6 +13,7 @@ from app.api import answer_pipeline, auth
 from app.api import routes as retrieval
 from app.api.main import app
 from app.config.settings import get_settings
+from app.schema.models import CitedPassage, Passage
 
 
 @pytest.fixture(autouse=True)
@@ -68,6 +70,7 @@ def test_search_returns_ranked_passages(monkeypatch) -> None:
 
     client.search.side_effect = search
     monkeypatch.setattr(answer_pipeline, "OpenSearch", lambda *args, **kwargs: client)
+    monkeypatch.setattr(answer_pipeline, "rerank_sources", fake_rerank)
     assert "post" in app.openapi()["paths"]["/collections/{collection_id}/search"]
 
     response = retrieval.search_collection(
@@ -99,3 +102,61 @@ def test_empty_collection_skips_embedding(monkeypatch) -> None:
     )
     assert response == []
     embedder.embed.assert_not_called()
+
+
+def fake_rerank(passages, query, top_n, settings):  # type: ignore[no-untyped-def]
+    """Stand in for Jina reranking: keep the given order and cite each passage."""
+    return [
+        CitedPassage(source_id=i + 1, passage=p, rerank_score=p.score)
+        for i, p in enumerate(passages[:top_n])
+    ]
+
+
+def test_search_reranks_twenty_candidates_to_top_k(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The search fetches 20 candidates, then keeps the top_k that the reranker orders first."""
+    fetched: list[int] = []
+    reranked: list[int] = []
+    candidates = [passage_at(n) for n in range(20)]
+
+    def fake_search(conn: Any, cid: Any, body: Any, embedder: Any, settings: Any) -> list:
+        fetched.append(body.top_k)
+        return candidates
+
+    def reversing_rerank(passages: list, query: str, top_n: int, settings: Any) -> list:
+        reranked.append(top_n)
+        ordered = list(reversed(passages))[:top_n]
+        return [
+            CitedPassage(source_id=i + 1, passage=p, rerank_score=0.0)
+            for i, p in enumerate(ordered)
+        ]
+
+    monkeypatch.setattr(answer_pipeline, "search_passages", fake_search)
+    monkeypatch.setattr(answer_pipeline, "rerank_sources", reversing_rerank)
+    result = answer_pipeline.search_reranked(
+        Mock(), uuid4(), retrieval.SearchIn(query="question", top_k=3), Mock(), get_settings()
+    )
+    assert fetched == [20]
+    assert reranked == [3]
+    expected = [candidates[19], candidates[18], candidates[17]]
+    assert [p.chunk_id for p in result] == [p.chunk_id for p in expected]
+
+
+def test_search_with_no_passages_returns_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No candidates means no reranking call and an empty result."""
+    monkeypatch.setattr(answer_pipeline, "search_passages", lambda *args: [])
+    result = answer_pipeline.search_reranked(
+        Mock(), uuid4(), retrieval.SearchIn(query="question"), Mock(), get_settings()
+    )
+    assert result == []
+
+
+def passage_at(n: int) -> Passage:
+    """Build a passage whose chunk ID and score depend on n."""
+    return Passage(
+        chunk_id=uuid4(),
+        document_id=uuid4(),
+        filename="report.pdf",
+        page=1,
+        text=f"passage {n}",
+        score=float(n),
+    )

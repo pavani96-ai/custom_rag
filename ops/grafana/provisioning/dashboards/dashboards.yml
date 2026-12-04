@@ -1,0 +1,10 @@
+# Loads every dashboard JSON file from the mounted dashboards folder.
+apiVersion: 1
+
+providers:
+  - name: rag
+    folder: RAG
+    type: file
+    disableDeletion: true
+    options:
+      path: /var/lib/grafana/dashboards

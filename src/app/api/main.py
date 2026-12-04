@@ -3,7 +3,8 @@
 import re
 import time
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 
 import structlog
 from fastapi import FastAPI, Request
@@ -13,6 +14,8 @@ from fastapi.responses import Response
 from app.api.routes import router
 from app.config.settings import get_settings
 from app.observability import configure_logging, get_logger
+from app.observability.gauges import register_api_gauges
+from app.observability.metrics import record_request, setup_metrics
 from app.observability.tracing import configure_tracing, get_tracer
 
 settings = get_settings()
@@ -22,12 +25,20 @@ tracer = get_tracer(__name__)
 logger = get_logger(__name__)
 
 
+@asynccontextmanager
+async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    """Install metrics when the server starts: Prometheus endpoint locally, push in cloud."""
+    setup_metrics("rag-api")
+    register_api_gauges(settings)
+    yield
+
+
 def parse_origins(raw: str) -> list[str]:
     """Split a comma-separated origin list, dropping blanks and surrounding spaces."""
     return [origin.strip() for origin in raw.split(",") if origin.strip()]
 
 
-app = FastAPI(title="Document workspace API")
+app = FastAPI(title="Document workspace API", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=parse_origins(settings.web_origins),
@@ -76,7 +87,15 @@ async def add_request_context(
             status_code=response.status_code,
             duration_ms=round((time.perf_counter() - started) * 1000, 2),
         )
+    duration_ms = round((time.perf_counter() - started) * 1000, 2)
+    record_request(request.method, route_template(request), response.status_code, duration_ms)
     return response
+
+
+def route_template(request: Request) -> str:
+    """Return the matched route's path template, or 'unmatched' so raw paths never become labels."""
+    route = request.scope.get("route")
+    return getattr(route, "path", "unmatched")
 
 
 @app.get("/health")

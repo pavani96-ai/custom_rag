@@ -5,7 +5,7 @@ from uuid import UUID
 import psycopg
 from psycopg.types.json import Jsonb
 
-from app.schema.models import CollectionIn
+from app.schema.models import CollectionIn, DocumentSummary
 
 
 def insert_collection(conn: psycopg.Connection, workspace_id: UUID, body: CollectionIn) -> dict:
@@ -90,6 +90,18 @@ def collection_workspace(conn: psycopg.Connection, collection_id: UUID) -> str:
         cur.execute("SELECT workspace_id FROM collections WHERE id = %s", (collection_id,))
         row = cur.fetchone()
     return str(row[0])
+
+
+def ready_documents(conn: psycopg.Connection, collection_id: UUID) -> list[DocumentSummary]:
+    """Return the ready documents ordered by filename, so the router's numbers are stable."""
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT id, filename FROM documents WHERE collection_id = %s AND status = 'ready' "
+            "ORDER BY filename, id",
+            (collection_id,),
+        )
+        rows = cur.fetchall()
+    return [DocumentSummary(document_id=str(row[0]), filename=row[1]) for row in rows]
 
 
 def ready_document_ids(conn: psycopg.Connection, collection_id: UUID) -> list[str]:

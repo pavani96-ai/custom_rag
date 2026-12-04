@@ -56,6 +56,12 @@ def test_pages_are_numbered_from_one() -> None:
     assert [c.page for c in chunks] == [1, 2]
 
 
+def test_chunk_positions_follow_document_order() -> None:
+    """Each chunk's position counts across pages, so the document can be read back in order."""
+    chunks = build_chunks("doc-1", ["first page", "second page"], get_settings())
+    assert [c.position for c in chunks] == [0, 1]
+
+
 def test_extract_pages_counts_blank_pdf_pages() -> None:
     """A blank PDF yields one empty string per page."""
     writer = PdfWriter()

@@ -1,0 +1,14 @@
+# Local scrape config. The API serves one endpoint; each Celery pool child serves the base port
+# plus its index (concurrency 2 gives 9464 and 9465). Metric names come from the OpenTelemetry
+# names in app/observability/metrics.py.
+global:
+  scrape_interval: 15s
+
+scrape_configs:
+  - job_name: rag-api
+    static_configs:
+      - targets: ["api:9464"]
+
+  - job_name: rag-worker
+    static_configs:
+      - targets: ["worker:9464", "worker:9465"]

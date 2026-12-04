@@ -5,10 +5,13 @@ as before. Attribute names stay lowercase; populate_by_name lets code and tests 
 """
 
 from functools import lru_cache
+from typing import Literal
 from uuid import UUID
 
 from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+ThinkingLevel = Literal["minimal", "low", "medium", "high"]
 
 
 class Settings(BaseSettings):
@@ -24,6 +27,8 @@ class Settings(BaseSettings):
     # Runtime: where the app runs, logging, and the service addresses it connects to
     # ---------------------------------------------------------------------------------------
     app_mode: str = Field("local", validation_alias="APP_MODE")
+    # Local Prometheus port. Each worker child serves this port plus its pool index.
+    metrics_port: int = Field(9464, validation_alias="METRICS_PORT")
     log_level: str = Field("INFO", validation_alias="LOG_LEVEL")
     redis_url: str = Field("redis://localhost:6379/0", validation_alias="REDIS_URL")
     database_url: str = Field("", validation_alias="DATABASE_URL")
@@ -123,18 +128,22 @@ class Settings(BaseSettings):
     gemini_api_key: SecretStr = Field(SecretStr(""), validation_alias="GEMINI_API_KEY")
     # RAG query engine: the model that writes answers in /collections/{id}/ask.
     gemini_model: str = Field("gemini-3.5-flash", validation_alias="GEMINI_MODEL")
-    # Small, cheap model that routes each question to documents, a table, or both.
-    gemini_router_model: str = Field(
-        "gemini-3.5-flash-lite", validation_alias="GEMINI_ROUTER_MODEL"
-    )
     # Small, cheap model for conversation summaries. Summaries never need the answer model.
     gemini_summary_model: str = Field(
         "gemini-3.5-flash-lite", validation_alias="GEMINI_SUMMARY_MODEL"
     )
     # Offline eval judge: writes eval questions and grades answers. Differs from gemini_model.
     gemini_judge_model: str = Field("gemini-4-hydrogen", validation_alias="GEMINI_JUDGE_MODEL")
+    # TypeSafe AI decision model: picks hybrid, sql, summary, or multistep.
+    typesafe_api_key: SecretStr = Field(SecretStr(""), validation_alias="TYPESAFE_API_KEY")
+    typesafe_router_model: str = Field("jev-latest", validation_alias="TYPESAFE_ROUTER_MODEL")
     # Answer model call timeout, in milliseconds.
     generation_timeout_ms: int = Field(30_000, validation_alias="GENERATION_TIMEOUT_MS")
+    # USD per million tokens for the answer model. Left at 0, tokens are counted but not priced.
+    gemini_input_price_per_mtok: float = Field(0.0, validation_alias="GEMINI_INPUT_PRICE_PER_MTOK")
+    gemini_output_price_per_mtok: float = Field(
+        0.0, validation_alias="GEMINI_OUTPUT_PRICE_PER_MTOK"
+    )
     # Token budget for recent chat turns in the prompt. Older turns are summarized past it.
     chat_memory_token_limit: int = Field(1500, validation_alias="CHAT_MEMORY_TOKEN_LIMIT")
 
@@ -143,6 +152,46 @@ class Settings(BaseSettings):
     # ---------------------------------------------------------------------------------------
     retrieval_vector_weight: float = Field(0.3, validation_alias="RETRIEVAL_VECTOR_WEIGHT")
     retrieval_keyword_weight: float = Field(0.7, validation_alias="RETRIEVAL_KEYWORD_WEIGHT")
+    # Most chunks the summary route loads for one question. Each chunk adds LLM calls.
+    summary_max_chunks: int = Field(200, validation_alias="SUMMARY_MAX_CHUNKS")
+    # Chunks per extraction call in the summary map step, and how many calls run at once.
+    summary_map_batch: int = Field(10, validation_alias="SUMMARY_MAP_BATCH")
+    summary_map_workers: int = Field(4, validation_alias="SUMMARY_MAP_WORKERS")
+    # Extra attempts when model-written table code fails: the error goes back to the model.
+    table_query_retries: int = Field(2, ge=0, le=3, validation_alias="TABLE_QUERY_RETRIES")
+    # Time limit for one model-written SQL query on the in-memory DuckDB copy of a table.
+    table_sql_timeout_ms: int = Field(
+        15_000, ge=1000, le=120_000, validation_alias="TABLE_SQL_TIMEOUT_MS"
+    )
+    # Most sub-questions the plan-and-execute pipeline runs for one question.
+    plan_max_steps: int = Field(4, ge=1, le=6, validation_alias="PLAN_MAX_STEPS")
+    # Model for the plan, value-extraction, and final-answer calls. Empty means GEMINI_MODEL.
+    plan_model: str = Field("", validation_alias="PLAN_MODEL")
+    # Gemini thinking level for the plan call, and for the value-extraction and final-answer
+    # calls. Measured 2026-12-04: low cut the plan call from about 4.6 s to 1.5 s with the same
+    # plans; minimal cut the final answer from about 1.3 s to 0.6 s.
+    plan_thinking_level: ThinkingLevel = Field("low", validation_alias="PLAN_THINKING_LEVEL")
+    plan_synthesis_thinking_level: ThinkingLevel = Field(
+        "minimal", validation_alias="PLAN_SYNTHESIS_THINKING_LEVEL"
+    )
+    # Model that rewrites a follow-up into a question that stands on its own, before routing.
+    # Empty means GEMINI_SUMMARY_MODEL. Called only when the turn has earlier messages.
+    rewrite_model: str = Field("", validation_alias="REWRITE_MODEL")
+    # Gemini thinking level per call. Measured 2026-12-04 on one answer prompt: flash with the
+    # default thinking took 1.85 s to its first token, with minimal 0.76 s. SQL stays at low,
+    # because a wrong query costs a retry.
+    answer_thinking_level: ThinkingLevel = Field(
+        "minimal", validation_alias="ANSWER_THINKING_LEVEL"
+    )
+    table_sql_thinking_level: ThinkingLevel = Field(
+        "low", validation_alias="TABLE_SQL_THINKING_LEVEL"
+    )
+    summary_thinking_level: ThinkingLevel = Field(
+        "minimal", validation_alias="SUMMARY_THINKING_LEVEL"
+    )
+    rewrite_thinking_level: ThinkingLevel = Field(
+        "minimal", validation_alias="REWRITE_THINKING_LEVEL"
+    )
 
     @property
     def is_cloud(self) -> bool:
