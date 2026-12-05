@@ -8,13 +8,11 @@ it can reach only this collection's tables, and it is checked by the guard (sql_
 from typing import Any
 from uuid import UUID
 
-import pandas as pd
 import psycopg
-from psycopg import sql
 
 from app.config.settings import Settings
 from app.observability.tracing import timed_stage
-from app.rag.structured.flatten import MAIN_TABLE, parse_literal
+from app.rag.structured.flatten import MAIN_TABLE
 from app.rag.structured.sql_query import (
     NOT_FOUND_MARKER,
     TABLE_ANSWER_LEAD,
@@ -31,7 +29,6 @@ __all__ = [
     "answer_from_dataset",
     "answer_from_datasets",
     "nested_column_notes",
-    "load_frame",
     "readonly_connection",
     "table_answer",
 ]
@@ -46,25 +43,6 @@ def readonly_connection(settings: Settings) -> psycopg.Connection:
         autocommit=True,
         options=f"-c default_transaction_read_only=on -c statement_timeout={STATEMENT_TIMEOUT_MS}",
     )
-
-
-def load_frame(cur: psycopg.Cursor, table_name: str) -> pd.DataFrame:
-    """Read every row of a dataset table into a DataFrame in sheet order, nested cells parsed.
-
-    cur must be inside the table's collection session.
-    """
-    query = sql.SQL("SELECT * FROM ds.{} ORDER BY source_row").format(sql.Identifier(table_name))
-    cur.execute(query)
-    names = [column.name for column in cur.description or []]
-    frame = pd.DataFrame(cur.fetchall(), columns=names)
-    return parse_nested_cells(frame)
-
-
-def parse_nested_cells(frame: pd.DataFrame) -> pd.DataFrame:
-    """Turn text cells that hold a list or dict literal into real Python lists and dicts."""
-    for column in frame.columns:
-        frame[column] = frame[column].map(parse_literal)
-    return frame
 
 
 def answer_from_dataset(

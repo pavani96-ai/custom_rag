@@ -13,7 +13,6 @@ from typing import Any
 from unittest.mock import Mock
 from uuid import UUID, uuid4
 
-import pandas as pd
 import psycopg
 import pytest
 
@@ -499,22 +498,6 @@ def test_readonly_connection_sets_read_only_and_timeout(monkeypatch: pytest.Monk
     assert captured["url"] == "postgresql://reader@db/rag"
     assert "default_transaction_read_only=on" in captured["options"]
     assert f"statement_timeout={query.STATEMENT_TIMEOUT_MS}" in captured["options"]
-
-
-def test_parse_nested_cells_turns_list_text_into_lists() -> None:
-    """Text cells holding a list literal become lists; other text and numbers stay as they are."""
-    frame = pd.DataFrame(
-        {
-            "visits": ["[{'labs': {'ldl_mg_dL': 154}}]", None],
-            "item": ["pen", "[not a literal"],
-            "amount": [Decimal("10.50"), Decimal("4.50")],
-        }
-    )
-    parsed = query.parse_nested_cells(frame)
-    assert parsed["visits"][0] == [{"labs": {"ldl_mg_dL": 154}}]
-    assert parsed["visits"][1] is None
-    assert parsed["item"][1] == "[not a literal"
-    assert parsed["amount"][0] == Decimal("10.50")
 
 
 def test_prompt_asks_for_exact_values_over_patterns() -> None:
