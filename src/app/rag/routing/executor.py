@@ -8,7 +8,7 @@ answer. The final answer is written from the step results and their statuses.
 import contextvars
 import time
 from collections.abc import Callable, Iterator
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -50,6 +50,16 @@ StepRunner = Callable[[PlanStep, dict[str, Any]], StepResult]
 
 def run_plan(plan: QueryPlan, run_step: StepRunner) -> list[StepResult]:
     """Run every step once in dependency order and return the results in plan order."""
+    results = {result.step.id: result for result in iter_plan(plan, run_step)}
+    return [results[step.id] for step in plan.steps]
+
+
+def iter_plan(plan: QueryPlan, run_step: StepRunner) -> Iterator[StepResult]:
+    """Run every step once in dependency order, yielding each result as soon as it is known.
+
+    Steps of one wave run at the same time; their results arrive in the order they finish.
+    Steps that can never run (their dependencies failed or never ran) are yielded as blocked.
+    """
     results: dict[int, StepResult] = {}
     pending = list(plan.steps)
     while pending:
@@ -57,10 +67,11 @@ def run_plan(plan: QueryPlan, run_step: StepRunner) -> list[StepResult]:
         if not wave:
             break
         pending = [step for step in pending if step not in wave]
-        _run_wave(wave, run_step, results)
+        for result in _run_wave(wave, run_step, results):
+            results[result.step.id] = result
+            yield result
     for step in pending:
-        results[step.id] = StepResult(step=step, status="blocked")
-    return [results[step.id] for step in plan.steps]
+        yield StepResult(step=step, status="blocked")
 
 
 def used_as_input(plan: QueryPlan) -> set[int]:
@@ -120,24 +131,28 @@ def synthesize(llm: LLM, question: str, results: list[StepResult]) -> str:
         return str(llm.complete(prompt).text).strip()
 
 
-def _run_wave(wave: list[PlanStep], run_step: StepRunner, results: dict[int, StepResult]) -> None:
-    """Block steps whose dependencies failed, and run the rest at the same time."""
+def _run_wave(
+    wave: list[PlanStep], run_step: StepRunner, results: dict[int, StepResult]
+) -> Iterator[StepResult]:
+    """Block steps whose dependencies failed, run the rest at the same time, yield each result."""
     runnable = []
     for step in wave:
         if all(results[other].status == "ok" for other in dependencies(step)):
             runnable.append(step)
         else:
-            results[step.id] = StepResult(step=step, status="blocked")
-            _log_step(results[step.id], 0.0)
+            blocked = StepResult(step=step, status="blocked")
+            _log_step(blocked, 0.0)
+            yield blocked
+    if not runnable:
+        return
     workers = max(1, min(MAX_PARALLEL_STEPS, len(runnable)))
     with ThreadPoolExecutor(max_workers=workers) as pool:
         futures = [
             pool.submit(contextvars.copy_context().run, _run_step, step, run_step, results)
             for step in runnable
         ]
-        for future in futures:
-            result = future.result()
-            results[result.step.id] = result
+        for future in as_completed(futures):
+            yield future.result()
 
 
 def _run_step(step: PlanStep, run_step: StepRunner, results: dict[int, StepResult]) -> StepResult:

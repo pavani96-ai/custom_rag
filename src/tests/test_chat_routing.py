@@ -4,12 +4,14 @@ Routers, databases, and models are fakes.
 """
 
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 from uuid import uuid4
 
 from app.api import answer_pipeline, question_router, routes
 from app.observability.timing import StageClock
-from app.schema.models import Answer
+from app.rag.routing.executor import StepResult
+from app.schema.models import Answer, PlanStep, QueryPlan
+from app.utils.chat import ChatStatus
 
 
 def _table_decision() -> SimpleNamespace:
@@ -56,33 +58,84 @@ def test_routed_chat_answer_returns_none_for_hybrid_route(monkeypatch) -> None:
     assert _route_chat(monkeypatch, decision) is None
 
 
-def test_routed_chat_answer_streams_the_multistep_answer(monkeypatch) -> None:
-    """A multistep decision runs the plan first, then streams the final answer in pieces."""
+def _two_step_plan() -> QueryPlan:
+    """A plan with two independent table steps."""
+    return QueryPlan(
+        steps=[
+            PlanStep(id=1, question="A?", source="table", table_number=1),
+            PlanStep(id=2, question="B?", source="table", table_number=1),
+        ]
+    )
+
+
+def _no_database(monkeypatch) -> None:
+    """Make the stream's own database connection a fake."""
+    monkeypatch.setattr(question_router.psycopg, "connect", lambda *args, **kwargs: MagicMock())
+
+
+def test_routed_chat_answer_streams_progress_then_the_multistep_answer(monkeypatch) -> None:
+    """Multistep notes planning, each finished step, and writing, then streams the answer."""
     decision = SimpleNamespace(route="multistep", dataset_number=None)
-    results = [object()]
+    plan = _two_step_plan()
+    outcomes = {1: "ok", 2: "not_found"}
     seen: list = []
+    _no_database(monkeypatch)
     monkeypatch.setattr(question_router, "build_plan_llm", lambda settings, level, model="": "llm")
 
     def stream(llm, question, step_results):
         """Record the step results and stream two pieces."""
-        seen.append(step_results)
+        seen.append([result.step.id for result in step_results])
         return iter(["com", "bined"])
 
     result = _route_chat(
         monkeypatch,
         decision,
-        _run_multistep=lambda *args: results,
+        _plan=lambda *args: plan,
+        _step_runner=lambda *args: lambda step, inputs: StepResult(step, outcomes[step.id]),
         synthesize_stream=stream,
     )
-    assert seen == [results]
     assert result.route == "multistep"
-    assert list(result.deltas) == ["com", "bined"]
+    pieces = list(result.deltas)
+    notes = [piece.text for piece in pieces if isinstance(piece, ChatStatus)]
+    assert notes[0] == "Planning the steps"
+    assert sorted(notes[1:3]) == ["Step 1 of 2 done", "Step 2 of 2 found nothing"]
+    assert notes[3] == "Writing the answer"
+    assert pieces[-2:] == ["com", "bined"]
+    assert seen == [[1, 2]]
 
 
-def test_routed_chat_answer_leaves_failed_plans_to_document_chat(monkeypatch) -> None:
-    """When planning fails, chat uses its streamed document path."""
+def test_failed_plan_answers_from_the_documents_inside_the_stream(monkeypatch) -> None:
+    """When planning fails, the multistep stream answers from document search instead."""
     decision = SimpleNamespace(route="multistep", dataset_number=None)
-    assert _route_chat(monkeypatch, decision, _run_multistep=lambda *args: None) is None
+    _no_database(monkeypatch)
+    answer = Answer(answer="From the policy [1].", sources=[], retrieved_contexts=None)
+    result = _route_chat(
+        monkeypatch,
+        decision,
+        _plan=lambda *args: None,
+        answer_documents=lambda *args: answer,
+    )
+    assert list(result.deltas) == [
+        ChatStatus("Planning the steps"),
+        ChatStatus("Searching the documents"),
+        "From the policy [1].",
+    ]
+
+
+def test_status_notes_become_status_events_and_are_not_answer_text() -> None:
+    """A ChatStatus is sent as a status event; only text is returned as the answer."""
+    frames = answer_pipeline._stream_visible(
+        iter([ChatStatus("Planning the steps"), "Hello [1]", " there"]), StageClock()
+    )
+    sent: list[str] = []
+    try:
+        while True:
+            sent.append(next(frames))
+    except StopIteration as stop:
+        text = stop.value
+    assert sent[0] == 'event: status\ndata: {"text": "Planning the steps"}\n\n'
+    assert all(frame.startswith("event: delta") for frame in sent[1:])
+    assert text == "Hello there"
 
 
 def test_routed_chat_answer_streams_the_summary(monkeypatch) -> None:

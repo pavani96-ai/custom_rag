@@ -166,6 +166,10 @@ main.chat-layout.with-source {
   margin: 0.25rem 0 0;
   white-space: pre-wrap;
 }
+.message.assistant p.progress {
+  color: #6b7280;
+  font-style: italic;
+}
 .cite {
   border: none;
   background: none;

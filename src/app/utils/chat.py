@@ -3,6 +3,7 @@
 import json
 import re
 from collections.abc import Iterator
+from dataclasses import dataclass
 
 from llama_index.llms.google_genai import GoogleGenAI
 
@@ -142,6 +143,13 @@ def stream_answer(llm: GoogleGenAI, contents: str, instruction: str) -> Iterator
     for chunk in stream:
         if chunk.delta:
             yield chunk.delta
+
+
+@dataclass(frozen=True)
+class ChatStatus:
+    """A progress note in a routed answer stream, sent as a status event, not answer text."""
+
+    text: str
 
 
 def sse_frame(event: str, data: dict) -> str:

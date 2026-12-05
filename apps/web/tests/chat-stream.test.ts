@@ -57,6 +57,17 @@ test("done and delta events reach their handlers", () => {
   assert.deepEqual(seen, ["conversation:c1", "delta:x", "done:m1"]);
 });
 
+test("status events reach onStatus and are ignored without a handler", () => {
+  const seen: string[] = [];
+  const base = { onConversation() {}, onDelta() {}, onDone() {} };
+  dispatchEvent({ event: "status", data: { text: "Step 1 of 2 done" } }, base);
+  dispatchEvent(
+    { event: "status", data: { text: "Writing the answer" } },
+    { ...base, onStatus: (text: string) => seen.push(text) },
+  );
+  assert.deepEqual(seen, ["Writing the answer"]);
+});
+
 test("splitCitations keeps text order and turns markers into citation segments", () => {
   assert.deepEqual(splitCitations("A [1] and B [2]."), [
     { kind: "text", text: "A " },

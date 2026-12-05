@@ -141,3 +141,44 @@ def test_plan_that_is_not_plan_json_raises(monkeypatch: pytest.MonkeyPatch) -> N
     )
     with pytest.raises(planner.PlanError):
         planner.plan_question(get_settings(), "Q?", [], [])
+
+
+@pytest.mark.parametrize(
+    ("question", "expected"),
+    [
+        ("How many rows in table 2 have missing values?", "How many rows have missing values?"),
+        ("Problems in the data of Table 1 (nulls)?", "Problems in the data (nulls)?"),
+        ("Total revenue (from table 3) by region?", "Total revenue by region?"),
+        ("Which products sell well in the table?", "Which products sell well in the table?"),
+    ],
+)
+def test_table_number_phrases_are_removed(question: str, expected: str) -> None:
+    """The SQL writer sees its table as t, so 'in table 2' would make it answer NOT_FOUND."""
+    assert planner.strip_table_numbers(question) == expected
+
+
+def test_only_table_steps_lose_table_numbers() -> None:
+    """Table steps are cleaned; a documents step keeps its words."""
+    plan = QueryPlan(
+        steps=[
+            step(1, "Missing values in table 2?", source="table", table_number=2),
+            step(2, "What does table 2 of the report say?"),
+        ]
+    )
+    cleaned = planner.without_table_numbers(plan)
+    assert [s.question for s in cleaned.steps] == [
+        "Missing values?",
+        "What does table 2 of the report say?",
+    ]
+
+
+def test_prompts_send_data_quality_questions_to_the_table() -> None:
+    """Rewriter, planner, and SQL writer all treat 'problems in the data' as a table check."""
+    from app.rag.routing.rewriter import REWRITE_PROMPT
+    from app.rag.structured.sql_query import NOT_FOUND_MARKER, SQL_PROMPT
+
+    assert "problems in the data" in REWRITE_PROMPT
+    assert "quality of table data" in planner.PLAN_PROMPT
+    assert "Never write a table number" in planner.PLAN_PROMPT
+    rule = f"quality of the data is always answerable from the table, never {NOT_FOUND_MARKER}"
+    assert rule in SQL_PROMPT

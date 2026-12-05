@@ -9,7 +9,7 @@ multistep and summary answers streams; everything before it runs first.
 """
 
 import re
-from collections.abc import Iterator
+from collections.abc import Generator, Iterator
 from dataclasses import dataclass
 from uuid import UUID
 
@@ -41,7 +41,9 @@ from app.rag.routing.classifier import (
 from app.rag.routing.datasets import list_datasets, table_aliases
 from app.rag.routing.executor import (
     StepResult,
+    StepRunner,
     fill_question,
+    iter_plan,
     run_plan,
     synthesize,
     synthesize_stream,
@@ -63,9 +65,11 @@ from app.schema.models import (
     DatasetSummary,
     DocumentSummary,
     PlanStep,
+    QueryPlan,
     RouteDecision,
     SearchIn,
 )
+from app.utils.chat import ChatStatus
 
 logger = get_logger(__name__)
 
@@ -82,14 +86,27 @@ EXTRACT_VALUE_PROMPT = (
     f"not give it, reply {NOT_FOUND_MARKER}.\n\nQuestion: {{question}}\n\nAnswer: {{answer}}"
 )
 COLUMN_SLUG = re.compile(r"[^a-z0-9]+")
+# Progress notes the chat shows while a multistep answer is prepared.
+STATUS_PLANNING = "Planning the steps"
+STATUS_DOCUMENTS = "Searching the documents"
+STATUS_WRITING = "Writing the answer"
+STEP_OUTCOMES = {
+    "ok": "done",
+    "not_found": "found nothing",
+    "failed": "failed",
+    "blocked": "skipped",
+}
 
 
 @dataclass(frozen=True)
 class RoutedChat:
-    """A routed chat answer: the route that produced it and its stream of text."""
+    """A routed chat answer: the route that produced it and its stream of text.
+
+    The stream may hold ChatStatus progress notes between pieces of text.
+    """
 
     route: str
-    deltas: Iterator[str]
+    deltas: Iterator[str | ChatStatus]
 
 
 def routed_chat_answer(
@@ -101,20 +118,19 @@ def routed_chat_answer(
 ) -> RoutedChat | None:
     """Return a routed answer with its route, or None for the document chat path.
 
-    Returns None for the hybrid route, and when a table, summary, or plan fails, so the caller
-    uses its document path. Every database read happens before this returns; the iterator only
-    streams the final model call (multistep and summary) or holds the finished table answer.
-    Multistep answers have no passage citations in chat.
+    Returns None for the hybrid route, and when a table or summary fails, so the caller uses
+    its document path. For summary and table answers every database read happens before this
+    returns. Multistep plans and runs its steps while the response streams, on its own
+    connection, sending ChatStatus notes as it goes; a failed plan answers from the documents
+    inside that stream. Multistep answers have no passage citations in chat.
     """
     datasets = list_datasets(conn, collection_id)
     documents = ready_documents(conn, collection_id)
     decision = _decide(settings, query, datasets, documents)
     body = SearchIn(query=query)
     if _uses_multistep(decision):
-        deltas = _stream_multistep(
-            conn, embedder, collection_id, body, datasets, documents, settings
-        )
-        return _routed("multistep", deltas)
+        deltas = _stream_multistep(embedder, collection_id, body, datasets, documents, settings)
+        return RoutedChat("multistep", deltas)
     if decision.route == "summary":
         deltas = _stream_summary(conn, settings, collection_id, decision, documents, query)
         return _routed("summary", deltas)
@@ -373,22 +389,48 @@ def _answer_multistep(
 
 
 def _stream_multistep(
-    conn: psycopg.Connection,
     embedder: Embedder,
     collection_id: UUID,
     body: SearchIn,
     datasets: list[DatasetSummary],
     documents: list[DocumentSummary],
     settings: Settings,
-) -> Iterator[str] | None:
-    """Run the plan now and return the streamed final answer, or None when planning fails."""
-    results = _run_multistep(conn, embedder, collection_id, body, datasets, documents, settings)
-    if results is None:
-        return None
+) -> Iterator[str | ChatStatus]:
+    """Plan, run the steps, and stream the answer, with a status note before each stage.
+
+    Runs while the response streams, so the request's connection is closed: it opens its
+    own. When planning fails, the documents answer the question instead.
+    """
+    yield ChatStatus(STATUS_PLANNING)
+    with psycopg.connect(settings.database_url, autocommit=True) as conn:
+        plan = _plan(conn, body, datasets, documents, settings)
+        if plan is None:
+            yield ChatStatus(STATUS_DOCUMENTS)
+            yield answer_documents(conn, embedder, collection_id, body, False, settings).answer
+            return
+        run_step = _step_runner(conn, embedder, collection_id, body, plan, datasets, settings)
+        results = yield from _step_events(plan, run_step)
+    yield ChatStatus(STATUS_WRITING)
     llm = build_plan_llm(
         settings, settings.plan_synthesis_thinking_level, settings.plan_synthesis_model
     )
-    return synthesize_stream(llm, body.query, results)
+    yield from synthesize_stream(llm, body.query, results)
+
+
+def _step_events(
+    plan: QueryPlan, run_step: StepRunner
+) -> Generator[ChatStatus, None, list[StepResult]]:
+    """Run the plan, noting each finished step, and return the results in plan order."""
+    finished: dict[int, StepResult] = {}
+    for result in iter_plan(plan, run_step):
+        finished[result.step.id] = result
+        yield ChatStatus(step_status(len(finished), len(plan.steps), result))
+    return [finished[step.id] for step in plan.steps]
+
+
+def step_status(count: int, total: int, result: StepResult) -> str:
+    """Describe progress after a step finishes, e.g. "Step 2 of 3 done"."""
+    return f"Step {count} of {total} {STEP_OUTCOMES.get(result.status, result.status)}"
 
 
 def _run_multistep(
@@ -401,12 +443,40 @@ def _run_multistep(
     settings: Settings,
 ) -> list[StepResult] | None:
     """Plan the question and run every step. Return None when planning fails."""
+    plan = _plan(conn, body, datasets, documents, settings)
+    if plan is None:
+        return None
+    return run_plan(
+        plan, _step_runner(conn, embedder, collection_id, body, plan, datasets, settings)
+    )
+
+
+def _plan(
+    conn: psycopg.Connection,
+    body: SearchIn,
+    datasets: list[DatasetSummary],
+    documents: list[DocumentSummary],
+    settings: Settings,
+) -> QueryPlan | None:
+    """Return the checked plan for the question, or None when planning fails."""
     try:
         described = _planning_datasets(conn, datasets)
-        plan = plan_question(settings, body.query, described, documents)
+        return plan_question(settings, body.query, described, documents)
     except Exception:
         logger.exception("plan_failed")
         return None
+
+
+def _step_runner(
+    conn: psycopg.Connection,
+    embedder: Embedder,
+    collection_id: UUID,
+    body: SearchIn,
+    plan: QueryPlan,
+    datasets: list[DatasetSummary],
+    settings: Settings,
+) -> StepRunner:
+    """Return the function that runs one step on its table or on the documents."""
     feeds = used_as_input(plan)
 
     def run_step(step: PlanStep, inputs: dict[str, object]) -> StepResult:
@@ -417,7 +487,7 @@ def _run_multistep(
             return _with_extracted_value(settings, result)
         return result
 
-    return run_plan(plan, run_step)
+    return run_step
 
 
 def _planning_datasets(

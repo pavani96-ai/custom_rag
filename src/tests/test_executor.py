@@ -55,6 +55,24 @@ def test_failed_dependency_blocks_the_step() -> None:
     assert [result.status for result in results] == ["failed", "blocked", "blocked"]
 
 
+def test_iter_plan_yields_each_result_as_its_step_finishes() -> None:
+    """A fast step is reported before a slow one in the same wave; blocked steps come too."""
+    slow_may_finish = threading.Event()
+    plan = QueryPlan(steps=[step(1), step(2), step(3, depends_on=[2])])
+
+    def run(item: PlanStep, inputs: dict[str, Any]) -> StepResult:
+        if item.id == 1:
+            assert slow_may_finish.wait(timeout=5)
+            return StepResult(step=item, status="ok")
+        return StepResult(step=item, status="not_found")
+
+    order: list[tuple[int, str]] = []
+    for result in executor.iter_plan(plan, run):
+        order.append((result.step.id, result.status))
+        slow_may_finish.set()
+    assert order == [(2, "not_found"), (1, "ok"), (3, "blocked")]
+
+
 def test_fill_question_replaces_known_placeholders() -> None:
     """Placeholders with a value are replaced, and unknown ones are left as they are."""
     assert executor.fill_question("A {x} and {y}", {"x": "1"}) == "A 1 and {y}"

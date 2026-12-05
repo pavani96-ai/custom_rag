@@ -117,6 +117,8 @@ export default function ChatPage() {
   const [draft, setDraft] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // The latest progress note of a multistep answer, shown until its first words arrive.
+  const [progress, setProgress] = useState<string | null>(null);
 
   const base = apiBase();
 
@@ -191,6 +193,7 @@ export default function ChatPage() {
             setActiveId(id);
           },
           onDelta: (text) => {
+            setProgress(null);
             streamed += text;
             setMessages((previous) =>
               withMessage(previous, {
@@ -202,6 +205,7 @@ export default function ChatPage() {
               }),
             );
           },
+          onStatus: (text) => setProgress(text),
           onDone: () => undefined,
         },
       );
@@ -217,6 +221,7 @@ export default function ChatPage() {
       setDraft(query);
       setError(caught instanceof Error ? caught.message : "The answer could not be completed.");
     } finally {
+      setProgress(null);
       setBusy(false);
     }
   }
@@ -261,7 +266,11 @@ export default function ChatPage() {
           {messages.map((message) => (
             <article key={message.id} className={`message ${message.role}`}>
               <strong>{message.role === "user" ? "You" : "Answer"}</strong>
-              {message.role === "assistant" ? (
+              {message.id === PENDING_ASSISTANT && !message.content && progress ? (
+                <p className="progress" role="status">
+                  {progress}…
+                </p>
+              ) : message.role === "assistant" ? (
                 <AnswerText message={message} onSelect={setSelected} />
               ) : (
                 <p>{message.content}</p>

@@ -20,6 +20,8 @@ export interface ChatHandlers {
   onConversation: (conversationId: string) => void;
   onDelta: (text: string) => void;
   onDone: (done: ChatDone) => void;
+  /** Progress notes sent before the answer starts, such as "Step 2 of 3 done". */
+  onStatus?: (text: string) => void;
 }
 
 /** Parse one frame into an event. Returns null for frames without data or with bad JSON. */
@@ -60,6 +62,8 @@ export function dispatchEvent(event: StreamEvent, handlers: ChatHandlers): void 
     handlers.onConversation(String(data.conversation_id));
   } else if (event.event === "delta") {
     handlers.onDelta(String(data.text ?? ""));
+  } else if (event.event === "status") {
+    handlers.onStatus?.(String(data.text ?? ""));
   } else if (event.event === "done") {
     handlers.onDone(data as unknown as ChatDone);
   } else if (event.event === "error") {

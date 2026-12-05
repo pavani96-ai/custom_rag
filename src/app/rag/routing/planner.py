@@ -20,6 +20,11 @@ from app.schema.models import DatasetSummary, DocumentSummary, PlanStep, QueryPl
 logger = get_logger(__name__)
 
 PLACEHOLDER = re.compile(r"\{([^{}]*)\}")
+# "in table 2", "(of Table 1)": the plan's table numbers mean nothing to the SQL writer, which
+# sees its table as t and answers NOT_FOUND for a table it cannot see.
+TABLE_NUMBER_PHRASE = re.compile(
+    r"\s*\(?\b(?:in|of|from|for|within)\s+(?:the\s+)?table\s*#?\d+\b\)?", re.IGNORECASE
+)
 RESERVED_NAMES = {"df", "pd", "np"}
 PLAN_PROMPT = (
     "Split the user question into the fewest sub-questions that answer it, at most "
@@ -38,10 +43,15 @@ PLAN_PROMPT = (
     "name of the one value each step produces, and ask the step for that one value, not a "
     "whole record. When a later table step filters on that value, ask for it as the table "
     "stores it: an ID, SKU, or code from that table's columns rather than a name or title. "
-    "Documents steps only look up text in the documents; they cannot calculate. Ask a table "
-    "step for a calculated value (a percent change, ratio, share, or difference) so the query "
-    "computes it, for example 'What share of total revenue comes from customer_segment "
-    "{{segment}}?', and never add a step that only calculates from earlier results. A "
+    "Documents steps only look up text in the documents; they cannot calculate or check the "
+    "data. A question about the quality of table data (missing values, duplicates, impossible "
+    "values) is a table step on that table that names the checks and columns, for example "
+    "'How many rows have a missing order_id or revenue, how many order_id values repeat, and "
+    "how many rows have a negative quantity or revenue?'. Ask a table step for a calculated "
+    "value (a percent change, ratio, share, or difference) so the query computes it, for example "
+    "'What share of total revenue comes from customer_segment {{segment}}?', and never add "
+    "a step that only calculates from earlier results. Never write a table number or file "
+    "name in a step question; table_number already says which table it uses. A "
     "question with one part is one step.\n\n"
     "Tables:\n{tables}\n\nDocuments:\n{documents}\n\nUser question: {question}\n"
 )
@@ -83,8 +93,25 @@ def plan_question(
     if problems:
         logger.warning("plan_invalid", question=question, problems=problems)
         raise PlanError("; ".join(problems))
+    plan = without_table_numbers(plan)
     logger.info("plan_ready", question=question, steps=[step.model_dump() for step in plan.steps])
     return plan
+
+
+def without_table_numbers(plan: QueryPlan) -> QueryPlan:
+    """Remove "in table 2"-style phrases from table steps; the step already names its table."""
+    steps = [
+        step.model_copy(update={"question": strip_table_numbers(step.question)})
+        if step.source == "table"
+        else step
+        for step in plan.steps
+    ]
+    return plan.model_copy(update={"steps": steps})
+
+
+def strip_table_numbers(question: str) -> str:
+    """Return the question without phrases that point at a plan table number."""
+    return TABLE_NUMBER_PHRASE.sub("", question).strip()
 
 
 def plan_problems(plan: QueryPlan, table_count: int, max_steps: int) -> list[str]:

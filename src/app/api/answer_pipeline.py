@@ -75,6 +75,7 @@ from app.schema.models import (
     SearchIn,
 )
 from app.utils.chat import (
+    ChatStatus,
     CitationMarkerFilter,
     build_contents,
     citations_are_valid,
@@ -565,7 +566,7 @@ def routed_chat_events(
     body: ChatIn,
     settings: Settings,
     user_id: UUID,
-    deltas: Iterator[str],
+    deltas: Iterator[str | ChatStatus],
     *,
     turn: ChatTurn | None = None,
     route: str = "sql",
@@ -589,7 +590,7 @@ def _routed_turn_events(
     settings: Settings,
     conversation_id: UUID,
     question: str,
-    deltas: Iterator[str],
+    deltas: Iterator[str | ChatStatus],
     route: str,
     clock: StageClock,
 ) -> Iterator[str]:
@@ -605,14 +606,20 @@ def _routed_turn_events(
     yield from _finish_turn(settings, conversation_id, question, raw, [])
 
 
-def _stream_visible(deltas: Iterator[str], clock: StageClock) -> Generator[str, None, str]:
+def _stream_visible(
+    deltas: Iterator[str | ChatStatus], clock: StageClock
+) -> Generator[str, None, str]:
     """Send each delta as an SSE frame without citation markers, and return the visible text.
 
-    The first frame sent marks first_token on the clock.
+    A ChatStatus note is sent as a status event; it is not answer text and does not count as
+    the first token. The first text frame sent marks first_token on the clock.
     """
     marker_filter = CitationMarkerFilter()
     visible_parts: list[str] = []
     for delta in deltas:
+        if isinstance(delta, ChatStatus):
+            yield sse_frame("status", {"text": delta.text})
+            continue
         visible = marker_filter.feed(delta)
         if visible:
             clock.mark("first_token")
