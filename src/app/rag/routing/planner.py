@@ -8,11 +8,13 @@ bad plan is rejected instead of producing a chain of wrong answers.
 import re
 
 from llama_index.core import PromptTemplate
+from pydantic import ValidationError
 
 from app.config.settings import Settings
 from app.observability import get_logger
+from app.observability.llm_usage import llm_stage
 from app.observability.tracing import timed_stage
-from app.rag.providers.llm import build_plan_llm
+from app.rag.providers.llm import build_plan_llm, json_chat
 from app.schema.models import DatasetSummary, DocumentSummary, PlanStep, QueryPlan
 
 logger = get_logger(__name__)
@@ -35,14 +37,29 @@ PLAN_PROMPT = (
     "Placeholder names are lowercase letters, digits, and underscores. Set output to a short "
     "name of the one value each step produces, and ask the step for that one value, not a "
     "whole record. When a later table step filters on that value, ask for it as the table "
-    "stores it: an ID, SKU, or code from that table's columns rather than a name or title. A "
+    "stores it: an ID, SKU, or code from that table's columns rather than a name or title. "
+    "Documents steps only look up text in the documents; they cannot calculate. Ask a table "
+    "step for a calculated value (a percent change, ratio, share, or difference) so the query "
+    "computes it, for example 'What share of total revenue comes from customer_segment "
+    "{{segment}}?', and never add a step that only calculates from earlier results. A "
     "question with one part is one step.\n\n"
     "Tables:\n{tables}\n\nDocuments:\n{documents}\n\nUser question: {question}\n"
 )
 
 
+
+
 class PlanError(ValueError):
     """The plan cannot be used. The message says why."""
+
+
+def parse_plan(text: str) -> QueryPlan:
+    """Read the model's JSON plan. Raises PlanError when it is not a valid plan."""
+    try:
+        return QueryPlan.model_validate_json(text)
+    except ValidationError as caught:
+        count = caught.error_count()
+        raise PlanError(f"the plan does not match the plan schema ({count} errors)") from caught
 
 
 def plan_question(
@@ -52,16 +69,16 @@ def plan_question(
     documents: list[DocumentSummary],
 ) -> QueryPlan:
     """Ask the model for a plan and return it once it passes the checks. Raises PlanError."""
-    llm = build_plan_llm(settings, settings.plan_thinking_level)
-    with timed_stage("plan"):
-        plan = llm.structured_predict(
-            QueryPlan,
-            PromptTemplate(PLAN_PROMPT),
-            max_steps=str(settings.plan_max_steps),
-            tables=_table_lines(datasets),
-            documents=_document_lines(documents),
-            question=question,
-        )
+    llm = build_plan_llm(settings, settings.plan_thinking_level, settings.planner_model)
+    prompt = PromptTemplate(PLAN_PROMPT).format(
+        max_steps=str(settings.plan_max_steps),
+        tables=_table_lines(datasets),
+        documents=_document_lines(documents),
+        question=question,
+    )
+    with timed_stage("plan"), llm_stage("planner"):
+        reply = json_chat(llm, prompt, QueryPlan)
+    plan = parse_plan(reply)
     problems = plan_problems(plan, len(datasets), settings.plan_max_steps)
     if problems:
         logger.warning("plan_invalid", question=question, problems=problems)

@@ -15,22 +15,28 @@ from app.api.routes import router
 from app.config.settings import get_settings
 from app.observability import configure_logging, get_logger
 from app.observability.gauges import register_api_gauges
+from app.observability.langfuse_tracing import configure_langfuse, shutdown_langfuse
+from app.observability.llm_usage import install_usage_logging
 from app.observability.metrics import record_request, setup_metrics
 from app.observability.tracing import configure_tracing, get_tracer
 
 settings = get_settings()
 configure_logging(settings.log_level, settings.google_cloud_project)
 configure_tracing("rag-api")
+# After configure_tracing: Langfuse adds its exporter to the app's tracer provider.
+configure_langfuse(settings)
+install_usage_logging()
 tracer = get_tracer(__name__)
 logger = get_logger(__name__)
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-    """Install metrics when the server starts: Prometheus endpoint locally, push in cloud."""
+    """Install metrics at start (Prometheus locally, push in cloud); send queued traces at stop."""
     setup_metrics("rag-api")
     register_api_gauges(settings)
     yield
+    shutdown_langfuse()
 
 
 def parse_origins(raw: str) -> list[str]:

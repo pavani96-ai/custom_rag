@@ -258,3 +258,46 @@ def test_empty_collection_skips_the_decision_model() -> None:
     decision = classify_question(client, "jev-latest", "Summarize", [], [])
     assert decision.route == "hybrid"
     assert client.calls == []
+
+
+def test_table_routes_name_the_tables_and_their_columns() -> None:
+    """The route question lists each table's file and columns, never its internal name."""
+    client = FakeClient(query_type="sql", dataset="1")
+    classify_question(client, "jev-latest", "Revenue in Q3?", DATASETS)
+    criteria = client.calls[0]["questions"]["query_type"]["criteria"]
+    for route in ("sql", "multistep"):
+        assert "sales.xlsx (item, revenue)" in criteria[route]
+        assert "records.json (id, age)" in criteria[route]
+    assert "Tables here" not in criteria["hybrid"]
+    assert "d_aaa" not in str(criteria)
+
+
+def test_percent_change_and_share_belong_to_one_table_query() -> None:
+    """A percent change or share one query can compute is sql, not several multistep results."""
+    client = FakeClient(query_type="sql", dataset="1")
+    classify_question(client, "jev-latest", "Change from May to June?", DATASETS)
+    criteria = client.calls[0]["questions"]["query_type"]["criteria"]
+    assert "percent change, ratio, or share" in criteria["sql"]
+    assert "several calculations" not in criteria["multistep"]
+
+
+def test_table_columns_are_cut_to_the_limit() -> None:
+    """A table with very many columns does not flood the route criteria."""
+    wide = DatasetSummary(
+        table_name="d_ccc",
+        sheet_name="S",
+        filename="wide.csv",
+        columns=[f"c{n}" for n in range(500)],
+    )
+    client = FakeClient(query_type="hybrid")
+    classify_question(client, "jev-latest", "Q?", [wide])
+    sql = client.calls[0]["questions"]["query_type"]["criteria"]["sql"]
+    assert len(sql) < len(classifier.ROUTE_CRITERIA["sql"]) + classifier.MAX_TABLE_COLUMN_CHARS + 40
+
+
+def test_document_only_collection_lists_no_tables() -> None:
+    """Without tables, no criteria mention tables."""
+    client = FakeClient(query_type="hybrid")
+    classify_question(client, "jev-latest", "What is ReLU?", [], DOCUMENTS)
+    criteria = client.calls[0]["questions"]["query_type"]["criteria"]
+    assert "Tables here" not in str(criteria)

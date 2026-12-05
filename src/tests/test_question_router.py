@@ -81,7 +81,7 @@ class _PlanLLM:
     levels: list[str] = []
 
     @classmethod
-    def build(cls, settings: Any, level: str) -> "_PlanLLM":
+    def build(cls, settings: Any, level: str, model: str = "") -> "_PlanLLM":
         """Record the level and return a model that echoes a fixed reply."""
         cls.levels.append(level)
         return cls()
@@ -348,18 +348,6 @@ def test_planner_sees_the_fields_inside_list_columns(monkeypatch) -> None:
         )
     ]
 
-    class Readonly:
-        """Stands in for the read-only connection context manager."""
-
-        def __enter__(self) -> "Readonly":
-            """Return self as the connection."""
-            return self
-
-        def __exit__(self, *exc: object) -> None:
-            """Nothing to close."""
-            return None
-
-    monkeypatch.setattr(question_router, "readonly_connection", lambda settings: Readonly())
     monkeypatch.setattr(
         question_router,
         "nested_column_notes",
@@ -387,7 +375,7 @@ def test_joined_table_step_loads_every_table(monkeypatch) -> None:
         return SimpleNamespace(answer="Tents", value="Tents")
 
     monkeypatch.setattr(question_router, "answer_from_datasets", fake)
-    monkeypatch.setattr(question_router, "build_plan_llm", lambda settings, level: Mock())
+    monkeypatch.setattr(question_router, "build_plan_llm", lambda settings, level, model="": Mock())
     step = PlanStep(
         id=1, question="Top category?", source="table", table_number=1, join_tables=[2]
     )

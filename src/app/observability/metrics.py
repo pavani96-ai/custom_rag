@@ -68,10 +68,10 @@ class RagMetrics:
             "rag_query_route", description="Questions by the route they took."
         )
         self.llm_tokens: Counter = meter.create_counter(
-            "rag_llm_tokens", unit="{token}", description="Answer-model tokens by direction."
+            "rag_llm_tokens", unit="{token}", description="Model tokens by model, stage, direction."
         )
         self.llm_cost: Counter = meter.create_counter(
-            "rag_llm_cost", unit="USD", description="Answer-model spend from configured prices."
+            "rag_llm_cost", unit="USD", description="Model spend by model and stage, from prices."
         )
 
 
@@ -206,19 +206,15 @@ def record_query_route(route: str) -> None:
     _instruments.query_routes.add(1, {"route": route})
 
 
-def record_llm_usage(model: str, input_tokens: int, output_tokens: int) -> None:
-    """Count answer-model tokens, and their cost when prices are configured in settings."""
-    settings = get_settings()
-    _instruments.llm_tokens.add(input_tokens, {"model": model, "direction": "input"})
-    _instruments.llm_tokens.add(output_tokens, {"model": model, "direction": "output"})
-    cost = llm_cost_usd(
-        input_tokens,
-        output_tokens,
-        settings.gemini_input_price_per_mtok,
-        settings.gemini_output_price_per_mtok,
-    )
-    if cost > 0:
-        _instruments.llm_cost.add(cost, {"model": model})
+def record_llm_usage(
+    model: str, stage: str, input_tokens: int, output_tokens: int, cost_usd: float
+) -> None:
+    """Count one model call's tokens and cost by model and pipeline stage."""
+    labels = {"model": model, "stage": stage}
+    _instruments.llm_tokens.add(input_tokens, {**labels, "direction": "input"})
+    _instruments.llm_tokens.add(output_tokens, {**labels, "direction": "output"})
+    if cost_usd > 0:
+        _instruments.llm_cost.add(cost_usd, labels)
 
 
 def llm_cost_usd(

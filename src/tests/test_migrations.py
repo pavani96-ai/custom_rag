@@ -18,7 +18,17 @@ def test_migrations_are_ordered_and_named() -> None:
         "0005_conversation_memory.sql",
         "0006_unique_active_document_hash.sql",
         "0007_structured_datasets.sql",
+        "0008_collection_roles.sql",
     ]
+
+
+def test_collection_roles_replace_the_blanket_dataset_grant() -> None:
+    """rag_readonly loses SELECT on ds and switches into one collection's role instead."""
+    sql = (MIGRATIONS / "0008_collection_roles.sql").read_text(encoding="utf-8")
+    assert "REVOKE SELECT ON ALL TABLES IN SCHEMA ds FROM rag_readonly" in sql
+    assert "ALTER DEFAULT PRIVILEGES IN SCHEMA ds REVOKE SELECT ON TABLES FROM rag_readonly" in sql
+    assert "TO rag_readonly WITH INHERIT FALSE, SET TRUE" in sql
+    assert "CREATE TABLE dataset_child_tables (" in sql
 
 
 def test_core_schema_declares_job_and_outbox_tables() -> None:

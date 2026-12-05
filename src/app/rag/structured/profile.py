@@ -13,6 +13,7 @@ import pandas as pd
 import psycopg
 
 from app.config.settings import Settings
+from app.rag.structured.access import collection_session
 from app.rag.structured.query import load_frame, readonly_connection
 
 PROFILE_HEADING = "Table facts (computed from the stored table, exact):"
@@ -46,9 +47,13 @@ def profile_document(
     if not tables:
         return ""
     sections = []
-    with readonly_connection(settings) as readonly:
+    timeout_ms = settings.table_sql_timeout_ms
+    with (
+        readonly_connection(settings) as readonly,
+        collection_session(readonly, collection_id, timeout_ms) as cur,
+    ):
         for table_name, sheet_name in tables:
-            frame = load_frame(readonly, table_name)
+            frame = load_frame(cur, table_name)
             sections.append(profile_frame(sheet_name, frame))
     return "\n\n".join([PROFILE_HEADING, *sections])
 

@@ -126,6 +126,18 @@ class Settings(BaseSettings):
     # Gemini: API key and models for answers and the offline eval judge
     # ---------------------------------------------------------------------------------------
     gemini_api_key: SecretStr = Field(SecretStr(""), validation_alias="GEMINI_API_KEY")
+    # Call Gemini through Vertex AI in GOOGLE_CLOUD_PROJECT even when GEMINI_API_KEY is set.
+    # Credentials come from GOOGLE_APPLICATION_CREDENTIALS (or Workload Identity in GKE).
+    gemini_vertex: bool = Field(False, validation_alias="GEMINI_VERTEX")
+    # OpenRouter serves non-Gemini models (model names starting with "openrouter/").
+    openrouter_api_key: SecretStr = Field(SecretStr(""), validation_alias="OPENROUTER_API_KEY")
+    openrouter_base_url: str = Field(
+        "https://openrouter.ai/api/v1", validation_alias="OPENROUTER_BASE_URL"
+    )
+    # Longest reply of one OpenRouter call; the client's default (256) cuts off SQL and plans.
+    openrouter_max_tokens: int = Field(
+        4096, ge=256, le=32_768, validation_alias="OPENROUTER_MAX_TOKENS"
+    )
     # RAG query engine: the model that writes answers in /collections/{id}/ask.
     gemini_model: str = Field("gemini-3.5-flash", validation_alias="GEMINI_MODEL")
     # Small, cheap model for conversation summaries. Summaries never need the answer model.
@@ -134,6 +146,17 @@ class Settings(BaseSettings):
     )
     # Offline eval judge: writes eval questions and grades answers. Differs from gemini_model.
     gemini_judge_model: str = Field("gemini-4-hydrogen", validation_alias="GEMINI_JUDGE_MODEL")
+    # Langfuse: eval datasets, runs, and scores (make eval-sql), and API traces when
+    # LANGFUSE_TRACING_ENABLED is true. Traces carry questions, passages, and table rows.
+    langfuse_tracing_enabled: bool = Field(False, validation_alias="LANGFUSE_TRACING_ENABLED")
+    langfuse_environment: str = Field(
+        "development", validation_alias="LANGFUSE_TRACING_ENVIRONMENT"
+    )
+    langfuse_public_key: str = Field("", validation_alias="LANGFUSE_PUBLIC_KEY")
+    langfuse_secret_key: SecretStr = Field(SecretStr(""), validation_alias="LANGFUSE_SECRET_KEY")
+    langfuse_base_url: str = Field(
+        "https://cloud.langfuse.com", validation_alias="LANGFUSE_BASE_URL"
+    )
     # TypeSafe AI decision model: picks hybrid, sql, summary, or multistep.
     typesafe_api_key: SecretStr = Field(SecretStr(""), validation_alias="TYPESAFE_API_KEY")
     typesafe_router_model: str = Field("jev-latest", validation_alias="TYPESAFE_ROUTER_MODEL")
@@ -143,6 +166,12 @@ class Settings(BaseSettings):
     gemini_input_price_per_mtok: float = Field(0.0, validation_alias="GEMINI_INPUT_PRICE_PER_MTOK")
     gemini_output_price_per_mtok: float = Field(
         0.0, validation_alias="GEMINI_OUTPUT_PRICE_PER_MTOK"
+    )
+    # USD per million tokens per model, as JSON: {"model": [input, output]}. Covers every model
+    # call (router, rewrite, planner, SQL, answers). A model missing here costs 0, except
+    # GEMINI_MODEL, which falls back to the GEMINI_*_PRICE_PER_MTOK pair.
+    llm_prices_per_mtok: dict[str, tuple[float, float]] = Field(
+        default_factory=dict, validation_alias="LLM_PRICES_PER_MTOK"
     )
     # Token budget for recent chat turns in the prompt. Older turns are summarized past it.
     chat_memory_token_limit: int = Field(1500, validation_alias="CHAT_MEMORY_TOKEN_LIMIT")
@@ -167,6 +196,13 @@ class Settings(BaseSettings):
     plan_max_steps: int = Field(4, ge=1, le=6, validation_alias="PLAN_MAX_STEPS")
     # Model for the plan, value-extraction, and final-answer calls. Empty means GEMINI_MODEL.
     plan_model: str = Field("", validation_alias="PLAN_MODEL")
+    # Model per stage, overriding PLAN_MODEL; empty means PLAN_MODEL. A plain name is a Gemini
+    # model; "openrouter/<model>" (e.g. openrouter/qwen/qwen3-next-80b-a3b-instruct) is served
+    # by OpenRouter, where thinking levels do not apply. table_sql covers single-table answers
+    # and table steps; plan_synthesis is the multistep final answer.
+    table_sql_model: str = Field("", validation_alias="TABLE_SQL_MODEL")
+    planner_model: str = Field("", validation_alias="PLANNER_MODEL")
+    plan_synthesis_model: str = Field("", validation_alias="PLAN_SYNTHESIS_MODEL")
     # Gemini thinking level for the plan call, and for the value-extraction and final-answer
     # calls. Measured 2026-12-04: low cut the plan call from about 4.6 s to 1.5 s with the same
     # plans; minimal cut the final answer from about 1.3 s to 0.6 s.

@@ -8,6 +8,7 @@ from opensearchpy import OpenSearch
 
 from app.config.settings import Settings, get_settings
 from app.observability import get_logger
+from app.observability.langfuse_tracing import job_trace
 from app.observability.metrics import record_job_outcome
 from app.rag.ingestion.indexing import IndexJob, index_document
 from app.rag.providers.embedder import JinaEmbedder
@@ -37,8 +38,12 @@ def index_document_task(
     """Index one stored document. Connections are opened per task and closed on exit."""
     settings = get_settings()
     job = IndexJob(job_id, document_id, collection_id, workspace_id, filename, storage_key)
+    metadata = {"collection_id": collection_id, "document_id": document_id, "job_id": job_id}
     try:
-        with _task_clients(settings) as (conn, search):
+        with (
+            job_trace("index-document", {"filename": filename}, metadata=metadata) as trace,
+            _task_clients(settings) as (conn, search),
+        ):
             _lock_document(conn, document_id)
             chunk_count = index_document(
                 conn=conn,
@@ -48,6 +53,7 @@ def index_document_task(
                 job=job,
                 settings=settings,
             )
+            trace.finish({"chunks": chunk_count})
     except Exception:
         record_job_outcome(INDEX_TASK_NAME, "raised")
         raise

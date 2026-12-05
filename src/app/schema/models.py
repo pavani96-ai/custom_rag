@@ -1,7 +1,7 @@
 """Pydantic models for HTTP requests and responses, and provider response payloads."""
 
 from datetime import datetime
-from typing import Literal
+from typing import Any, Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, model_validator
@@ -122,12 +122,21 @@ class CitedPassage(BaseModel):
     rerank_score: float
 
 
+class ExecutedQuery(BaseModel):
+    """One table query a request ran: the SQL as the model wrote it and its result rows."""
+
+    sql: str
+    columns: list[str]
+    rows: list[list[Any]]
+
+
 class Answer(BaseModel):
     """An answer, its cited passages, and the route that answered it (None when not routed).
 
     route is the pipeline that produced the answer, so a table or summary that fell back to
     document search reports hybrid. standalone_question is the follow-up as it was rewritten
-    and answered; it is set only when the rewrite changed the question.
+    and answered; it is set only when the rewrite changed the question. executed_sql lists the
+    table queries that ran, only when the caller asks for them (evals).
     """
 
     answer: str
@@ -135,6 +144,7 @@ class Answer(BaseModel):
     retrieved_contexts: list[CitedPassage] | None = None
     route: Literal["hybrid", "sql", "summary", "multistep"] | None = None
     standalone_question: str | None = None
+    executed_sql: list[ExecutedQuery] | None = None
 
 
 class EmbeddingItem(BaseModel):

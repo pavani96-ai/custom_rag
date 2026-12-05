@@ -1,0 +1,143 @@
+"""Tests for the plan checks and the planner call. The model is a fake; no provider calls."""
+
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from app.config.settings import get_settings
+from app.rag.routing import planner
+from app.schema.models import PlanStep, QueryPlan, StepInput
+
+
+def step(step_id: int, question: str = "Q?", **fields: Any) -> PlanStep:
+    """Return a documents step with the given ID and fields."""
+    source = fields.pop("source", "documents")
+    return PlanStep(id=step_id, question=question, source=source, **fields)
+
+
+def bridge() -> QueryPlan:
+    """A valid two-step plan: a table step, then a documents step that takes its value."""
+    return QueryPlan(
+        steps=[
+            step(1, "Top patient?", source="table", table_number=1),
+            step(2, "Category of {patient}?", inputs=[StepInput(name="patient", step=1)]),
+        ]
+    )
+
+
+def test_valid_plan_has_no_problems() -> None:
+    """A plan whose steps only use earlier steps and known tables passes."""
+    assert planner.plan_problems(bridge(), table_count=1, max_steps=4) == []
+
+
+def test_forward_and_self_dependencies_are_rejected() -> None:
+    """A step may not wait for itself or a later step."""
+    plan = QueryPlan(steps=[step(1, depends_on=[1]), step(2, depends_on=[3])])
+    problems = planner.plan_problems(plan, table_count=0, max_steps=4)
+    assert len(problems) == 2
+
+
+def test_placeholder_without_input_is_rejected() -> None:
+    """Every {name} in a question must be an input, and every input must be used."""
+    plan = QueryPlan(steps=[step(1), step(2, "Category of {patient}?", depends_on=[1])])
+    assert planner.plan_problems(plan, table_count=0, max_steps=4)
+
+
+def test_unknown_table_is_rejected() -> None:
+    """A table step must name one of the collection's tables."""
+    plan = QueryPlan(steps=[step(1, source="table", table_number=3)])
+    assert planner.plan_problems(plan, table_count=1, max_steps=4)
+
+
+def test_too_many_steps_are_rejected() -> None:
+    """A plan longer than the limit is rejected before anything runs."""
+    plan = QueryPlan(steps=[step(number) for number in range(1, 6)])
+    assert planner.plan_problems(plan, table_count=0, max_steps=4)
+
+
+def test_input_names_that_hide_sandbox_names_are_rejected() -> None:
+    """An input may not be called df, pd, or np, or start with an underscore."""
+    plan = QueryPlan(
+        steps=[step(1), step(2, "Rows for {df}?", inputs=[StepInput(name="df", step=1)])]
+    )
+    assert planner.plan_problems(plan, table_count=0, max_steps=4)
+
+
+def test_ids_must_run_in_order() -> None:
+    """Step IDs must be 1, 2, 3 in plan order."""
+    plan = QueryPlan(steps=[step(2), step(1)])
+    assert planner.plan_problems(plan, table_count=0, max_steps=4)
+
+
+class PlanLLM:
+    """Returns a fixed plan as JSON from chat and records the prompt and the call options."""
+
+    def __init__(self, plan: QueryPlan | str) -> None:
+        self.reply = plan if isinstance(plan, str) else plan.model_dump_json()
+        self.prompt = ""
+        self.kwargs: dict[str, Any] = {}
+
+    def chat(self, messages: list[Any], **kwargs: Any) -> Any:
+        """Record the prompt and options and return the plan JSON."""
+        self.prompt = messages[0].content
+        self.kwargs = kwargs
+        return SimpleNamespace(message=SimpleNamespace(content=self.reply))
+
+
+def test_plan_question_returns_a_checked_plan(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The planner formats its prompt and returns a plan that passed the checks."""
+    llm = PlanLLM(bridge())
+    levels: list[str] = []
+    monkeypatch.setattr(
+        planner, "build_plan_llm", lambda settings, level, model="": levels.append(level) or llm
+    )
+    datasets = [
+        planner.DatasetSummary(
+            table_name="d_a", sheet_name="data", filename="records.json", columns=["id"]
+        )
+    ]
+    plan = planner.plan_question(get_settings(), "Q?", datasets, [])
+    assert plan == bridge()
+    assert "records.json" in llm.prompt
+    assert "Documents steps only look up text" in llm.prompt
+    assert "{segment}" in llm.prompt
+    assert llm.kwargs["response_format"]["json_schema"]["name"] == "QueryPlan"
+    assert levels == [get_settings().plan_thinking_level]
+
+
+def test_plan_question_raises_on_a_bad_plan(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A plan that fails the checks raises PlanError, so the caller falls back."""
+    bad = QueryPlan(steps=[step(1, depends_on=[2])])
+    monkeypatch.setattr(planner, "build_plan_llm", lambda settings, level, model="": PlanLLM(bad))
+    with pytest.raises(planner.PlanError):
+        planner.plan_question(get_settings(), "Q?", [], [])
+
+
+def test_table_step_may_join_known_tables() -> None:
+    """A table step may join other known tables when one table lacks a needed column."""
+    plan = QueryPlan(steps=[step(1, source="table", table_number=1, join_tables=[2])])
+    assert planner.plan_problems(plan, table_count=2, max_steps=4) == []
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"source": "table", "table_number": 1, "join_tables": [3]},
+        {"source": "table", "table_number": 1, "join_tables": [1]},
+        {"source": "documents", "join_tables": [1]},
+    ],
+)
+def test_bad_joins_are_rejected(fields: dict[str, Any]) -> None:
+    """Joined tables must exist, differ from the main table, and belong to a table step."""
+    plan = QueryPlan(steps=[step(1, **fields)])
+    assert planner.plan_problems(plan, table_count=2, max_steps=4)
+
+
+def test_plan_that_is_not_plan_json_raises(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A reply that does not match the plan schema raises PlanError."""
+    monkeypatch.setattr(
+        planner, "build_plan_llm", lambda settings, level, model="": PlanLLM("not json")
+    )
+    with pytest.raises(planner.PlanError):
+        planner.plan_question(get_settings(), "Q?", [], [])

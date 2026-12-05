@@ -6,6 +6,7 @@ answer_pipeline.py and upload_pipeline.py, and data access lives in app/db/.
 
 import mimetypes
 from collections.abc import Iterator
+from contextlib import contextmanager
 from uuid import UUID
 
 import psycopg
@@ -25,7 +26,7 @@ from app.api.auth import (
     authorize_workspace_write,
     current_user_id,
 )
-from app.api.question_router import answer_routed, routed_chat_answer
+from app.api.question_router import answer_routed, collection_catalog, routed_chat_answer
 from app.api.upload_pipeline import (
     check_batch_size,
     process_upload,
@@ -43,9 +44,11 @@ from app.db.conversations import (
 )
 from app.db.jobs import job_status
 from app.exception_handling.exceptions import StorageError
+from app.observability.langfuse_tracing import RequestTrace, start_request_trace
+from app.observability.sql_capture import capture_sql
 from app.observability.timing import StageClock
 from app.rag.providers.embedder import Embedder, get_embedder
-from app.rag.routing.rewriter import rewrite_follow_up
+from app.rag.routing.rewriter import rewrite_question
 from app.rag.storage.document_storage import ObjectStorage, get_storage
 from app.schema.models import (
     Answer,
@@ -163,7 +166,12 @@ def search_collection(
 ) -> list[Passage]:
     """Rank passages from ready documents: semantic and keyword search, then reranking."""
     authorize_collection(conn, collection_id, user_id)
-    return search_reranked(conn, collection_id, body, embedder, settings)
+    trace = _trace("search-passages", body.query, collection_id, user_id, None)
+    with _ended_on_error(trace), trace.active():
+        passages = search_reranked(conn, collection_id, body, embedder, settings)
+    trace.end([{"filename": item.filename, "page": item.page, "score": item.score}
+               for item in passages])
+    return passages
 
 
 @router.post(
@@ -175,19 +183,29 @@ def ask_collection(
     conn: psycopg.Connection = Depends(get_db),
     embedder: Embedder = Depends(get_embedder),
     include_contexts: bool = False,
+    include_sql: bool = False,
     settings: Settings = Depends(get_settings),
     user_id: UUID = Depends(current_user_id),
 ) -> Answer:
     """Answer one question and identify the retrieved passages that support it.
 
-    A follow-up (sent with history or a conversation_id) is first rewritten to stand on its
-    own; the answer then reports the rewritten question in standalone_question.
+    Every question is first rewritten to stand on its own and be specific (a follow-up from its
+    history, a vague question from the collection's columns); the answer then reports the
+    rewritten question in standalone_question when it changed. With include_sql, the answer also
+    lists the table queries that ran and their rows (for evals).
     """
     authorize_collection(conn, collection_id, user_id)
-    history, summary = ask_history(conn, settings, body, collection_id, user_id)
-    question = rewrite_follow_up(settings, body.query, history, summary)
-    asked = SearchIn(query=question, top_k=body.top_k)
-    answer = answer_routed(conn, embedder, collection_id, asked, include_contexts, settings)
+    trace = _trace("answer-question", body.query, collection_id, user_id, body.conversation_id)
+    with _ended_on_error(trace), trace.active():
+        history, summary = ask_history(conn, settings, body, collection_id, user_id)
+        catalog = collection_catalog(conn, collection_id)
+        question = rewrite_question(settings, body.query, history, summary, catalog)
+        asked = SearchIn(query=question, top_k=body.top_k)
+        with capture_sql() as queries:
+            answer = answer_routed(conn, embedder, collection_id, asked, include_contexts, settings)
+    trace.end(answer.answer, metadata={"route": answer.route, "standalone_question": question})
+    if include_sql:
+        answer = answer.model_copy(update={"executed_sql": queries})
     if question == body.query:
         return answer
     return answer.model_copy(update={"standalone_question": question})
@@ -204,14 +222,21 @@ def chat_stream(
 ) -> StreamingResponse:
     """Answer a question in a conversation, streaming text deltas as server-sent events.
 
-    A follow-up is rewritten to stand on its own before routing and search; the turn is saved
-    with the user's own words.
+    Every question is rewritten to stand on its own and be specific before routing and search;
+    the turn is saved with the user's own words.
     """
     clock = StageClock()
     workspace_id = authorize_collection(conn, collection_id, user_id)
-    turn = open_chat_turn(conn, body, collection_id, workspace_id, settings, user_id)
-    question = rewrite_follow_up(settings, body.query, turn.history, turn.summary)
-    routed = routed_chat_answer(conn, embedder, collection_id, question, settings)
+    trace = _trace("chat-turn", body.query, collection_id, user_id, body.conversation_id)
+    with _ended_on_error(trace), trace.active():
+        turn = open_chat_turn(conn, body, collection_id, workspace_id, settings, user_id)
+    trace.set_session(str(turn.conversation_id))
+    with _ended_on_error(trace), trace.active():
+        catalog = collection_catalog(conn, collection_id)
+        question = rewrite_question(settings, body.query, turn.history, turn.summary, catalog)
+        routed = routed_chat_answer(conn, embedder, collection_id, question, settings)
+    route = "hybrid" if routed is None else routed.route
+    trace.annotate({"route": route, "standalone_question": question})
     events: Iterator[str]
     if routed is not None:
         events = routed_chat_events(
@@ -240,8 +265,31 @@ def chat_stream(
             clock=clock,
         )
     return StreamingResponse(
-        events, media_type="text/event-stream", headers={"cache-control": "no-cache"}
+        trace.stream(events), media_type="text/event-stream", headers={"cache-control": "no-cache"}
     )
+
+
+def _trace(
+    name: str, question: str, collection_id: UUID, user_id: UUID, conversation_id: UUID | None
+) -> RequestTrace:
+    """Open the request's Langfuse trace: the user's own words, user, and conversation."""
+    return start_request_trace(
+        name,
+        question,
+        user_id=str(user_id),
+        session_id=None if conversation_id is None else str(conversation_id),
+        metadata={"collection_id": str(collection_id)},
+    )
+
+
+@contextmanager
+def _ended_on_error(trace: RequestTrace) -> Iterator[None]:
+    """End the trace with the error's type when the block raises, then re-raise."""
+    try:
+        yield
+    except Exception as error:
+        trace.end(error=type(error).__name__)
+        raise
 
 
 @router.get("/collections/{collection_id}/conversations", response_model=list[ConversationOut])

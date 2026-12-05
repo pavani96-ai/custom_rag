@@ -2,6 +2,7 @@
 
 import contextvars
 from concurrent.futures import ThreadPoolExecutor
+from typing import Any
 
 import requests
 from llama_index.core import VectorStoreIndex
@@ -12,6 +13,7 @@ from opensearchpy import OpenSearch
 
 from app.config.settings import Settings
 from app.exception_handling.exceptions import RerankError
+from app.observability.langfuse_tracing import record_step
 from app.observability.tracing import timed_stage
 from app.rag.ingestion.keyword import bm25_search
 from app.schema.models import CitedPassage, Passage
@@ -49,6 +51,7 @@ def fused_search(
     """
     filters = build_search_filters(collection_id, document_ids)
     with timed_stage("hybrid_search"), ThreadPoolExecutor(max_workers=2) as pool:
+        record_step(input=query)
         vector = pool.submit(
             contextvars.copy_context().run, _vector_branch, index, filters, top_k, query
         )
@@ -63,8 +66,10 @@ def fused_search(
             settings,
         )
         vector_matches, keyword_matches = vector.result(), keyword.result()
-    weights = [settings.retrieval_vector_weight, settings.retrieval_keyword_weight]
-    return weighted_fusion([vector_matches, keyword_matches], weights, top_k)
+        weights = [settings.retrieval_vector_weight, settings.retrieval_keyword_weight]
+        fused = weighted_fusion([vector_matches, keyword_matches], weights, top_k)
+        record_step(output=_hits_view(fused))
+    return fused
 
 
 def _vector_branch(
@@ -72,8 +77,11 @@ def _vector_branch(
 ) -> list[NodeWithScore]:
     """Embed the query and run the scoped k-NN search."""
     with timed_stage("vector_search"):
+        record_step(input=query)
         retriever = index.as_retriever(similarity_top_k=top_k, filters=filters)
-        return retriever.retrieve(query)
+        matches = retriever.retrieve(query)
+        record_step(output=_hits_view(matches))
+        return matches
 
 
 def _keyword_branch(
@@ -86,7 +94,10 @@ def _keyword_branch(
 ) -> list[NodeWithScore]:
     """Run the scoped BM25 search."""
     with timed_stage("keyword_search"):
-        return bm25_search(client, query, collection_id, document_ids, top_k, settings)
+        record_step(input=query)
+        matches = bm25_search(client, query, collection_id, document_ids, top_k, settings)
+        record_step(output=_hits_view(matches))
+        return matches
 
 
 def weighted_fusion(
@@ -166,7 +177,9 @@ def rerank_passages(
         for chunk_id, passage in by_id.items()
     ]
     with timed_stage("rerank"):
+        record_step(input=query, metadata={"candidates": len(nodes)})
         ranked = _run_rerank(nodes, query, top_n, settings)
+        record_step(output=[_ranked_view(by_id[match.node.node_id], match) for match in ranked])
     return [
         CitedPassage(
             source_id=index,
@@ -175,6 +188,28 @@ def rerank_passages(
         )
         for index, match in enumerate(ranked, start=1)
     ]
+
+
+def _hits_view(matches: list[NodeWithScore]) -> list[dict[str, Any]]:
+    """Search hits as a trace shows them: file, page, and score (the text is on rerank)."""
+    return [
+        {
+            "filename": match.node.metadata.get("filename"),
+            "page": match.node.metadata.get("page"),
+            "score": match.get_score(),
+        }
+        for match in matches
+    ]
+
+
+def _ranked_view(passage: Passage, match: NodeWithScore) -> dict[str, Any]:
+    """One reranked passage as a trace shows it: file, page, score, and text."""
+    return {
+        "filename": passage.filename,
+        "page": passage.page,
+        "rerank_score": match.get_score(),
+        "text": passage.text,
+    }
 
 
 def _run_rerank(

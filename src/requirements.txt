@@ -26,17 +26,24 @@ llama-index-postprocessor-jinaai-rerank==0.7.0
 opensearch-py==3.2.0
 google-genai==2.34.0
 llama-index-llms-google-genai==0.12.0
+# OpenRouter models (Qwen) per stage; 0.7.0 works with llama-index-core 0.14.6.
+llama-index-llms-openrouter==0.7.0
 llama-index-vector-stores-opensearch==1.4.0
 google-auth==2.56.0
 google-cloud-documentai==3.17.0
-opentelemetry-api==1.29.0
-opentelemetry-sdk==1.29.0
-# Prometheus exporter release that matches opentelemetry-sdk 1.29 (local APP_MODE).
-opentelemetry-exporter-prometheus==0.50b0
+# 1.45+ is needed by langfuse 5.
+opentelemetry-api==1.46.1
+opentelemetry-sdk==1.46.1
+# Prometheus exporter release that matches opentelemetry-sdk 1.46 (local APP_MODE).
+opentelemetry-exporter-prometheus==0.67b1
 prometheus-client==0.26.0
-# Cloud Monitoring exporter (cloud APP_MODE). Only alpha releases match SDK 1.29; pinned exactly.
-opentelemetry-exporter-gcp-monitoring==1.9.0a0
+# Cloud Monitoring exporter (cloud APP_MODE). Only alpha releases exist; pinned exactly.
+opentelemetry-exporter-gcp-monitoring==1.15.0a0
+# Langfuse traces (LANGFUSE_TRACING_ENABLED) and golden-SQL eval runs. 4.3.10 is the newest
+# LlamaIndex instrumentor that supports llama-index-core 0.14.6 (4.4+ needs 0.14.19).
+langfuse==5.3.0
+openinference-instrumentation-llama-index==4.3.10
 pandas==2.2.3
 # Table questions: model-written SQL runs on a locked in-memory DuckDB copy of one table.
-duckdb==2.0.1
+sqlglot==30.38.0
 typesafe-sdk==0.7.6

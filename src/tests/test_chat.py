@@ -244,6 +244,7 @@ def test_chat_stream_creates_conversation_for_first_turn(client: TestClient, mon
     monkeypatch.setattr(answer_pipeline, "collection_prompt_settings", lambda conn, cid: {})
     monkeypatch.setattr(answer_pipeline, "persist_turn", lambda *args: "message-id")
     monkeypatch.setattr(routes, "routed_chat_answer", lambda *args: None)
+    monkeypatch.setattr(routes, "collection_catalog", lambda *args: "")
     response = client.post(
         f"/collections/{uuid4()}/chat/stream", json={"query": "What is deep learning?"}
     )
@@ -260,6 +261,7 @@ def test_chat_stream_rejects_other_collection_conversation(client: TestClient, m
     """A follow-up naming a conversation that is not in this collection gets 404."""
     monkeypatch.setattr(answer_pipeline, "conversation_title", lambda *args: None)
     monkeypatch.setattr(routes, "routed_chat_answer", lambda *args: None)
+    monkeypatch.setattr(routes, "collection_catalog", lambda *args: "")
     response = client.post(
         f"/collections/{uuid4()}/chat/stream",
         json={"query": "follow up", "conversation_id": str(uuid4())},

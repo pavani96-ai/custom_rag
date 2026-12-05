@@ -9,9 +9,12 @@ reason is logged so the fallback can be explained.
 Dataset table names are internal IDs, so the model sees numbered datasets and answers with a number.
 """
 
+import time
 from typing import Any
 
 from app.observability import get_logger
+from app.observability.langfuse_tracing import generation
+from app.observability.llm_usage import record_call
 from app.schema.models import DatasetSummary, DocumentSummary, RouteDecision
 
 logger = get_logger(__name__)
@@ -22,6 +25,8 @@ TYPE_QUESTION = "query_type"
 DATASET_QUESTION = "dataset"
 WHOLE_DOCUMENT_QUESTION = "whole_document"
 WHOLE_DOCUMENT_THRESHOLD = 0.5
+# The route criteria show at most this many characters of columns per table.
+MAX_TABLE_COLUMN_CHARS = 300
 DOCUMENT_QUESTION = "document"
 DOCUMENT_INSTRUCTIONS = (
     "Which numbered document does this summary question cover? Answer with its number."
@@ -30,16 +35,20 @@ DOCUMENT_INSTRUCTIONS = (
 ROUTE_CRITERIA = {
     "hybrid": (
         "One question answered from the text of documents (PDF, DOCX, slides), including "
-        "specific facts, definitions, examples, or dates"
+        "specific facts, definitions, examples, or dates. Not for totals, counts, averages, "
+        "rankings, or comparisons over the columns of a table"
     ),
     "sql": (
         "One question answered from rows of one numbered table: look up, filter, list, count, "
-        "or calculate, including the fields of one record"
+        "rank, or calculate, including the fields of one record, totals over a date range "
+        "(a month, quarter, half-year, or year), and a percent change, ratio, or share that "
+        "one query over the table can compute"
     ),
     "summary": "Summarize or give an overview of one whole document",
     "multistep": (
         "The question has several parts, or one part needs the answer of another, from tables, "
-        "documents, or both"
+        "documents, or both, including broad questions about table data that need several "
+        "separate results"
     ),
 }
 TYPE_INSTRUCTIONS = "Select the retrieval strategy required to answer the user query."
@@ -65,13 +74,18 @@ def classify_question(
     documents = documents or []
     if not datasets and not documents:
         return RouteDecision(route="hybrid", reason=NO_TABLES_REASON)
-    try:
-        questions = _questions(datasets, documents)
-        response = client.system_one(state=question, questions=questions, model=model)
-    except Exception:
-        logger.exception("route_classifier_failed")
-        return RouteDecision(route="hybrid", reason=FALLBACK_REASON)
-    decision = _validated(response, datasets, documents)
+    started = time.perf_counter()
+    with generation("route-question", model, question) as call:
+        try:
+            questions = _questions(datasets, documents)
+            response = client.system_one(state=question, questions=questions, model=model)
+        except Exception as error:
+            logger.exception("route_classifier_failed")
+            call.fail(type(error).__name__)
+            return RouteDecision(route="hybrid", reason=FALLBACK_REASON)
+        tokens = _record_usage(response, model, (time.perf_counter() - started) * 1000)
+        decision = _validated(response, datasets, documents)
+        call.finish(decision.model_dump(), *tokens, metadata={"questions": questions})
     logger.info(
         "question_routed",
         question=question,
@@ -82,6 +96,21 @@ def classify_question(
         reason=decision.reason,
     )
     return decision
+
+
+def _record_usage(
+    response: Any, model: str, duration_ms: float
+) -> tuple[int | None, int | None]:
+    """Log the router call's tokens and return them. The response reports usage when it can."""
+    usage = getattr(response, "usage", None)
+    input_tokens = getattr(usage, "input_tokens", None)
+    output_tokens = getattr(usage, "output_tokens", None)
+    tokens = (
+        input_tokens if isinstance(input_tokens, int) else None,
+        output_tokens if isinstance(output_tokens, int) else None,
+    )
+    record_call("route", str(getattr(response, "model", None) or model), *tokens, duration_ms)
+    return tokens
 
 
 def table_for(decision: RouteDecision, datasets: list[DatasetSummary]) -> str | None:
@@ -138,11 +167,27 @@ def _questions(
 
 
 def _route_criteria(datasets: list[DatasetSummary]) -> dict[str, str]:
-    """Offer the sql route only when the collection has tables."""
+    """Offer the sql route only when the collection has tables, and list the tables it has.
+
+    The route question is answered separately from the table question, so the table routes
+    name the tables and their columns; otherwise a question about a column looks like a
+    document question.
+    """
     criteria = dict(ROUTE_CRITERIA)
     if not datasets:
         del criteria["sql"]
+        return criteria
+    tables = f" Tables here: {_tables_text(datasets)}"
+    criteria["sql"] += tables
+    criteria["multistep"] += tables
     return criteria
+
+
+def _tables_text(datasets: list[DatasetSummary]) -> str:
+    """Name each table by its file and columns, with the columns cut to the limit."""
+    return "; ".join(
+        f"{d.filename} ({', '.join(d.columns)[:MAX_TABLE_COLUMN_CHARS]})" for d in datasets
+    )
 
 
 def _document_criteria(documents: list[DocumentSummary]) -> dict[str, str]:

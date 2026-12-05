@@ -8,6 +8,7 @@ tree_summarize, which writes the answer from the notes. Nothing is cached, so ea
 question makes its LLM calls again.
 """
 
+import contextvars
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
@@ -20,6 +21,7 @@ from llama_index.core.schema import TextNode
 from opensearchpy import OpenSearch
 
 from app.config.settings import Settings
+from app.observability.llm_usage import llm_stage
 from app.observability.tracing import timed_stage
 from app.rag.providers.llm import build_llm
 from app.rag.storage.vectorstore import load_chunk_texts
@@ -54,7 +56,7 @@ def answer_summary(settings: Settings, question: str, texts: list[str], profile:
     with timed_stage("summary_map"):
         notes = notes_for(settings, texts)
     engine = build_summary_engine(settings, notes)
-    with timed_stage("summary_reduce"):
+    with timed_stage("summary_reduce"), llm_stage("summary"):
         return str(engine.query(_with_profile(question, profile)))
 
 
@@ -70,7 +72,7 @@ def stream_summary(
     with timed_stage("summary_map"):
         notes = notes_for(settings, texts)
     engine = build_summary_engine(settings, notes, streaming=True)
-    with timed_stage("summary_reduce"):
+    with timed_stage("summary_reduce"), llm_stage("summary"):
         response = engine.query(_with_profile(question, profile))
     if isinstance(response, StreamingResponse) and response.response_gen is not None:
         return response.response_gen
@@ -94,7 +96,12 @@ def extract_notes(settings: Settings, texts: list[str]) -> list[str]:
     batches = _batches(texts, settings.summary_map_batch)
     llm = build_llm(settings, thinking_level=settings.summary_thinking_level)
     with ThreadPoolExecutor(max_workers=max(1, settings.summary_map_workers)) as pool:
-        return list(pool.map(lambda batch: _extract_batch(llm, batch), batches))
+        # Each call runs in a copy of the caller's context, so its trace span nests correctly.
+        futures = [
+            pool.submit(contextvars.copy_context().run, _extract_batch, llm, batch)
+            for batch in batches
+        ]
+        return [future.result() for future in futures]
 
 
 def build_summary_engine(
@@ -134,4 +141,5 @@ def _batches(texts: list[str], size: int) -> list[list[str]]:
 def _extract_batch(llm: LLM, batch: list[str]) -> str:
     """Ask the model for the items in one batch of chunk texts."""
     prompt = f"{EXTRACT_INSTRUCTIONS}\n\n" + "\n\n".join(batch)
-    return str(llm.complete(prompt).text)
+    with llm_stage("summary_map"):
+        return str(llm.complete(prompt).text)

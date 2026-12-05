@@ -15,6 +15,8 @@ from typing import Any, Literal
 from llama_index.core.llms import LLM
 
 from app.observability import get_logger
+from app.observability.langfuse_tracing import record_step
+from app.observability.llm_usage import llm_stage
 from app.observability.tracing import timed_stage
 from app.rag.prompts.prompts import INSUFFICIENT_EVIDENCE
 from app.rag.routing.planner import PLACEHOLDER, dependencies
@@ -96,7 +98,9 @@ def synthesize_stream(llm: LLM, question: str, results: list[StepResult]) -> Ite
 
 def _stream_deltas(llm: LLM, prompt: str) -> Iterator[str]:
     """Yield the model's text as it arrives. The call starts at the first read."""
-    for chunk in llm.stream_complete(prompt):
+    with llm_stage("plan_synthesis"):
+        stream = llm.stream_complete(prompt)
+    for chunk in stream:
         if chunk.delta:
             yield chunk.delta
 
@@ -112,7 +116,7 @@ def synthesize(llm: LLM, question: str, results: list[StepResult]) -> str:
     if len(results) == 1:
         return usable[0].text
     prompt = SYNTHESIS_PROMPT.format(question=question, results=_results_text(results))
-    with timed_stage("plan_synthesis"):
+    with timed_stage("plan_synthesis"), llm_stage("plan_synthesis"):
         return str(llm.complete(prompt).text).strip()
 
 
@@ -140,11 +144,14 @@ def _run_step(step: PlanStep, run_step: StepRunner, results: dict[int, StepResul
     """Run one step with its input values. An error marks the step failed."""
     inputs = {item.name: results[item.step].value for item in step.inputs}
     started = time.perf_counter()
-    try:
-        result = run_step(step, inputs)
-    except Exception:
-        logger.exception("plan_step_error", step=step.id)
-        result = StepResult(step=step, status="failed")
+    with timed_stage("plan_step"):
+        record_step(input=step.question, metadata={"step": step.id, "source": step.source})
+        try:
+            result = run_step(step, inputs)
+        except Exception:
+            logger.exception("plan_step_error", step=step.id)
+            result = StepResult(step=step, status="failed")
+        record_step(output={"status": result.status, "text": result.text})
     _log_step(result, time.perf_counter() - started)
     return result
 

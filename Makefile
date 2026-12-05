@@ -14,7 +14,7 @@ EVAL_DATASET ?= eval-dataset.json
 EVAL_REPORT ?= eval-report.json
 export EVAL_DATASET EVAL_REPORT
 
-.PHONY: env up down prune-old migrate logs document-status demo-ingest demo-search demo-ask eval-build eval-dataset eval-run check metrics metrics-targets metrics-raw
+.PHONY: env up down prune-old migrate logs document-status demo-ingest demo-search demo-ask eval-build eval-dataset eval-run eval-sql check metrics metrics-targets metrics-raw
 
 # Create .env from the template once, then edit the placeholder values.
 env:
@@ -70,6 +70,14 @@ eval-run: eval-build
 	$(COMPOSE) run --rm --no-deps eval score "/evals/$$EVAL_DATASET" \
 		"/evals/$$EVAL_REPORT" --collection-id "$$COLLECTION_ID" \
 		--top-k "$$TOP_K" --limit $(EVAL_LIMIT)
+
+# Golden-SQL eval: the SQL the workflow ran must return the golden query's result. Sends the
+# run to Langfuse when LANGFUSE_* keys are set in .env; always writes the local report.
+SQL_GOLD ?= v3/sql_gold.json
+eval-sql: eval-build
+	$(COMPOSE) run --rm --no-deps --entrypoint python eval /app/sql_eval.py \
+		"/evals/$(SQL_GOLD)" "/evals/$$EVAL_REPORT" --collection-id "$$COLLECTION_ID" \
+		--run-name "$(shell date -u +%F) $(shell git rev-parse --short HEAD)"
 
 # Print where to look at metrics. Prometheus and Grafana run in `make up`.
 metrics:

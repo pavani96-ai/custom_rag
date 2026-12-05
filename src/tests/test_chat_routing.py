@@ -61,7 +61,7 @@ def test_routed_chat_answer_streams_the_multistep_answer(monkeypatch) -> None:
     decision = SimpleNamespace(route="multistep", dataset_number=None)
     results = [object()]
     seen: list = []
-    monkeypatch.setattr(question_router, "build_plan_llm", lambda settings, level: "llm")
+    monkeypatch.setattr(question_router, "build_plan_llm", lambda settings, level, model="": "llm")
 
     def stream(llm, question, step_results):
         """Record the step results and stream two pieces."""
@@ -196,7 +196,8 @@ def _patch_chat_stream(monkeypatch, rewritten: str = "How many?") -> SimpleNames
     turn = SimpleNamespace(conversation_id=uuid4(), history=[], summary="")
     monkeypatch.setattr(routes, "authorize_collection", lambda *args, **kwargs: "ws")
     monkeypatch.setattr(routes, "open_chat_turn", lambda *args: turn)
-    monkeypatch.setattr(routes, "rewrite_follow_up", lambda *args: rewritten)
+    monkeypatch.setattr(routes, "collection_catalog", lambda *args: "")
+    monkeypatch.setattr(routes, "rewrite_question", lambda *args: rewritten)
     return turn
 
 
@@ -279,7 +280,7 @@ def test_chat_stream_starts_the_clock_before_rewrite_and_routing(monkeypatch) ->
     _patch_chat_stream(monkeypatch)
     monkeypatch.setattr(routes, "StageClock", make_clock)
     monkeypatch.setattr(
-        routes, "rewrite_follow_up", lambda *args: order.append("rewrite") or "How many?"
+        routes, "rewrite_question", lambda *args: order.append("rewrite") or "How many?"
     )
     routed = question_router.RoutedChat("sql", iter(["9"]))
     monkeypatch.setattr(routes, "routed_chat_answer", lambda *args: order.append("route") or routed)

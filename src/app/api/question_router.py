@@ -24,6 +24,7 @@ from app.api.answer_pipeline import (
 from app.config.settings import Settings
 from app.db.collections import ready_documents
 from app.observability import get_logger
+from app.observability.llm_usage import llm_stage
 from app.observability.metrics import record_query_route
 from app.observability.tracing import timed_stage
 from app.rag.prompts.prompts import INSUFFICIENT_EVIDENCE
@@ -48,6 +49,7 @@ from app.rag.routing.executor import (
     value_text,
 )
 from app.rag.routing.planner import plan_question
+from app.rag.routing.rewriter import catalog_text
 from app.rag.routing.summary import answer_summary, fetch_summary_texts, stream_summary
 from app.rag.structured.profile import profile_document
 from app.rag.structured.query import (
@@ -55,7 +57,6 @@ from app.rag.structured.query import (
     answer_from_dataset,
     answer_from_datasets,
     nested_column_notes,
-    readonly_connection,
 )
 from app.schema.models import (
     Answer,
@@ -157,6 +158,11 @@ def answer_routed(
         return answer.model_copy(update={"route": decision.route})
     answer = answer_documents(conn, embedder, collection_id, body, include_contexts, settings)
     return answer.model_copy(update={"route": "hybrid"})
+
+
+def collection_catalog(conn: psycopg.Connection, collection_id: UUID) -> str:
+    """Describe the collection's tables and documents for the question rewrite."""
+    return catalog_text(list_datasets(conn, collection_id), ready_documents(conn, collection_id))
 
 
 def _uses_multistep(decision: RouteDecision) -> bool:
@@ -326,7 +332,9 @@ def _table_text(
     try:
         result = answer_from_dataset(
             settings=settings,
-            llm=build_plan_llm(settings, settings.table_sql_thinking_level),
+            llm=build_plan_llm(
+                settings, settings.table_sql_thinking_level, settings.table_sql_model
+            ),
             app_conn=conn,
             collection_id=collection_id,
             table_name=table_name,
@@ -355,7 +363,11 @@ def _answer_multistep(
     if results is None:
         return answer_documents(conn, embedder, collection_id, body, False, settings)
     text = synthesize(
-        build_plan_llm(settings, settings.plan_synthesis_thinking_level), body.query, results
+        build_plan_llm(
+            settings, settings.plan_synthesis_thinking_level, settings.plan_synthesis_model
+        ),
+        body.query,
+        results,
     )
     return Answer(answer=text, sources=[], retrieved_contexts=None)
 
@@ -373,7 +385,9 @@ def _stream_multistep(
     results = _run_multistep(conn, embedder, collection_id, body, datasets, documents, settings)
     if results is None:
         return None
-    llm = build_plan_llm(settings, settings.plan_synthesis_thinking_level)
+    llm = build_plan_llm(
+        settings, settings.plan_synthesis_thinking_level, settings.plan_synthesis_model
+    )
     return synthesize_stream(llm, body.query, results)
 
 
@@ -388,7 +402,7 @@ def _run_multistep(
 ) -> list[StepResult] | None:
     """Plan the question and run every step. Return None when planning fails."""
     try:
-        described = _planning_datasets(settings, datasets)
+        described = _planning_datasets(conn, datasets)
         plan = plan_question(settings, body.query, described, documents)
     except Exception:
         logger.exception("plan_failed")
@@ -407,7 +421,7 @@ def _run_multistep(
 
 
 def _planning_datasets(
-    settings: Settings, datasets: list[DatasetSummary]
+    conn: psycopg.Connection, datasets: list[DatasetSummary]
 ) -> list[DatasetSummary]:
     """Add the fields inside list and dict columns to each column name, for the planner.
 
@@ -417,8 +431,8 @@ def _planning_datasets(
     if not datasets:
         return datasets
     try:
-        with timed_stage("plan_columns"), readonly_connection(settings) as readonly:
-            notes = {d.table_name: nested_column_notes(readonly, d.table_name) for d in datasets}
+        with timed_stage("plan_columns"):
+            notes = {d.table_name: nested_column_notes(conn, d.table_name) for d in datasets}
     except Exception:
         logger.exception("plan_columns_failed")
         return datasets
@@ -456,7 +470,7 @@ def _table_step(
     if any(name is None for name in names):
         return StepResult(step=step, status="failed")
     question = fill_question(step.question, {name: f"${name}" for name in inputs})
-    llm = build_plan_llm(settings, settings.table_sql_thinking_level)
+    llm = build_plan_llm(settings, settings.table_sql_thinking_level, settings.table_sql_model)
     if step.join_tables:
         aliases = table_aliases(datasets)
         result = answer_from_datasets(
@@ -517,7 +531,7 @@ def _with_extracted_value(settings: Settings, result: StepResult) -> StepResult:
         question=result.step.question,
         answer=result.text,
     )
-    with timed_stage("plan_extract"):
+    with timed_stage("plan_extract"), llm_stage("value_extract"):
         llm = build_plan_llm(settings, settings.plan_synthesis_thinking_level)
         value = str(llm.complete(prompt).text).strip()
     if not value or NOT_FOUND_MARKER in value:

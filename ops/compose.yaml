@@ -26,6 +26,22 @@ x-generation-env: &generation-env
   GEMINI_JUDGE_MODEL: ${GEMINI_JUDGE_MODEL:-gemini-4-hydrogen}
   GOOGLE_CLOUD_PROJECT: ${GOOGLE_CLOUD_PROJECT:-}
   GOOGLE_CLOUD_LOCATION: ${GOOGLE_CLOUD_LOCATION:-global}
+  GEMINI_VERTEX: ${GEMINI_VERTEX:-false}
+  OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+  OPENROUTER_MAX_TOKENS: ${OPENROUTER_MAX_TOKENS:-4096}
+  PLAN_MODEL: ${PLAN_MODEL:-}
+  TABLE_SQL_MODEL: ${TABLE_SQL_MODEL:-}
+  PLANNER_MODEL: ${PLANNER_MODEL:-}
+  PLAN_SYNTHESIS_MODEL: ${PLAN_SYNTHESIS_MODEL:-}
+  LLM_PRICES_PER_MTOK: ${LLM_PRICES_PER_MTOK:-{}}
+
+x-langfuse-env: &langfuse-env
+  LANGFUSE_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY:-}
+  LANGFUSE_SECRET_KEY: ${LANGFUSE_SECRET_KEY:-}
+  LANGFUSE_BASE_URL: ${LANGFUSE_BASE_URL:-https://cloud.langfuse.com}
+  # API and worker traces go to Langfuse only when this is true in .env.
+  LANGFUSE_TRACING_ENABLED: ${LANGFUSE_TRACING_ENABLED:-false}
+  LANGFUSE_TRACING_ENVIRONMENT: ${LANGFUSE_TRACING_ENVIRONMENT:-development}
 
 services:
   postgres:
@@ -73,9 +89,13 @@ services:
     image: rag-api:local
     command: uvicorn app.api.main:app --host 0.0.0.0 --port 8000
     mem_limit: 1g
-    environment: *generation-env
+    environment:
+      <<: [*generation-env, *langfuse-env]
+      # Google credentials for Gemini on Vertex AI (GEMINI_VERTEX=true), read-only.
+      GOOGLE_APPLICATION_CREDENTIALS: /secrets/gcp-credentials.json
     volumes:
       - ../data/storage:/data/storage
+      - ${DOCUMENT_AI_CREDENTIALS_FILE:-./no-credentials.json}:/secrets/gcp-credentials.json:ro
     ports:
       - "127.0.0.1:8000:8000"
     depends_on:
@@ -93,7 +113,7 @@ services:
       target: eval
     image: rag-eval:local
     environment:
-      <<: *generation-env
+      <<: [*generation-env, *langfuse-env]
       EVAL_API_BASE_URL: http://api:8000
       DOCUMENT_AI_LOCATION: ${DOCUMENT_AI_LOCATION:-us}
       DOCUMENT_AI_PROCESSOR_ID: ${DOCUMENT_AI_PROCESSOR_ID:-}
@@ -105,6 +125,7 @@ services:
     user: "${EVAL_UID:-1000}:${EVAL_GID:-1000}"
     volumes:
       - ../ops/rag_eval.py:/app/rag_eval.py:ro
+      - ../ops/sql_eval.py:/app/sql_eval.py:ro
       - ../docs/demo-docs:/inputs:ro
       - ../evals:/evals
       - ${DOCUMENT_AI_CREDENTIALS_FILE:-./no-credentials.json}:/secrets/gcp-credentials.json:ro
@@ -120,7 +141,7 @@ services:
       --concurrency=2 --max-memory-per-child=1500000
     mem_limit: 3g
     environment:
-      <<: *app-env
+      <<: [*app-env, *langfuse-env]
       GOOGLE_CLOUD_PROJECT: ${GOOGLE_CLOUD_PROJECT:-}
       DOCUMENT_AI_LOCATION: ${DOCUMENT_AI_LOCATION:-us}
       DOCUMENT_AI_PROCESSOR_ID: ${DOCUMENT_AI_PROCESSOR_ID:-}

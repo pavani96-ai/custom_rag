@@ -6,7 +6,7 @@ from uuid import UUID
 
 import psycopg
 
-from app.rag.structured.duck_tables import MAIN_TABLE, safe_name
+from app.rag.structured.flatten import MAIN_TABLE, safe_name
 from app.schema.models import DatasetSummary
 
 

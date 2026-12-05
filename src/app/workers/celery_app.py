@@ -5,10 +5,22 @@ from typing import Any
 import structlog
 from billiard.process import current_process
 from celery import Celery
-from celery.signals import setup_logging, task_prerun, worker_process_init
+from celery.signals import (
+    setup_logging,
+    task_postrun,
+    task_prerun,
+    worker_process_init,
+    worker_process_shutdown,
+)
 
 from app.config.settings import get_settings
 from app.observability import configure_logging, get_logger
+from app.observability.langfuse_tracing import (
+    configure_langfuse,
+    flush_langfuse,
+    shutdown_langfuse,
+)
+from app.observability.llm_usage import install_usage_logging
 from app.observability.metrics import setup_metrics
 from app.observability.tracing import configure_tracing
 
@@ -49,6 +61,21 @@ def start_child_metrics(**_kwargs: Any) -> None:
     """
     settings = get_settings()
     setup_metrics("rag-worker", port=settings.metrics_port + _pool_index())
+    install_usage_logging()
+    # Per child: the Langfuse exporter's background thread does not survive the fork.
+    configure_langfuse(settings)
+
+
+@task_postrun.connect
+def send_task_trace(**_kwargs: Any) -> None:
+    """Send the finished task's trace now; a child can be replaced right after a task."""
+    flush_langfuse()
+
+
+@worker_process_shutdown.connect
+def stop_child_tracing(**_kwargs: Any) -> None:
+    """Send traces still queued when a pool child exits."""
+    shutdown_langfuse()
 
 
 def _pool_index() -> int:

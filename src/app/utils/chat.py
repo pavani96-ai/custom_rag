@@ -6,7 +6,8 @@ from collections.abc import Iterator
 
 from llama_index.llms.google_genai import GoogleGenAI
 
-from app.rag.providers.llm import make_messages, record_response_usage
+from app.observability.llm_usage import llm_stage
+from app.rag.providers.llm import make_messages
 from app.schema.models import CitedPassage
 
 # Matches [1], [1][2], and [1, 2]. The group holds the comma-separated IDs.
@@ -133,17 +134,14 @@ class CitationMarkerFilter:
 def stream_answer(llm: GoogleGenAI, contents: str, instruction: str) -> Iterator[str]:
     """Yield answer text as the model produces it. Callers join the pieces.
 
-    Token usage is reported on the last chunks. It is counted even if the caller stops early.
+    Token usage is logged by the usage handler when the stream ends (app.observability.llm_usage).
     """
     messages = make_messages(instruction, contents)
-    usage_raw = None
-    try:
-        for chunk in llm.stream_chat(messages):
-            usage_raw = getattr(chunk, "raw", None) or usage_raw
-            if chunk.delta:
-                yield chunk.delta
-    finally:
-        record_response_usage(str(llm.model), usage_raw)
+    with llm_stage("chat"):
+        stream = llm.stream_chat(messages)
+    for chunk in stream:
+        if chunk.delta:
+            yield chunk.delta
 
 
 def sse_frame(event: str, data: dict) -> str:

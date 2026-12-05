@@ -15,7 +15,7 @@ Build a private workspace that ingests documents, answers with verifiable citati
 | `src/app/rag/storage/document_storage.py` | Original-file storage adapters (local folder now, cloud later) |
 | `src/app/rag/` | Extraction and chunking (`services/pipeline.py`), indexing (`ingestion/`), retrieval (`retrieval/`) |
 | `src/app/api/question_router.py`, `src/app/rag/routing/` | Follow-up rewriter (`rewriter.py`), router (`classifier.py`), summary route, plan-and-execute (`planner.py`, `executor.py`) |
-| `src/app/rag/structured/` | Typed tables at ingest, read-only loading, DuckDB copy and table SQL, table facts for summaries |
+| `src/app/rag/structured/` | Typed tables and child tables at ingest, per-collection access, SQL guard and table SQL, table facts for summaries |
 | `src/app/utils/eval_checks.py` | Deterministic eval checks: route, expected values, not-found answers |
 | `src/app/workers/tasks.py` | Celery tasks: heartbeat and the per-document indexing job |
 | `src/app/rag/storage/vectorstore.py` | OpenSearch chunk index: LlamaIndex vector store on the native client |
@@ -74,7 +74,7 @@ Build a private workspace that ingests documents, answers with verifiable citati
 - [ ] Parse CSV and XLSX into versioned typed tables with dataset schema, units, source rows, and import warnings. Add dataset descriptions to scoped retrieval.
   - Status: CSV and XLSX are parsed into typed `dataset_tables` (migration `0007`, `rag/structured/parse.py`). Not found: dataset versioning, units or currency, and dataset descriptions in scoped retrieval.
 - [ ] Pin the analysis request, SQL execution, chart, and citations to one authorized dataset version. Validate aggregates, filters, groups, and period comparisons and translate them to bounded read-only SQL. Preserve duplicates unless the request defines a deduplication rule. Count missing numeric cells separately and preserve zeroes. Ask for clarification before aggregating mixed currencies. Flag missing or known-stale formula values and request a recalculated value before computing an affected result.
-  - Status: temporary exception in place (CLAUDE.md). Table questions run model-written DuckDB SQL on a locked in-memory copy of one table (or the tables a plan step joins), with bound parameters and a time limit. Not done: the structured query spec and backend-generated SQL, dataset version pinning, and the missing-value, currency, and formula rules.
+  - Status (2026-12-05): table questions run model-written SQL on PostgreSQL, checked by a sqlglot guard and run under a per-collection read-only role with bound parameters, a time limit, and a row cap (CLAUDE.md). Model-written SQL is the accepted design. Not done: dataset version pinning, and the missing-value, currency, and formula rules.
 - [ ] Return computed results with provenance and filters. Render charts from the computed data. Add a combined path that uses computed results to find explanatory passages.
   - Status: the combined path is the `multistep` route (plan-and-execute; table values feed later steps as SQL parameters). Not done: provenance, applied filters, and charts in the response.
 - [ ] **Acceptance** — Calculate monthly spend by department and identify the largest month-over-month increase. Verify exact amounts, the displayed chart, and citation provenance. Cover missing values, duplicates, ambiguous periods, mixed currencies, and cross-workspace access. Ask a mixed question and verify independent citations for the calculation and explanation.

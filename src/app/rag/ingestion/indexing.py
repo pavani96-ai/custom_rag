@@ -11,6 +11,8 @@ from opensearchpy import OpenSearch
 from app.config.settings import Settings
 from app.db.jobs import record_failure, record_success, set_status
 from app.observability import get_logger
+from app.observability.langfuse_tracing import record_step
+from app.observability.tracing import timed_stage
 from app.rag.providers.document_ai import ocr_pages
 from app.rag.providers.embedder import Embedder
 from app.rag.providers.llm import JinaLlamaEmbedding
@@ -76,14 +78,7 @@ def _run_steps(
             _record_no_text(conn, job, pages)
             return 0
         _write_chunks(embedder, search, chunks, job, settings)
-        index_tables(
-            conn=conn,
-            data=data,
-            suffix=PurePosixPath(job.storage_key).suffix,
-            collection_id=job.collection_id,
-            document_id=job.document_id,
-            settings=settings,
-        )
+        _index_tables(conn, data, job, settings)
     except Exception:
         logger.exception("index_failed", job_id=job.job_id, document_id=job.document_id)
         record_failure(conn, job.job_id, job.document_id)
@@ -134,10 +129,15 @@ def _load_chunks(
     Layout-rich files go through Docling. Other types use the plain-text reader.
     """
     suffix = PurePosixPath(storage_key).suffix
-    if is_docling_suffix(suffix):
-        return build_docling_chunks(document_id, data, suffix, settings)
-    pages = extract_pages(data, suffix)
-    return len(pages), build_chunks(document_id, pages, settings)
+    with timed_stage("parse_document"):
+        record_step(input={"file_type": suffix, "bytes": len(data)})
+        if is_docling_suffix(suffix):
+            pages, chunks = build_docling_chunks(document_id, data, suffix, settings)
+        else:
+            text_pages = extract_pages(data, suffix)
+            pages, chunks = len(text_pages), build_chunks(document_id, text_pages, settings)
+        record_step(output={"pages": pages, "chunks": len(chunks)})
+    return pages, chunks
 
 
 def _ocr_enabled(storage_key: str, settings: Settings) -> bool:
@@ -150,8 +150,11 @@ def _ocr_enabled(storage_key: str, settings: Settings) -> bool:
 def _ocr_chunks(data: bytes, document_id: str, settings: Settings) -> tuple[int, list[Chunk]]:
     """Read a PDF's pages with Document AI and chunk the text it returns."""
     logger.info("index_ocr_started", document_id=document_id)
-    pages = ocr_pages(data, settings)
-    return len(pages), build_chunks(document_id, pages, settings)
+    with timed_stage("ocr_document"):
+        pages = ocr_pages(data, settings)
+        chunks = build_chunks(document_id, pages, settings)
+        record_step(output={"pages": len(pages), "chunks": len(chunks)})
+    return len(pages), chunks
 
 
 def _write_chunks(
@@ -168,12 +171,30 @@ def _write_chunks(
         vector_store=build_vector_store(search, embedder.dimension, settings)
     )
     nodes = [_chunk_node(chunk, job) for chunk in chunks]
-    VectorStoreIndex(
-        nodes,
-        storage_context=storage,
-        embed_model=JinaLlamaEmbedding(embedder, embedder, settings.embed_batch_size),
-        show_progress=False,
-    )
+    with timed_stage("embed_chunks"):
+        record_step(input={"chunks": len(nodes)})
+        VectorStoreIndex(
+            nodes,
+            storage_context=storage,
+            embed_model=JinaLlamaEmbedding(embedder, embedder, settings.embed_batch_size),
+            show_progress=False,
+        )
+
+
+def _index_tables(
+    conn: psycopg.Connection, data: bytes, job: IndexJob, settings: Settings
+) -> None:
+    """Store a tabular file's sheets as typed tables; other file types are skipped."""
+    with timed_stage("index_tables"):
+        tables = index_tables(
+            conn=conn,
+            data=data,
+            suffix=PurePosixPath(job.storage_key).suffix,
+            collection_id=job.collection_id,
+            document_id=job.document_id,
+            settings=settings,
+        )
+        record_step(output={"tables": len(tables or [])})
 
 
 def _chunk_node(chunk: Chunk, job: IndexJob) -> TextNode:

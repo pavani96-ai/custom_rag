@@ -33,6 +33,7 @@ from app.db.conversations import (
 )
 from app.exception_handling.exceptions import EmbeddingError, RerankError
 from app.observability import get_logger
+from app.observability.llm_usage import llm_stage
 from app.observability.metrics import (
     record_first_token,
     record_provider_error,
@@ -57,7 +58,6 @@ from app.rag.providers.llm import (
     JinaLlamaEmbedding,
     build_llm,
     make_messages,
-    record_response_usage,
 )
 from app.rag.retrieval.retrieval import (
     fused_search,
@@ -208,19 +208,20 @@ def _call_structured_llm(
 ) -> ChatResponse:
     """Send the question and passages to Gemini with a JSON response schema."""
     try:
-        response = _answer_llm(settings).chat(
-            make_messages(
-                with_style(SYSTEM_INSTRUCTION, preferences), _question_payload(question, sources)
-            ),
-            generation_config={
-                "response_mime_type": "application/json",
-                "response_schema": GeneratedAnswer,
-            },
-        )
+        with llm_stage("answer"):
+            response = _answer_llm(settings).chat(
+                make_messages(
+                    with_style(SYSTEM_INSTRUCTION, preferences),
+                    _question_payload(question, sources),
+                ),
+                generation_config={
+                    "response_mime_type": "application/json",
+                    "response_schema": GeneratedAnswer,
+                },
+            )
     except (errors.APIError, GoogleAuthError, RequestError) as exc:
         record_provider_error("gemini", exc)
         raise HTTPException(status_code=503, detail=GENERATION_UNAVAILABLE) from exc
-    record_response_usage(settings.gemini_model, getattr(response, "raw", None))
     return response
 
 

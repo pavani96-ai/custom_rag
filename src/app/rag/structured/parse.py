@@ -18,6 +18,9 @@ KIND_TEXT = "text"
 # Names the loader reserves for its own columns.
 RESERVED_NAMES = frozenset({"source_row"})
 MAX_NAME_LENGTH = 50
+# Text columns with at most this many distinct values store them, so the SQL prompt can list them
+# and the model filters on an exact value (Store Manager) instead of a pattern.
+MAX_LISTED_VALUES = 12
 THOUSANDS_PATTERN = re.compile(r"^-?\d{1,3}(,\d{3})+(\.\d+)?$")
 
 
@@ -27,12 +30,16 @@ class DatasetLimitError(ValueError):
 
 @dataclass(frozen=True)
 class ColumnSpec:
-    """One column: its safe SQL name, the original header, its type, and its blank-cell count."""
+    """One column: its safe SQL name, header, type, blank-cell count, and short value list.
+
+    values holds the distinct values of a text column with at most MAX_LISTED_VALUES of them.
+    """
 
     name: str
     label: str
     kind: str
     nulls: int
+    values: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -97,7 +104,7 @@ def _build_sheet(name: str, frame: pd.DataFrame, max_rows: int, max_columns: int
     converted: list[list[Any]] = []
     used_names = set(RESERVED_NAMES)
     for label, values in frame.items():
-        spec, column = _typed_column(str(label), values.tolist(), used_names)
+        spec, column = typed_column(str(label), values.tolist(), used_names)
         specs.append(spec)
         converted.append(column)
         warnings.extend(_column_warnings(spec))
@@ -115,7 +122,7 @@ def _check_limits(name: str, frame: pd.DataFrame, max_rows: int, max_columns: in
         )
 
 
-def _typed_column(
+def typed_column(
     label: str, cells: list[Any], used_names: set[str]
 ) -> tuple[ColumnSpec, list[Any]]:
     """Choose the column type from its non-blank cells and convert every cell to that type."""
@@ -131,7 +138,16 @@ def _typed_column(
         converted = cells
         kind = KIND_TEXT
     nulls = sum(1 for value in converted if value is None)
-    return ColumnSpec(name, label, kind, nulls), converted
+    values = listed_values(converted) if kind == KIND_TEXT else ()
+    return ColumnSpec(name, label, kind, nulls, values), converted
+
+
+def listed_values(cells: list[Any]) -> tuple[str, ...]:
+    """Return the sorted distinct values of a text column, or () when there are too many."""
+    distinct = {str(cell) for cell in cells if cell is not None}
+    if len(distinct) > MAX_LISTED_VALUES:
+        return ()
+    return tuple(sorted(distinct))
 
 
 def _as_decimal(text: str) -> Decimal | None:
