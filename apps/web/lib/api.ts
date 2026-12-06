@@ -198,3 +198,29 @@ export async function getJob(
 ): Promise<JobStatus> {
   return requestJson<JobStatus>(`${base}/collections/${collectionId}/jobs/${jobId}`, {});
 }
+
+/** A document of a collection with its indexing state. */
+export interface DocumentView {
+  document_id: string;
+  filename: string;
+  status: "queued" | "processing" | "ready" | "failed";
+  error_message: string | null;
+  updated_at: string;
+}
+
+/** List the collection's documents with their indexing status, newest change first. */
+export async function listDocuments(base: string, collectionId: string): Promise<DocumentView[]> {
+  return requestJson<DocumentView[]>(`${base}/collections/${collectionId}/documents`, {});
+}
+
+/** Index one stored document again from its original. Returns the new job. */
+export async function reingestDocument(
+  base: string,
+  collectionId: string,
+  documentId: string,
+): Promise<IngestResult> {
+  return requestJson<IngestResult>(
+    `${base}/collections/${collectionId}/documents/${documentId}/reingest`,
+    { method: "POST" },
+  );
+}

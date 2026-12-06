@@ -126,6 +126,7 @@ def run_with_settings(storage: LocalStorage, settings: Settings) -> int:
     """Run one indexing job with the given settings and a mocked OpenSearch client."""
     search = Mock()
     search.count.side_effect = NotFoundError(404, "index_not_found_exception")
+    search.delete_by_query.return_value = {"deleted": 0}
     conn = MagicMock()
     conn.cursor.return_value.__enter__.return_value.fetchone.return_value = ("queued",)
     job = indexing.IndexJob(
@@ -185,3 +186,42 @@ def test_pdf_without_text_skips_document_ai_when_no_processor(
     assert run_with_settings(storage, get_settings()) == 0
     assert ocr_calls == []
     assert recorded["failure"] == [("doc-1", indexing.NO_TEXT_MESSAGE)]
+
+
+def _csv_bytes(rows: int) -> bytes:
+    """Build a small sales CSV with the given number of data rows."""
+    body = [f"T{i},{'East' if i % 2 else 'West'},{i}.5" for i in range(rows)]
+    lines = ["ticker,region,revenue", *body]
+    return ("\n".join(lines) + "\n").encode()
+
+
+def test_large_spreadsheet_gets_an_overview_instead_of_docling(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Above TABLE_TEXT_MAX_ROWS, Docling is never called; one overview chunk names the columns."""
+
+    def no_docling(*args: object) -> None:
+        raise AssertionError("Docling must not chunk a large spreadsheet")
+
+    monkeypatch.setattr(indexing, "build_docling_chunks", no_docling)
+    settings = Settings(table_text_max_rows=10)
+    pages, chunks = indexing._load_chunks(_csv_bytes(50), "k/original.csv", "doc-1", settings)
+    text = " ".join(chunk.text for chunk in chunks)
+    assert pages == 1 and chunks
+    assert "50 rows, 3 columns" in text
+    assert "region (text, values: East, West)" in text
+    assert "ticker=T0" in text and "T49" not in text
+
+
+def test_small_spreadsheet_still_uses_docling(monkeypatch: pytest.MonkeyPatch) -> None:
+    """At or under the limit the Docling path is kept, so row text stays searchable."""
+    calls: list[str] = []
+
+    def fake_docling(document_id: str, data: bytes, suffix: str, settings: Settings) -> tuple:
+        calls.append(suffix)
+        return 1, []
+
+    monkeypatch.setattr(indexing, "build_docling_chunks", fake_docling)
+    settings = Settings(table_text_max_rows=10)
+    indexing._load_chunks(_csv_bytes(10), "k/original.csv", "doc-1", settings)
+    assert calls == [".csv"]

@@ -27,7 +27,7 @@ from llama_index.core.instrumentation.events.llm import (
 from app.config.settings import Settings, get_settings
 from app.observability import get_logger
 from app.observability.metrics import llm_cost_usd, record_llm_usage
-from app.rag.providers.llm import token_usage
+from app.rag.providers.llm import cached_input_tokens, token_usage
 
 logger = get_logger(__name__)
 
@@ -74,17 +74,26 @@ def record_call(
     input_tokens: int | None,
     output_tokens: int | None,
     duration_ms: float | None = None,
+    cached_tokens: int = 0,
 ) -> None:
-    """Log one model call's tokens and cost, and add them to the metrics when known."""
+    """Log one model call's tokens and cost, and add them to the metrics when known.
+
+    cached_tokens are input tokens served from Gemini's prompt cache; they are billed at
+    GEMINI_CACHED_INPUT_PRICE_FACTOR of the input price.
+    """
     cost = None
     if input_tokens is not None and output_tokens is not None:
-        cost = llm_cost_usd(input_tokens, output_tokens, *model_prices(get_settings(), model))
+        settings = get_settings()
+        saved = cached_tokens * (1 - settings.gemini_cached_input_price_factor)
+        billed_input = max(0.0, input_tokens - saved)
+        cost = llm_cost_usd(billed_input, output_tokens, *model_prices(settings, model))
         record_llm_usage(model, stage, input_tokens, output_tokens, cost)
     logger.info(
         "llm_usage",
         stage=stage,
         model=model.removeprefix(MODEL_PREFIX),
         input_tokens=input_tokens,
+        cached_input_tokens=cached_tokens,
         output_tokens=output_tokens,
         cost_usd=None if cost is None else round(cost, 8),
         duration_ms=None if duration_ms is None else round(duration_ms, 2),
@@ -127,7 +136,8 @@ def _record_end(event: LLMChatEndEvent | LLMCompletionEndEvent) -> None:
     usage = token_usage(getattr(event.response, "raw", None))
     input_tokens, output_tokens = usage if usage is not None else (None, None)
     duration_ms = (time.perf_counter() - started) * 1000
-    record_call(stage, model, input_tokens, output_tokens, duration_ms)
+    cached = cached_input_tokens(getattr(event.response, "raw", None))
+    record_call(stage, model, input_tokens, output_tokens, duration_ms, cached)
 
 
 def install_usage_logging() -> None:

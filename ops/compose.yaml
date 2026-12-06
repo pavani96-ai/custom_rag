@@ -14,7 +14,19 @@ x-app-env: &app-env
   DATABASE_URL: postgresql://rag:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/rag
   READONLY_DATABASE_URL: postgresql://rag_readonly:${RAG_READONLY_PASSWORD:?Set RAG_READONLY_PASSWORD in .env}@postgres:5432/rag
   OPENSEARCH_URL: http://opensearch:9200
+  NEO4J_URI: bolt://neo4j:7687
+  NEO4J_USER: neo4j
+  NEO4J_PASSWORD: ${NEO4J_PASSWORD:-neo4j-local-password}
+  RETRIEVAL_GRAPH_WEIGHT: ${RETRIEVAL_GRAPH_WEIGHT:-0}
+  RETRIEVAL_GRAPH_MULTIHOP_WEIGHT: ${RETRIEVAL_GRAPH_MULTIHOP_WEIGHT:-0}
+  GRAPH_EXTRACT_MODEL: ${GRAPH_EXTRACT_MODEL:-}
+  GRAPH_BUILD_TIMEOUT_S: ${GRAPH_BUILD_TIMEOUT_S:-1200}
+  GRAPH_ENABLED: ${GRAPH_ENABLED:-false}
   JINA_API_KEY: ${JINA_API_KEY:-}
+  RERANK_CANDIDATES: ${RERANK_CANDIDATES:-40}
+  ANSWER_TOP_K: ${ANSWER_TOP_K:-20}
+  RERANK_MIN_SCORE: ${RERANK_MIN_SCORE:-0}
+  ANSWER_CONTEXT_MAX_CHARS: ${ANSWER_CONTEXT_MAX_CHARS:-16000}
   TYPESAFE_API_KEY: ${TYPESAFE_API_KEY:-}
   TYPESAFE_ROUTER_MODEL: ${TYPESAFE_ROUTER_MODEL:-jev-latest}
   WEB_ORIGINS: ${WEB_ORIGINS:-http://127.0.0.1:3000,http://localhost:3000}
@@ -34,6 +46,10 @@ x-generation-env: &generation-env
   PLANNER_MODEL: ${PLANNER_MODEL:-}
   PLAN_SYNTHESIS_MODEL: ${PLAN_SYNTHESIS_MODEL:-}
   LLM_PRICES_PER_MTOK: ${LLM_PRICES_PER_MTOK:-{}}
+  GUARDRAILS_ENABLED: ${GUARDRAILS_ENABLED:-true}
+  GUARDRAILS_MODEL: ${GUARDRAILS_MODEL:-}
+  GUARDRAILS_DOC_SCAN: ${GUARDRAILS_DOC_SCAN:-flagged}
+  GUARDRAILS_DOC_ACTION: ${GUARDRAILS_DOC_ACTION:-wrap}
 
 x-langfuse-env: &langfuse-env
   LANGFUSE_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY:-}
@@ -84,6 +100,26 @@ services:
       start_period: 30s
 
 
+  neo4j:
+    image: neo4j:5.26-community
+    mem_limit: 1536m
+    environment:
+      NEO4J_AUTH: neo4j/${NEO4J_PASSWORD:-neo4j-local-password}
+      # LlamaIndex's Neo4j graph store calls APOC procedures.
+      NEO4J_PLUGINS: '["apoc"]'
+      NEO4J_server_memory_heap_max__size: 768m
+      NEO4J_server_memory_pagecache_size: 256m
+    volumes:
+      - neo4j-data:/data
+    ports:
+      - "127.0.0.1:7474:7474"
+      - "127.0.0.1:7687:7687"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:7474 >/dev/null || exit 1"]
+      interval: 10s
+      retries: 30
+      start_period: 40s
+
   api:
     build: *api-build
     image: rag-api:local
@@ -126,6 +162,9 @@ services:
     volumes:
       - ../ops/rag_eval.py:/app/rag_eval.py:ro
       - ../ops/sql_eval.py:/app/sql_eval.py:ro
+      - ../ops/v4_build_novel.py:/app/v4_build_novel.py:ro
+      - ../ops/v4_eval.py:/app/v4_eval.py:ro
+      - ../ops/v4_report.py:/app/v4_report.py:ro
       - ../docs/demo-docs:/inputs:ro
       - ../evals:/evals
       - ${DOCUMENT_AI_CREDENTIALS_FILE:-./no-credentials.json}:/secrets/gcp-credentials.json:ro
@@ -141,8 +180,11 @@ services:
       --concurrency=2 --max-memory-per-child=1500000
     mem_limit: 3g
     environment:
-      <<: [*app-env, *langfuse-env]
-      GOOGLE_CLOUD_PROJECT: ${GOOGLE_CLOUD_PROJECT:-}
+      # Gemini settings too: the worker builds each document's summary tree after indexing.
+      <<: [*generation-env, *langfuse-env]
+      SUMMARY_TREE_FANOUT: ${SUMMARY_TREE_FANOUT:-10}
+      SUMMARY_TREE_MODEL: ${SUMMARY_TREE_MODEL:-}
+      SUMMARY_TREE_TIMEOUT_MS: ${SUMMARY_TREE_TIMEOUT_MS:-180000}
       DOCUMENT_AI_LOCATION: ${DOCUMENT_AI_LOCATION:-us}
       DOCUMENT_AI_PROCESSOR_ID: ${DOCUMENT_AI_PROCESSOR_ID:-}
       GOOGLE_APPLICATION_CREDENTIALS: /secrets/gcp-credentials.json
@@ -210,6 +252,7 @@ services:
 volumes:
   postgres-data:
   opensearch-data:
+  neo4j-data:
   hf-cache:
   prometheus-data:
   grafana-data:

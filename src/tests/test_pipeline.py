@@ -125,6 +125,13 @@ def test_docling_chunks_keep_page_numbers_headings_and_stable_ids() -> None:
     assert [chunk.chunk_id for chunk in first] == [chunk.chunk_id for chunk in second]
 
 
+def test_docling_chunks_number_positions_in_document_order() -> None:
+    """Docling chunks get increasing positions, so chunks on one page keep their order."""
+    nodes = [_docling_node("A.", 1), _docling_node("  ", 1), _docling_node("B.", 1),
+             _docling_node("C.", 2)]
+    assert [chunk.position for chunk in _docling_chunks("doc-1", nodes)] == [0, 1, 2]
+
+
 def test_docling_chunks_skip_blank_text() -> None:
     """A node with only whitespace produces no chunk."""
     assert _docling_chunks("doc-1", [_docling_node("   ", 1)]) == []

@@ -28,16 +28,21 @@ OPENROUTER_RETRIES = 2
 
 
 def build_llm(
-    settings: Settings, model: str | None = None, thinking_level: ThinkingLevel | None = None
+    settings: Settings,
+    model: str | None = None,
+    thinking_level: ThinkingLevel = "low",
+    timeout_ms: int | None = None,
 ) -> GoogleGenAI:
     """Return a Gemini chat model: the answer model by default, or the named model.
 
-    A thinking level limits how long the model reasons before answering; None keeps the model's
-    default. Uses Vertex AI when GEMINI_VERTEX is true or no API key is set (a project is then
-    required), otherwise the API key (Google AI Studio).
+    A thinking level limits how long the model reasons before answering; every call defaults to
+    low (owner's decision, 2026-12-06). Uses Vertex AI when GEMINI_VERTEX is true or no API key
+    is set (a project is then required), otherwise the API key (Google AI Studio). timeout_ms
+    overrides GENERATION_TIMEOUT_MS (Vertex also enforces it on its side, as a 504).
     """
     name = model or settings.gemini_model
-    options = types.HttpOptions(api_version="v1", timeout=settings.generation_timeout_ms)
+    timeout = timeout_ms or settings.generation_timeout_ms
+    options = types.HttpOptions(api_version="v1", timeout=timeout)
     config = thinking_config(thinking_level)
     key = settings.gemini_api_key.get_secret_value().strip()
     if key and not settings.gemini_vertex:
@@ -135,6 +140,16 @@ def token_usage(raw: object) -> tuple[int, int] | None:
     """
     gemini = _gemini_usage(_field(raw, "usage_metadata"))
     return gemini if gemini is not None else _openai_usage(_field(raw, "usage"))
+
+
+def cached_input_tokens(raw: object) -> int:
+    """Return how many input tokens Gemini served from its prompt cache (0 when none or unknown).
+
+    Gemini caches a repeated prompt prefix by itself (implicit caching) and bills those tokens at
+    a discount; the count is in usage_metadata.cached_content_token_count.
+    """
+    count = _field(_field(raw, "usage_metadata"), "cached_content_token_count")
+    return count if isinstance(count, int) else 0
 
 
 def _gemini_usage(usage: object) -> tuple[int, int] | None:

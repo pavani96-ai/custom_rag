@@ -26,7 +26,12 @@ from app.api.auth import (
     authorize_workspace_write,
     current_user_id,
 )
-from app.api.question_router import answer_routed, collection_catalog, routed_chat_answer
+from app.api.question_router import (
+    RoutedChat,
+    answer_routed,
+    collection_catalog,
+    routed_chat_answer,
+)
 from app.api.upload_pipeline import (
     check_batch_size,
     process_upload,
@@ -34,7 +39,7 @@ from app.api.upload_pipeline import (
     retry_one,
 )
 from app.config.settings import Settings, get_settings
-from app.db.collections import insert_collection, list_collections
+from app.db.collections import insert_collection, list_collections, list_documents
 from app.db.connection import get_db
 from app.db.conversations import (
     conversation_messages,
@@ -44,6 +49,10 @@ from app.db.conversations import (
 )
 from app.db.jobs import job_status
 from app.exception_handling.exceptions import StorageError
+from app.guardrails.leaks import has_leak
+from app.guardrails.rails import check_answer, start_question_check
+from app.guardrails.refusals import ANSWER_REFUSAL, QUESTION_REFUSAL
+from app.observability import get_logger
 from app.observability.langfuse_tracing import RequestTrace, start_request_trace
 from app.observability.sql_capture import capture_sql
 from app.observability.timing import StageClock
@@ -58,6 +67,7 @@ from app.schema.models import (
     CollectionOut,
     ConversationDetail,
     ConversationOut,
+    DocumentOut,
     IngestIn,
     IngestOut,
     JobOut,
@@ -66,6 +76,8 @@ from app.schema.models import (
     SearchIn,
     UploadResult,
 )
+
+logger = get_logger(__name__)
 
 router = APIRouter()
 
@@ -146,6 +158,34 @@ def retry_document(
     return retry_one(conn, settings, collection_id, document_id)
 
 
+@router.post(
+    "/collections/{collection_id}/documents/{document_id}/reingest",
+    status_code=status.HTTP_202_ACCEPTED,
+    response_model=IngestOut,
+)
+def reingest_document(
+    collection_id: UUID,
+    document_id: UUID,
+    conn: psycopg.Connection = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+    user_id: UUID = Depends(current_user_id),
+) -> IngestOut:
+    """Index a stored document again from its original, replacing its chunks, tables and tree."""
+    authorize_collection(conn, collection_id, user_id, write=True)
+    return retry_one(conn, settings, collection_id, document_id, reingest=True)
+
+
+@router.get("/collections/{collection_id}/documents", response_model=list[DocumentOut])
+def get_documents(
+    collection_id: UUID,
+    conn: psycopg.Connection = Depends(get_db),
+    user_id: UUID = Depends(current_user_id),
+) -> list[DocumentOut]:
+    """List the collection's documents with their indexing status, for the documents panel."""
+    authorize_collection(conn, collection_id, user_id)
+    return list_documents(conn, collection_id)
+
+
 def _check_batch_size(body: IngestIn, settings: Settings) -> None:
     """Reject an ingest request that lists more originals than the configured batch limit."""
     if len(body.documents) > settings.max_batch_files:
@@ -197,18 +237,45 @@ def ask_collection(
     authorize_collection(conn, collection_id, user_id)
     trace = _trace("answer-question", body.query, collection_id, user_id, body.conversation_id)
     with _ended_on_error(trace), trace.active():
+        verdict = start_question_check(settings, body.query)
         history, summary = ask_history(conn, settings, body, collection_id, user_id)
         catalog = collection_catalog(conn, collection_id)
         question = rewrite_question(settings, body.query, history, summary, catalog)
+        if not verdict.result().allowed:
+            logger.warning("guard_blocked", rail="question_rail", route="ask")
+            trace.end(QUESTION_REFUSAL, metadata={"blocked": "question"})
+            return Answer(answer=QUESTION_REFUSAL, sources=[])
         asked = SearchIn(query=question, top_k=body.top_k)
         with capture_sql() as queries:
             answer = answer_routed(conn, embedder, collection_id, asked, include_contexts, settings)
-    trace.end(answer.answer, metadata={"route": answer.route, "standalone_question": question})
+        answer = _checked_answer(settings, body.query, answer)
+    trace.end(
+        answer.answer,
+        metadata={
+            "route": answer.route,
+            "standalone_question": question,
+            "guardrails": settings.guardrails_enabled,
+            "answer_top_k": settings.answer_top_k,
+        },
+    )
     if include_sql:
         answer = answer.model_copy(update={"executed_sql": queries})
     if question == body.query:
         return answer
     return answer.model_copy(update={"standalone_question": question})
+
+
+def _checked_answer(settings: Settings, question: str, answer: Answer) -> Answer:
+    """Replace an answer that leaks internal names or fails the output rail with a refusal."""
+    if has_leak(answer.answer):
+        logger.warning("guard_blocked", rail="leak_check", route=answer.route)
+        return Answer(answer=ANSWER_REFUSAL, sources=[], route=answer.route)
+    if answer.route == "summary":
+        return answer  # a whole-document summary reads like a "file dump" to the model rail
+    if not check_answer(settings, question, answer.answer).allowed:
+        logger.warning("guard_blocked", rail="answer_rail", route=answer.route)
+        return Answer(answer=ANSWER_REFUSAL, sources=[], route=answer.route)
+    return answer
 
 
 @router.post("/collections/{collection_id}/chat/stream")
@@ -232,11 +299,25 @@ def chat_stream(
         turn = open_chat_turn(conn, body, collection_id, workspace_id, settings, user_id)
     trace.set_session(str(turn.conversation_id))
     with _ended_on_error(trace), trace.active():
+        verdict = start_question_check(settings, body.query)
         catalog = collection_catalog(conn, collection_id)
         question = rewrite_question(settings, body.query, turn.history, turn.summary, catalog)
-        routed = routed_chat_answer(conn, embedder, collection_id, question, settings)
+        search = SearchIn(query=question)
+        if verdict.result().allowed:
+            routed = routed_chat_answer(
+                conn, embedder, collection_id, question, settings, search
+            )
+        else:
+            routed = RoutedChat(route="blocked", deltas=iter([QUESTION_REFUSAL]))
     route = "hybrid" if routed is None else routed.route
-    trace.annotate({"route": route, "standalone_question": question})
+    trace.annotate(
+        {
+            "route": route,
+            "standalone_question": question,
+            "guardrails": settings.guardrails_enabled,
+            "blocked": route == "blocked",
+        }
+    )
     events: Iterator[str]
     if routed is not None:
         events = routed_chat_events(
@@ -262,6 +343,7 @@ def chat_stream(
             user_id,
             turn=turn,
             search_query=question,
+            multihop=search.multihop,
             clock=clock,
         )
     return StreamingResponse(

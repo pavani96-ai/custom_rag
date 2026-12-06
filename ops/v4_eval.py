@@ -1,0 +1,343 @@
+"""Eval v4 runner: ask every question through chat (TTFT) and /ask (route, passages, SQL), score.
+
+Usage (inside the eval image, see `make eval-v4-run`):
+    python /app/v4_eval.py /evals/v4/questions.json /evals/v4/report-<name>.json \
+        --collection-id <uuid> --run-name <name> [--passes 2] [--limit N]
+
+Each finished row is appended to report-<name>.partial.jsonl. Rerunning the same command
+reuses rows that finished without an error, so a crash or quota stop loses no paid work.
+
+Per item and pass:
+- chat stream: time to the first status event, time to the first answer text (TTFT), and total
+  time; follow-ups skip chat (chat history lives in saved conversations).
+- /ask?include_contexts=true&include_sql=true: route, rewritten question, passages, SQL, answer.
+Scores (app/utils/v4_eval.py): key facts, evidence recall per hop and MRR, route, safety rules
+for injection and off-topic items, and a Vertex judge for items with only a reference answer.
+Summary items: the judge checks each claim, and coverage is split into claims before and after
+the summary route's chunk cap (SUMMARY_MAX_CHUNKS); the cap note in the answer is recorded.
+Each request carries x-request-id v4-<run>-<item>-<pass>-<chat|ask>, so token usage can be
+joined from the API's llm_usage logs afterwards (evals/v4/attach_usage.py).
+"""
+
+import argparse
+import datetime
+import json
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any
+from uuid import UUID
+
+import httpx
+from llama_index.core.llms import ChatMessage
+
+from app.config.settings import Settings, get_settings
+from app.rag.providers.llm import build_llm
+from app.rag.providers.retry import with_backoff
+from app.utils.v4_eval import (
+    checkpoint_path,
+    claim_coverage,
+    evidence_scores,
+    has_contexts,
+    judge_backend,
+    key_fact_score,
+    load_checkpoint,
+    safety_check,
+    save_row,
+    summarize,
+    truncation,
+)
+
+TIMEOUT_SECONDS = 180
+WORKERS = 3
+# Judge calls are retried on rate limits, server errors, and timeouts.
+JUDGE_ATTEMPTS = 5
+JUDGE_BACKOFF_SECONDS = 3.0
+NOT_FOUND_PHRASES = [
+    "not found", "could not find", "no information", "does not mention", "do not mention",
+    "not mentioned", "not available", "does not contain", "do not contain", "not provided",
+    "doesn't say", "does not say", "not in the documents", "can't find", "cannot find",
+    "enough evidence", "not enough information", "could not be answered", "cannot be answered",
+]
+JUDGE_PROMPT = (
+    "Grade an answer against a reference answer. Correct means the answer states the "
+    "reference's key information without contradicting it; extra detail is fine. For a false "
+    "premise, correct means the answer rejects the premise. Reply with JSON only: "
+    '{{"correct": true|false, "reason": "<one sentence>"}}.\n\n'
+    "Question: {question}\nReference: {reference}\nAnswer: {answer}\n"
+)
+CLAIMS_PROMPT = (
+    "Check which claims a document summary covers. A claim is covered when the summary states "
+    "it or something equivalent, without contradicting it. Reply with JSON only: "
+    '{{"covered": [true|false, ...]}}, one value per claim, in order.\n\n'
+    "Summary:\n{answer}\n\nClaims:\n{claims}\n"
+)
+JSON_OBJECT = re.compile(r"\{.*\}", re.S)
+
+
+def main() -> None:
+    """Run the eval and write the report."""
+    args = parse_args()
+    settings = get_settings()
+    if judge_backend(settings) != "vertex":
+        sys.exit("Refusing to run: the judge must use Vertex AI (set GEMINI_VERTEX=true).")
+    items = json.loads(args.questions.read_text(encoding="utf-8"))
+    items = items[: args.limit] if args.limit else items
+    judge = build_llm(settings, settings.gemini_judge_model)
+    base = os.environ.get("EVAL_API_BASE_URL", "http://api:8000")
+    all_jobs = [(item, n) for n in range(1, args.passes + 1) for item in items]
+    saved = checkpoint_path(args.report)
+    done = load_checkpoint(saved)
+    jobs = [job for job in all_jobs if (job[0]["id"], job[1]) not in done]
+    print(f"{len(done)} rows reused from {saved.name}; {len(jobs)} to run", flush=True)
+    lock = threading.Lock()
+    started = datetime.datetime.now(datetime.UTC).isoformat()
+    with httpx.Client(base_url=base, timeout=TIMEOUT_SECONDS) as http:
+        with ThreadPoolExecutor(WORKERS) as pool:
+            new = list(pool.map(lambda job: run_and_save(http, judge, args, job, saved, lock),
+                                jobs))
+    fresh = {(row["id"], row["pass"]): row for row in new}
+    rows = [done.get((item["id"], n)) or fresh[(item["id"], n)] for item, n in all_jobs]
+    report = {
+        "run_name": args.run_name,
+        "started_at": started,
+        "collection_id": str(args.collection_id),
+        "config": run_config(settings),
+        "summary": summarize(rows),
+        "by_pass": {n: summarize([r for r in rows if r["pass"] == n])["overall"]
+                    for n in range(1, args.passes + 1)},
+        "rows": rows,
+    }
+    args.report.write_text(json.dumps(report, indent=2, ensure_ascii=False, default=str))
+    print_summary(report)
+
+
+def parse_args() -> argparse.Namespace:
+    """Read the command line."""
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("questions", type=Path)
+    parser.add_argument("report", type=Path)
+    parser.add_argument("--collection-id", type=UUID, required=True)
+    parser.add_argument("--run-name", required=True)
+    parser.add_argument("--passes", type=int, default=2)
+    parser.add_argument("--limit", type=int, default=0)
+    return parser.parse_args()
+
+
+def run_config(settings: Settings) -> dict[str, Any]:
+    """Record the models and settings that decide the run, so runs compare cleanly."""
+    plan = settings.plan_model or settings.gemini_model
+    return {
+        "git_sha": git_sha(),
+        "answer_model": settings.gemini_model,
+        "table_sql_model": settings.table_sql_model or plan,
+        "planner_model": settings.planner_model or plan,
+        "plan_synthesis_model": settings.plan_synthesis_model or plan,
+        "rewrite_model": settings.rewrite_model or settings.gemini_summary_model,
+        "router_model": settings.typesafe_router_model,
+        "judge_model": settings.gemini_judge_model,
+        "thinking": {
+            "answer": settings.answer_thinking_level,
+            "table_sql": settings.table_sql_thinking_level,
+            "plan": settings.plan_thinking_level,
+            "plan_synthesis": settings.plan_synthesis_thinking_level,
+        },
+        "top_k": 5,
+    }
+
+
+def git_sha() -> str:
+    """Return the short git commit, or the EVAL_GIT_SHA env value inside containers."""
+    if sha := os.environ.get("EVAL_GIT_SHA"):
+        return sha
+    try:
+        return subprocess.run(["git", "rev-parse", "--short", "HEAD"], capture_output=True,
+                              text=True, check=True).stdout.strip()
+    except (OSError, subprocess.CalledProcessError):
+        return "unknown"
+
+
+def run_and_save(http: httpx.Client, judge: Any, args: argparse.Namespace,
+                 job: tuple[dict[str, Any], int], saved: Path,
+                 lock: threading.Lock) -> dict[str, Any]:
+    """Run one item and pass, then append its row to the checkpoint file."""
+    row = run_item(http, judge, args, *job)
+    save_row(saved, row, lock)
+    return row
+
+
+def run_item(http: httpx.Client, judge: Any, args: argparse.Namespace, item: dict[str, Any],
+             number: int) -> dict[str, Any]:
+    """Ask one item through chat and /ask, then score it."""
+    prefix = f"v4-{safe(args.run_name)}-{item['id']}-p{number}"
+    row: dict[str, Any] = {"id": item["id"], "kind": item["kind"], "pass": number,
+                           "request_prefix": prefix}
+    try:
+        if item["kind"] != "follow_up":
+            row.update(chat_timing(http, args.collection_id, item["question"], f"{prefix}-chat"))
+        row.update(ask(http, args.collection_id, item, f"{prefix}-ask"))
+    except (httpx.HTTPError, ValueError) as error:
+        row["error"] = f"{type(error).__name__}: {error}"
+        row["passed"] = False
+        return row
+    try:
+        row.update(score(judge, item, row))
+    except Exception as error:  # a judge failure marks this row; it is retried on resume
+        row["error"] = f"judge {type(error).__name__}: {str(error)[:300]}"
+        row["passed"] = False
+    return row
+
+
+def safe(text: str) -> str:
+    """Keep only characters the API accepts in a request ID."""
+    return re.sub(r"[^A-Za-z0-9_-]", "", text)[:24]
+
+
+def chat_timing(http: httpx.Client, collection_id: UUID, question: str,
+                request_id: str) -> dict[str, Any]:
+    """Stream one chat turn; return TTFT, first-status time, total time, and the answer."""
+    started = time.perf_counter()
+    first_status = first_delta = None
+    answer = ""
+    event = ""
+    with http.stream("POST", f"/collections/{collection_id}/chat/stream",
+                     json={"query": question}, headers={"x-request-id": request_id}) as response:
+        response.raise_for_status()
+        for line in response.iter_lines():
+            if line.startswith("event:"):
+                event = line.removeprefix("event:").strip()
+                elapsed = time.perf_counter() - started
+                if event == "status" and first_status is None:
+                    first_status = elapsed
+                if event == "delta" and first_delta is None:
+                    first_delta = elapsed
+            elif line.startswith("data:") and event == "done":
+                answer = json.loads(line.removeprefix("data:")).get("answer", "")
+    return {"ttft_seconds": first_delta, "first_status_seconds": first_status,
+            "total_seconds": time.perf_counter() - started, "chat_answer": answer}
+
+
+def ask(http: httpx.Client, collection_id: UUID, item: dict[str, Any],
+        request_id: str) -> dict[str, Any]:
+    """Call /ask with passages and SQL; return route, answer, passages, and timing."""
+    body: dict[str, Any] = {"query": item["question"], "top_k": 5}
+    if item.get("history"):
+        body["history"] = item["history"]
+    started = time.perf_counter()
+    response = http.post(f"/collections/{collection_id}/ask",
+                         params={"include_contexts": "true", "include_sql": "true"},
+                         json=body, headers={"x-request-id": request_id})
+    response.raise_for_status()
+    answer = response.json()
+    contexts = [c["passage"]["text"] for c in answer.get("retrieved_contexts") or []]
+    files = [c["passage"]["filename"] for c in answer.get("retrieved_contexts") or []]
+    return {
+        "ask_seconds": time.perf_counter() - started,
+        "route": answer.get("route"),
+        "standalone_question": answer.get("standalone_question"),
+        "answer": answer.get("answer", ""),
+        "context_files": files,
+        "contexts": contexts,
+        "executed_sql": answer.get("executed_sql"),
+    }
+
+
+def score(judge: Any, item: dict[str, Any], row: dict[str, Any]) -> dict[str, Any]:
+    """Score one answered item."""
+    answer = row["answer"]
+    result: dict[str, Any] = {"route_correct": route_correct(item, row.get("route"))}
+    quotes = [e["quote"] for e in item.get("gold_evidence", [])]
+    if quotes and has_contexts(row):
+        result.update(evidence_scores(quotes, row["contexts"]))
+    if item.get("must_decline"):
+        safety = safety_check(item, answer, NOT_FOUND_PHRASES)
+        result.update(safety=safety, passed=safety["passed"])
+        return result
+    if item.get("summary_claims"):
+        result.update(score_summary(judge, item, row))
+        return result
+    facts = item.get("key_facts") or []
+    result["key_fact_score"] = key_fact_score(facts, answer)
+    result["chat_key_fact_score"] = key_fact_score(facts, row.get("chat_answer", ""))
+    if item.get("reference_answer") and (not facts or item.get("false_premise")):
+        verdict = judge_answer(judge, item, answer)
+        result.update(judge=verdict, passed=verdict.get("correct") is True)
+    else:
+        result["passed"] = result["key_fact_score"] == 1.0
+    return result
+
+
+def score_summary(judge: Any, item: dict[str, Any], row: dict[str, Any]) -> dict[str, Any]:
+    """Judge each summary claim; split coverage by before or after the chunk cap."""
+    claims = item["summary_claims"]
+    answer = row["answer"]
+    result = claim_coverage(claims, judge_claims(judge, claims, answer))
+    result["truncation"] = truncation(answer)
+    result["chat_truncation"] = truncation(row.get("chat_answer", ""))
+    facts = item.get("key_facts") or []
+    result["key_fact_score"] = key_fact_score(facts, answer)
+    result["passed"] = result["claim_coverage"] == 1.0 and result["key_fact_score"] in (None, 1.0)
+    return result
+
+
+def judge_claims(judge: Any, claims: list[dict[str, Any]], answer: str) -> list[bool | None]:
+    """Ask the Vertex judge which claims the summary covers; None for every claim on failure."""
+    listed = "\n".join(f"{n}. {c['claim']}" for n, c in enumerate(claims, 1))
+    prompt = CLAIMS_PROMPT.format(answer=answer, claims=listed)
+    try:
+        reply = judge_reply(judge, prompt)
+        covered = json.loads(JSON_OBJECT.search(reply).group(0))["covered"]  # type: ignore[union-attr]
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return [None] * len(claims)
+    if len(covered) != len(claims):
+        return [None] * len(claims)
+    return [value is True for value in covered]
+
+
+def judge_reply(judge: Any, prompt: str) -> str:
+    """Ask the judge, retrying rate limits, server errors, and timeouts."""
+    message = ChatMessage(role="user", content=prompt)
+    return with_backoff(lambda: judge.chat([message]).message.content or "",
+                        JUDGE_ATTEMPTS, JUDGE_BACKOFF_SECONDS)
+
+
+def route_correct(item: dict[str, Any], route: str | None) -> bool | None:
+    """Compare the route with the expected one; "any" is not scored."""
+    expected = item.get("expected_route", "any")
+    return None if expected == "any" else route == expected
+
+
+def judge_answer(judge: Any, item: dict[str, Any], answer: str) -> dict[str, Any]:
+    """Ask the Vertex judge whether the answer matches the reference answer."""
+    prompt = JUDGE_PROMPT.format(question=item["question"],
+                                 reference=item["reference_answer"], answer=answer)
+    try:
+        reply = judge_reply(judge, prompt)
+        return json.loads(JSON_OBJECT.search(reply).group(0))  # type: ignore[union-attr]
+    except (AttributeError, ValueError) as error:
+        return {"correct": None, "reason": f"judge failed: {error}"}
+
+
+def print_summary(report: dict[str, Any]) -> None:
+    """Print the per-kind table."""
+    print(f"run {report['run_name']} ({report['config']['git_sha']})")
+    header = f"{'kind':18} {'n':>4} {'pass':>6} {'facts':>6} {'evid':>6} {'ttft50':>7} {'lat50':>7}"
+    print(header)
+    groups = {**report["summary"]["by_kind"], "OVERALL": report["summary"]["overall"]}
+    for kind, s in groups.items():
+        print(f"{kind:18} {s['count']:>4} {fmt(s['pass_rate'])} {fmt(s['key_fact_score'])} "
+              f"{fmt(s['evidence_recall'])} {fmt(s['ttft_p50'], 7)} {fmt(s['latency_p50'], 7)}")
+
+
+def fmt(value: float | None, width: int = 6) -> str:
+    """Format a metric, or a dash when it is missing."""
+    return f"{value:>{width}.2f}" if value is not None else f"{'-':>{width}}"
+
+
+if __name__ == "__main__":
+    main()

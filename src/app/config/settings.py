@@ -35,6 +35,14 @@ class Settings(BaseSettings):
     # Read-only role used to run dataset queries. Migration 0007 creates rag_readonly (NOLOGIN).
     readonly_database_url: str = Field("", validation_alias="READONLY_DATABASE_URL")
     opensearch_url: str = Field("http://localhost:9200", validation_alias="OPENSEARCH_URL")
+    # Neo4j holds the knowledge graph only (entities and which chunks mention them). Chunks,
+    # vectors, BM25 and tables stay in OpenSearch and PostgreSQL.
+    neo4j_uri: str = Field("bolt://localhost:7687", validation_alias="NEO4J_URI")
+    neo4j_user: str = Field("neo4j", validation_alias="NEO4J_USER")
+    neo4j_password: SecretStr = Field(SecretStr(""), validation_alias="NEO4J_PASSWORD")
+    # Build each new document's graph after indexing (about one small-model call per chunk).
+    # Off by default; `make graph` builds it for documents already indexed.
+    graph_enabled: bool = Field(False, validation_alias="GRAPH_ENABLED")
     # Comma-separated browser origins allowed to call the API (CORS).
     web_origins: str = Field(
         "http://127.0.0.1:3000,http://localhost:3000", validation_alias="WEB_ORIGINS"
@@ -75,6 +83,9 @@ class Settings(BaseSettings):
     # Structured sheets over these limits fail the import instead of being cut short.
     max_dataset_rows: int = Field(200_000, validation_alias="MAX_DATASET_ROWS")
     max_dataset_columns: int = Field(200, validation_alias="MAX_DATASET_COLUMNS")
+    # Spreadsheets with more rows than this skip Docling text chunking (minutes per thousand
+    # rows, gigabytes of memory) and get a short overview chunk per sheet; SQL answers them.
+    table_text_max_rows: int = Field(1000, ge=1, validation_alias="TABLE_TEXT_MAX_ROWS")
 
     # ---------------------------------------------------------------------------------------
     # Request IDs: longest accepted length and the characters a client ID may use
@@ -104,6 +115,23 @@ class Settings(BaseSettings):
     # Vector size of the chunk index. Changing it needs a new index name and a re-ingest.
     jina_embedding_dimension: int = Field(512, validation_alias="JINA_EMBEDDING_DIMENSION")
     jina_rerank_model: str = Field("jina-reranker-v3.5", validation_alias="JINA_RERANK_MODEL")
+    # Gemini bills input tokens served from its prompt cache at this share of the input price
+    # (0.1 for Gemini 2.5 and later). Used only to price calls in the usage log.
+    gemini_cached_input_price_factor: float = Field(
+        0.1, ge=0, le=1, validation_alias="GEMINI_CACHED_INPUT_PRICE_FACTOR"
+    )
+    # How many fused candidates go to the reranker, how many reranked passages the answer model
+    # may see, the lowest rerank score kept (0 keeps all), and a hard cap on their total text.
+    rerank_candidates: int = Field(40, ge=1, le=100, validation_alias="RERANK_CANDIDATES")
+    answer_top_k: int = Field(20, ge=1, le=50, validation_alias="ANSWER_TOP_K")
+    rerank_min_score: float = Field(0.0, ge=0, le=1, validation_alias="RERANK_MIN_SCORE")
+    answer_context_max_chars: int = Field(
+        24000, ge=1000, validation_alias="ANSWER_CONTEXT_MAX_CHARS"
+    )
+    # Neighbor chunks: for the NEIGHBOR_TOP_N best reranked passages, also send the NEIGHBOR_CHUNKS
+    # chunks before and after each (0 turns it off), while the text cap allows.
+    neighbor_chunks: int = Field(1, ge=0, le=3, validation_alias="NEIGHBOR_CHUNKS")
+    neighbor_top_n: int = Field(5, ge=1, le=20, validation_alias="NEIGHBOR_TOP_N")
 
     # ---------------------------------------------------------------------------------------
     # OpenSearch chunk index layout. Changing any of these needs a new index name and re-ingest
@@ -181,11 +209,48 @@ class Settings(BaseSettings):
     # ---------------------------------------------------------------------------------------
     retrieval_vector_weight: float = Field(0.3, validation_alias="RETRIEVAL_VECTOR_WEIGHT")
     retrieval_keyword_weight: float = Field(0.7, validation_alias="RETRIEVAL_KEYWORD_WEIGHT")
-    # Most chunks the summary route loads for one question. Each chunk adds LLM calls.
+    # Third branch: chunks found through the knowledge graph. Weight 0 turns the branch off
+    # (no graph call at all). The multihop weight applies to questions the router marks multihop.
+    retrieval_graph_weight: float = Field(0.0, ge=0, validation_alias="RETRIEVAL_GRAPH_WEIGHT")
+    retrieval_graph_multihop_weight: float = Field(
+        0.0, ge=0, validation_alias="RETRIEVAL_GRAPH_MULTIHOP_WEIGHT"
+    )
+    # Most graph chunks per question, and for a multihop question (more candidates).
+    graph_top_k: int = Field(20, ge=1, validation_alias="GRAPH_TOP_K")
+    graph_multihop_top_k: int = Field(40, ge=1, validation_alias="GRAPH_MULTIHOP_TOP_K")
+    # Question entities matched in the graph, and entity paths the extractor writes per chunk.
+    graph_seed_entities: int = Field(5, ge=1, validation_alias="GRAPH_SEED_ENTITIES")
+    graph_max_paths_per_chunk: int = Field(10, ge=1, validation_alias="GRAPH_MAX_PATHS_PER_CHUNK")
+    # Model that reads each chunk for entities. Empty means GEMINI_SUMMARY_MODEL (small, cheap).
+    graph_extract_model: str = Field("", validation_alias="GRAPH_EXTRACT_MODEL")
+    # Community summaries (global search): smallest community kept, most communities per
+    # document, and parallel model calls for building them and for the map step.
+    # Summary questions use GraphRAG global search over community summaries when the document
+    # has them; otherwise the summary tree answers.
+    graph_global_search: bool = Field(False, validation_alias="GRAPH_GLOBAL_SEARCH")
+    graph_community_min_size: int = Field(3, ge=2, validation_alias="GRAPH_COMMUNITY_MIN_SIZE")
+    graph_community_max: int = Field(40, ge=1, validation_alias="GRAPH_COMMUNITY_MAX")
+    graph_global_workers: int = Field(8, ge=1, le=32, validation_alias="GRAPH_GLOBAL_WORKERS")
+    # Seconds one graph build may run before the worker stops it and logs the failure.
+    graph_build_timeout_s: int = Field(1200, validation_alias="GRAPH_BUILD_TIMEOUT_S")
+    # Most chunks the summary route loads for a document that has no summary tree (short ones).
     summary_max_chunks: int = Field(200, validation_alias="SUMMARY_MAX_CHUNKS")
-    # Chunks per extraction call in the summary map step, and how many calls run at once.
-    summary_map_batch: int = Field(10, validation_alias="SUMMARY_MAP_BATCH")
-    summary_map_workers: int = Field(4, validation_alias="SUMMARY_MAP_WORKERS")
+    # Summary tree, built once per document after indexing (rag/summary_tree/build.py): one
+    # LlamaIndex TreeIndex summary per SUMMARY_TREE_FANOUT consecutive nodes, level by level.
+    # Summary questions read the most detailed level that has at most
+    # SUMMARY_CONTEXT_NODES nodes. Empty SUMMARY_TREE_MODEL means GEMINI_SUMMARY_MODEL.
+    summary_tree_fanout: int = Field(10, ge=2, validation_alias="SUMMARY_TREE_FANOUT")
+    summary_context_nodes: int = Field(60, ge=1, validation_alias="SUMMARY_CONTEXT_NODES")
+    summary_tree_model: str = Field("", validation_alias="SUMMARY_TREE_MODEL")
+    # Per-call timeout for tree builds; dense parts (tax tables) take longer than an answer.
+    summary_tree_timeout_ms: int = Field(
+        180_000, ge=1000, validation_alias="SUMMARY_TREE_TIMEOUT_MS"
+    )
+    # Per-call timeout for a summary answer; a long summary (thousands of tokens) outlasts the
+    # 30 s generation default, times out three times, and falls back to hybrid.
+    summary_answer_timeout_ms: int = Field(
+        120_000, ge=1000, validation_alias="SUMMARY_ANSWER_TIMEOUT_MS"
+    )
     # Extra attempts when model-written table code fails: the error goes back to the model.
     table_query_retries: int = Field(2, ge=0, le=3, validation_alias="TABLE_QUERY_RETRIES")
     # Time limit for one model-written SQL query on the in-memory DuckDB copy of a table.
@@ -208,25 +273,38 @@ class Settings(BaseSettings):
     # plans; minimal cut the final answer from about 1.3 s to 0.6 s.
     plan_thinking_level: ThinkingLevel = Field("low", validation_alias="PLAN_THINKING_LEVEL")
     plan_synthesis_thinking_level: ThinkingLevel = Field(
-        "minimal", validation_alias="PLAN_SYNTHESIS_THINKING_LEVEL"
+        "low", validation_alias="PLAN_SYNTHESIS_THINKING_LEVEL"
     )
     # Model that rewrites a follow-up into a question that stands on its own, before routing.
     # Empty means GEMINI_SUMMARY_MODEL. Called only when the turn has earlier messages.
     rewrite_model: str = Field("", validation_alias="REWRITE_MODEL")
-    # Gemini thinking level per call. Measured 2026-12-04 on one answer prompt: flash with the
-    # default thinking took 1.85 s to its first token, with minimal 0.76 s. SQL stays at low,
-    # because a wrong query costs a retry.
+    # Gemini thinking level per call: low everywhere (owner's decision, 2026-12-06). Measured
+    # 2026-12-04 on one answer prompt: flash with the default thinking took 1.85 s to its first
+    # token, with minimal 0.76 s.
     answer_thinking_level: ThinkingLevel = Field(
-        "minimal", validation_alias="ANSWER_THINKING_LEVEL"
+        "low", validation_alias="ANSWER_THINKING_LEVEL"
     )
     table_sql_thinking_level: ThinkingLevel = Field(
         "low", validation_alias="TABLE_SQL_THINKING_LEVEL"
     )
     summary_thinking_level: ThinkingLevel = Field(
-        "minimal", validation_alias="SUMMARY_THINKING_LEVEL"
+        "low", validation_alias="SUMMARY_THINKING_LEVEL"
     )
     rewrite_thinking_level: ThinkingLevel = Field(
-        "minimal", validation_alias="REWRITE_THINKING_LEVEL"
+        "low", validation_alias="REWRITE_THINKING_LEVEL"
+    )
+    # NeMo Guardrails (app/guardrails/): a rail on each question, one on each /ask answer, and
+    # a scan of each chunk at ingest. Empty GUARDRAILS_MODEL means GEMINI_SUMMARY_MODEL.
+    # GUARDRAILS_DOC_SCAN: "flagged" sends only chunks that match an instruction-like pattern
+    # to the model rail, "all" sends every chunk. GUARDRAILS_DOC_ACTION: "wrap" keeps a risky
+    # chunk but marks it as untrusted for the answer model, "exclude" drops it from answers.
+    guardrails_enabled: bool = Field(True, validation_alias="GUARDRAILS_ENABLED")
+    guardrails_model: str = Field("", validation_alias="GUARDRAILS_MODEL")
+    guardrails_doc_scan: Literal["flagged", "all"] = Field(
+        "flagged", validation_alias="GUARDRAILS_DOC_SCAN"
+    )
+    guardrails_doc_action: Literal["wrap", "exclude"] = Field(
+        "wrap", validation_alias="GUARDRAILS_DOC_ACTION"
     )
 
     @property

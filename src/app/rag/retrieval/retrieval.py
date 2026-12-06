@@ -13,10 +13,15 @@ from opensearchpy import OpenSearch
 
 from app.config.settings import Settings
 from app.exception_handling.exceptions import RerankError
+from app.observability import get_logger
 from app.observability.langfuse_tracing import record_step
 from app.observability.tracing import timed_stage
+from app.rag.graph.search import graph_search
 from app.rag.ingestion.keyword import bm25_search
+from app.rag.retrieval.neighbors import NeighborPostprocessor
 from app.schema.models import CitedPassage, Passage
+
+logger = get_logger(__name__)
 
 # Reciprocal rank fusion constant. 60 is the standard value from the original RRF paper.
 RRF_K = 60  # Used only by reciprocal_rank_fusion, which is kept for comparison.
@@ -42,15 +47,18 @@ def fused_search(
     top_k: int,
     query: str,
     settings: Settings,
+    multihop: bool = False,
 ) -> list[NodeWithScore]:
-    """Run the vector and BM25 branches at the same time, merge them by weight, keep the top.
+    """Run the vector, BM25 and (when its weight is above 0) graph branches at the same time.
 
-    The branches are independent, so they run on two threads. Each thread gets a copy of the
-    caller's context, so tracing spans and log fields stay attached. An error in either branch
-    is raised here, as before.
+    The branches are independent, so they run on threads. Each thread gets a copy of the
+    caller's context, so tracing spans and log fields stay attached. An error in the vector or
+    keyword branch is raised here; a graph error is logged and that branch counts as empty. A
+    multihop question uses the multihop graph weight and reads more graph chunks.
     """
     filters = build_search_filters(collection_id, document_ids)
-    with timed_stage("hybrid_search"), ThreadPoolExecutor(max_workers=2) as pool:
+    graph_weight = _graph_weight(settings, multihop)
+    with timed_stage("hybrid_search"), ThreadPoolExecutor(max_workers=3) as pool:
         record_step(input=query)
         vector = pool.submit(
             contextvars.copy_context().run, _vector_branch, index, filters, top_k, query
@@ -65,11 +73,56 @@ def fused_search(
             top_k,
             settings,
         )
-        vector_matches, keyword_matches = vector.result(), keyword.result()
+        graph = None
+        if graph_weight > 0:
+            graph = pool.submit(
+                contextvars.copy_context().run,
+                _graph_branch,
+                client,
+                query,
+                collection_id,
+                document_ids,
+                multihop,
+                settings,
+            )
+        branches = [vector.result(), keyword.result()]
         weights = [settings.retrieval_vector_weight, settings.retrieval_keyword_weight]
-        fused = weighted_fusion([vector_matches, keyword_matches], weights, top_k)
+        if graph is not None:
+            branches.append(graph.result())
+            weights.append(graph_weight)
+        fused = weighted_fusion(branches, weights, top_k)
         record_step(output=_hits_view(fused))
     return fused
+
+
+def _graph_weight(settings: Settings, multihop: bool) -> float:
+    """Return the graph branch weight for this question; 0 means the branch is skipped."""
+    if multihop:
+        return settings.retrieval_graph_multihop_weight
+    return settings.retrieval_graph_weight
+
+
+def _graph_branch(
+    client: OpenSearch,
+    query: str,
+    collection_id: str,
+    document_ids: list[str],
+    multihop: bool,
+    settings: Settings,
+) -> list[NodeWithScore]:
+    """Run the graph search. Any failure is logged and gives no candidates, never an error."""
+    top_k = settings.graph_multihop_top_k if multihop else settings.graph_top_k
+    with timed_stage("graph_search"):
+        record_step(input=query)
+        try:
+            matches = graph_search(
+                client, query, collection_id, document_ids, top_k, multihop, settings
+            )
+        except Exception as error:  # the graph is an extra source; vector and BM25 still answer
+            logger.warning("graph_branch_failed", error=type(error).__name__)
+            return []
+        record_step(output=_hits_view(matches))
+        return matches
 
 
 def _vector_branch(
@@ -164,6 +217,8 @@ def to_passage(match: NodeWithScore) -> Passage:
         page=meta["page"],
         text=match.node.get_content(),
         score=match.get_score(),
+        injection_risk=bool(meta.get("injection_risk", False)),
+        chunk_index=meta.get("chunk_index"),
     )
 
 
@@ -180,14 +235,55 @@ def rerank_passages(
         record_step(input=query, metadata={"candidates": len(nodes)})
         ranked = _run_rerank(nodes, query, top_n, settings)
         record_step(output=[_ranked_view(by_id[match.node.node_id], match) for match in ranked])
+    kept = _within_budget(ranked, by_id, settings)
+    expanded = NeighborPostprocessor(settings=settings).postprocess_nodes(
+        _with_metadata(kept, by_id)
+    )
+    for match in expanded:
+        if match.node.node_id not in by_id:
+            by_id[match.node.node_id] = to_passage(match)
     return [
         CitedPassage(
             source_id=index,
             passage=by_id[match.node.node_id],
             rerank_score=match.get_score(),
         )
-        for index, match in enumerate(ranked, start=1)
+        for index, match in enumerate(expanded, start=1)
     ]
+
+
+def _with_metadata(ranked: list[NodeWithScore], by_id: dict[str, Passage]) -> list[NodeWithScore]:
+    """Return the ranked nodes with the document ID and chunk position the neighbor step reads."""
+    result = []
+    for match in ranked:
+        passage = by_id[match.node.node_id]
+        metadata = {
+            "source_document_id": str(passage.document_id),
+            "chunk_index": passage.chunk_index,
+        }
+        node = TextNode(id_=match.node.node_id, text=passage.text, metadata=metadata)
+        result.append(NodeWithScore(node=node, score=match.get_score()))
+    return result
+
+
+def _within_budget(
+    ranked: list[NodeWithScore], by_id: dict[str, Passage], settings: Settings
+) -> list[NodeWithScore]:
+    """Drop passages under RERANK_MIN_SCORE, then stop at ANSWER_CONTEXT_MAX_CHARS of text.
+
+    The best passage is always kept, so a question never reaches the model with no evidence
+    just because the first passage is long or every score is low.
+    """
+    kept: list[NodeWithScore] = []
+    used = 0
+    for match in ranked:
+        size = len(by_id[match.node.node_id].text)
+        if kept and (match.get_score() < settings.rerank_min_score
+                     or used + size > settings.answer_context_max_chars):
+            break
+        kept.append(match)
+        used += size
+    return kept
 
 
 def _hits_view(matches: list[NodeWithScore]) -> list[dict[str, Any]]:

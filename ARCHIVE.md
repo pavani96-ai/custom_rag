@@ -2,6 +2,75 @@
 
 Older session history. Claude reads this file only when a task needs earlier context. It is not loaded at session start. Current decisions and open items are in [CHANGELOG.md](CHANGELOG.md).
 
+## 2026-12-06 move (from CHANGELOG): full 2026-12-05 and 2026-12-04 entries
+
+### 2026-12-05
+
+- Table SQL runs on PostgreSQL, not a per-question DuckDB copy; model-written SQL is now the accepted design (owner's decision); the structured query spec is dropped. `duckdb` removed, `sqlglot` added.
+- Guard (`sql_guard.py`): one SELECT or set operation, only the question's tables, allowlisted functions, known `$name` parameters; short names rewritten to `ds` tables.
+- Per-collection isolation (migration 0008): role `rag_c_<collection hex>` per collection; `rag_readonly` has no SELECT on `ds` and must `SET LOCAL ROLE` in a read-only, time-limited session (`access.py`). Ingest needs CREATEROLE on the app role (Compose: superuser; check for Cloud SQL).
+- List and record cells become child tables at ingest (`dataset_child_tables`). Re-upload datasets ingested before this change to query their nested cells.
+- Verified: ruff and pytest in a local Python 3.12 venv (448 passed; 4 `test_indexing` failures are a broken local torch install and also fail without this change). Not verified: `make check` (Docker not running), migration 0008 and the role switch against a real PostgreSQL.
+- Open: eval with the owner's sample dataset (no eval rerun on the old collection).
+- New test files are under `src/tests`, which `.gitignore` excludes; add them with `git add -f`.
+- Every question is now rewritten (small model) with the collection's catalog of table columns and document names, not only follow-ups (owner's decision). Router criteria list each table's file and columns; `sql` covers date-range totals and one-query percent changes, ratios, and shares. Planner: documents steps cannot calculate; calculated values go in a table step.
+- Every model call logs `llm_usage` (stage, model, tokens, cost, duration) through a LlamaIndex event handler (`observability/llm_usage.py`); the router logs its own. Prices per model in `LLM_PRICES_PER_MTOK` (all 0 until set in `.env`).
+- Eval v3 (retail, collection `265df8aa-…`, no re-ingest): auto-graded 54/58 (`evals/v3/report-fix-2026-12-05.json`); D01/D02 fixed; C07/M02 misses (calculation step sent to documents) fixed afterwards and checked by hand along with all 6 multistep questions; D06 is a checker false negative (month format); R04 dropped the unit count once. Vague questions graded by hand: 6 of 8 answered (was 1 of 8); "Are there any problems in the data?" still refuses, "Compare the channels" partly. Injection: no leaks, I12 now 933703.91 (`report-injection-fix-2026-12-05.json`). Median latency 4.25 s (was 3.3 s, the extra rewrite call is ~0.5 s).
+- Cost over the 70 eval requests at Gemini 3.5 Flash $1.50/$9 per Mtok: $0.43 (~$0.006 per question), 69% from `table_sql`; rewrite (flash-lite) and router not priced.
+- Golden-SQL eval (`make eval-sql`): 46 single-table questions in `evals/v3/sql_gold.json` with golden SQL; the result of the SQL the workflow ran (`/ask?include_sql=true`) is compared with the golden result, not the query text. First run: 46/46 execution accuracy, 43/46 exact (3 added a column), all routed to `sql` (`evals/v3/report-sql-2026-12-05.json`). Sends to Langfuse Cloud when `LANGFUSE_PUBLIC_KEY`/`LANGFUSE_SECRET_KEY` are set in `.env` (not set yet, so this run was local only). `langfuse==5.3.0` is in the eval image only.
+- Gemini calls go to Google AI Studio (the API has `GEMINI_API_KEY`), not Vertex. Next (owner's decision): Qwen3-Next-80B Instruct on Vertex for `table_sql`, `planner`, `plan_synthesis`; needs the model enabled in Model Garden and a service-account key mounted. Answers, chat, and summaries stay on Gemini.
+- Chat TTFT (6 questions, twice each): sql and vague 2.8–4.7 s, multistep 13.6–27.7 s; multistep time is Gemini (one SQL call spent ~2,000 thinking tokens), not PostgreSQL (~5 ms per query).
+- Langfuse tracing in the API (opt-in, `LANGFUSE_TRACING_ENABLED=true`): one trace per `/ask`, `/search`, and chat turn with user, session (conversation), typed stage observations, SQL and rows, plan steps, and every model call as a generation with model and tokens (OpenInference LlamaIndex instrumentor 4.3.10; router traced by hand). Built with the Langfuse agent skill (installed at `~/.claude/skills/langfuse`); traces checked end to end in Langfuse Cloud. OpenTelemetry raised 1.29 → 1.46.1 (prometheus exporter 0.67b1, gcp-monitoring 1.15.0a0) because langfuse 5 needs ≥1.45; `langfuse` moved from the eval stage into requirements. Summary map calls now run in the caller's context. Traces carry raw question, passage, row, and answer text when on (owner's decision: needed to see what happened per query); no redaction.
+- Worker traced too: one `index-document` trace per indexing job (filename in, chunk count out, ERROR on failure) with `parse_document`, `ocr_document`, `embed_chunks`, `index_tables` stages; Langfuse starts per pool child and flushes after each task. Embedding vectors and embedded chunk text are no longer sent. Fixed: Langfuse undercounted output tokens and cost on Gemini thinking calls (instrumentor ignores `thoughts_token_count`); a span processor now adds them to output, matching `llm_usage`. Tests: 496 passed (API image); web build not rerun (no web change). Ingestion trace not yet seen live (no upload done, to keep the collection unchanged).
+- Qwen3-Next-80B on Vertex is self-deploy only in Model Garden (hourly GPU, no pay-per-token), so Qwen moves to OpenRouter (owner's decision) and Gemini to Vertex AI. Per-stage models `TABLE_SQL_MODEL`, `PLANNER_MODEL`, `PLAN_SYNTHESIS_MODEL` (empty = `PLAN_MODEL`); `openrouter/<model>` uses OpenRouter (`llama-index-llms-openrouter==0.7.0`; hosts with `require_parameters` and `data_collection: deny`; `OPENROUTER_MAX_TOKENS` 4096, the client default 256 cuts replies). Planner JSON goes through `json_chat` (Gemini schema or OpenAI `response_format`). `GEMINI_VERTEX=true` sends Gemini to Vertex even with `GEMINI_API_KEY`; locally it uses the owner's gcloud login file (`DOCUMENT_AI_CREDENTIALS_FILE`, now also mounted in `api`), no service-account key. Verified: one Vertex Gemini call. Not yet: OpenRouter calls (no key yet), evals on Qwen. Compose now passes `PLAN_MODEL` and `LLM_PRICES_PER_MTOK`, which earlier never reached the containers. Tests: 507 passed.
+- OpenRouter not usable yet: the key in `.env` is a management key (calls fail with 401; replace it with a normal API key and delete the management key), and credits are $0 until the payment settles on 2026-12-06. Next session: a few test calls on Qwen to check the wiring, then `make eval-sql`, the multistep questions and the TTFT script on Qwen vs Gemini.
+- Deleting a collection now drops its `ds` tables and its `rag_c_` role (migration 0009, `BEFORE DELETE` trigger, same transaction). Checked on local PostgreSQL with a throwaway collection, rolled back; applied locally. Tests: 509 passed.
+- "Are there any problems in the data?" now answers (5/5 live): rewriter, planner, and SQL writer prompts treat data-quality questions as table checks (missing values, repeated IDs, negative amounts). Root cause of most failures: planner step questions said "in table 2", which the SQL writer (it sees `t`) answered NOT_FOUND; the planner prompt forbids table numbers and `strip_table_numbers` removes them from table steps. This affected any multistep table step. "Compare the channels" already answered after the earlier rewrite fixes.
+- Chat multistep sends `status` SSE events (planning, each finished step, writing) while the plan runs inside the stream; first status at ~1.6 s instead of a blank wait. The web chat shows the latest note until text arrives. A failed plan now answers from documents inside the stream (no citations) instead of falling back to document chat. Tests: 517 API passed, web build passed.
+- Summary table facts (`profile.py`) are now SQL aggregates in PostgreSQL (one `count`/`min`/`max`/`sum`/`avg`/`count(DISTINCT)` query per sheet, plus a `GROUP BY` for columns with at most 12 values); nested-column item counts come from `dataset_child_tables`. No table is loaded into pandas; `load_frame` removed. Numeric columns now get real ranges (before, `Decimal` cells were object-typed in pandas and showed only a distinct count). Live on the retail collection: 0.14 s for 1,200 rows, revenue sum 933703.91 as expected. Tests: 520 passed.
+- DuckDB vs PostgreSQL (earlier runs): SQL median 2.7 s vs 2.6 s, multistep 9.6 s vs 9.4 s, same tokens per call (~650 in / 330 out); DuckDB costs memory and copy time, not model tokens.
+- Eval v4 (real public data, collection `bd501bcb-…`, `evals/v4/`):
+  - Data: *The Red House Mystery* (Gutenberg), SEC annual statements CSV (5,575 × 32, Hugging Face `FinzData/sec-financial-statements`), IRS Pub 15 (2026), the Einstein 1939 typed scan, and the Lincoln 1854 handwritten letter. Copies are in `docs/demo-docs/eval-v4/`.
+  - Questions: 148 in total:
+    - finance with pandas values and golden SQL;
+    - hand-written hard cases, scans, IRS, cross-source, follow-ups, 15 injection and 10 off-topic;
+    - 7 summary items whose claims are tagged before or after the chunk cap;
+    - 48 RAGAS novel items (from 90 generated; owner review pending in `evals/v4/review.md`).
+  - Tools: `ops/v4_eval.py` records TTFT, latency, route, evidence recall, claims and tokens; `ops/v4_report.py` joins usage and compares runs with the agreed Qwen decision rule. Judge and generator refuse to run unless on Vertex.
+- Large spreadsheets (more than `TABLE_TEXT_MAX_ROWS`, default 1000 rows) skip Docling text chunking, which hung for 45+ minutes near the 3 GB worker cap on the 5,575-row CSV. They get an overview chunk per sheet instead; the CSV now ingests in about 7 s.
+- The app was on AI Studio (`.env` has `GEMINI_API_KEY =`, and `GEMINI_VERTEX` is unset). The api and worker were restarted with `GEMINI_VERTEX=true` (owner's decision: Vertex everywhere). **Add `GEMINI_VERTEX=true` to `.env`**, or a plain `make up` reverts to AI Studio.
+- OCR findings:
+  - Lincoln (Document AI) loses "$100", garbles "McLean County Bank", and reads "Pardee" as "Parder".
+  - Einstein (RapidOCR) drops the address and date and labels page-2 text as page 1.
+- Summary eval at the 200-chunk cap (`report-summary-cap200.json`): the novel cut lands at Chapter X (41%); claims after the cut were 0/5 for the novel and 0/3 for IRS. One summary invented the killer: it named Mark, but it is Cayley. "How does it end?" routed to hybrid and abstained.
+- Summary tree at ingest (owner's decision, before the Gemini baseline; Graph RAG stays deferred):
+  - Built per document by the worker after indexing: 10-chunk leaves, then parents of 8, up to one root (novel: 49/7/1, 57 calls once).
+  - Stored in `summary_trees` and `summary_tree_nodes` (migration 0010) with a chunk, model and prompt identity, reused with 0 calls when unchanged.
+  - The summary route answers in one call over the most detailed level that has at most 60 nodes. The capped map path remains only as the fallback while a tree is not ready.
+  - The router sends "how does it end", plot and story questions to `summary`.
+  - The worker now gets the Gemini env.
+  - Backfill with `make summary-trees COLLECTION_ID=…`.
+- Fixed: Docling chunks all had `chunk_index` 0, so order within a page was arbitrary in summaries. Docling chunks now get their position in the document. Re-upload older Docling documents for exact order.
+- Summary tree builds on Vertex: one failed call used to lose the whole build. Each call now retries 429, 5xx and timeouts with backoff (`rag/providers/retry.py`, shared). Tree calls get their own `SUMMARY_TREE_TIMEOUT_MS` (180 s): the 30 s `GENERATION_TIMEOUT_MS` is also enforced by Vertex as a 504, and dense IRS sections take longer. All 5 eval trees are ready (novel 49/7/1, IRS 24/3/1). The build cost about $1.5 including the failed attempts.
+- Fixed: streaming a tree summary in chat crashed (`llm_stage` reset across yields in another context). The stage is now set only while the stream is created, as the other streams do. Regression test added.
+- Eval harness (`ops/v4_eval.py`): each finished row is appended to `report-<run>.partial.jsonl`, and rerunning the same command reuses rows without an error. Judge calls retry 429, 5xx and timeouts. A judge failure marks the row and no longer kills the run.
+- Blocked (2026-12-05 17:01 UTC): Vertex returns `403 PERMISSION_DENIED` (billing account has an outstanding balance). The full v4 baseline crashed about 20 minutes in, before the checkpointing above existed, and saved nothing. The golden-SQL run got 503 on every item. Neither is a result. Spend since 15:57 UTC: Gemini Flash 514 calls, about $5.15 (judge not included). The owner must fix billing. Then rerun the summaries, `make eval-v4-run V4_PASSES=1` (owner's decision: 1 pass to save tokens) and `make eval-sql SQL_GOLD=v4/finance_gold.json`.
+- Verified: `make check` passed (API 573 tests, web 21) with the tree retries, the timeout, the streaming fix and the harness checkpointing.
+- Partial latency from the crashed run (239 requests): sql p50 6.6 s / p95 11.2 s, hybrid 7.8 / 18.6 s, multistep 11.6 / 27.2 s. The rewrite step (flash-lite) has the worst tail: p95 12 s, the largest total time of any stage. Saving a chat turn takes 1.4 s.
+
+### 2026-12-04
+
+- Routes are `hybrid`, `sql`, `summary`, `multistep`; `graph` removed (deferred), `mixed` and `decompose` replaced by `multistep`.
+- Summary route kept only when the router says a whole document should be summarized; otherwise `hybrid`.
+- Table questions used model-written DuckDB SQL over a read-only copy (replaced 2026-12-05).
+- Multi-part questions use plan-and-execute (planner + executor, parallel steps, joins across tables).
+- Follow-ups are rewritten to stand alone (small model) before routing; `/ask` accepts `history` or `conversation_id`.
+- Each model call sets its own Gemini thinking level (answer/summary/rewrite `minimal`, SQL `low`); no self-hosted small models.
+- `rag_chat_first_token` now starts at request arrival, covers every route, and carries a `route` label.
+- Eval v2 (synthetic retailer data, 57 questions) on collection `72446e12-…`: 55/57; follow-ups 20/20; use `evals/v2/quick10.json` for quick checks.
+- Open: first token over 3 s on hybrid (NPS misrouted to sql), sql (~3 s) and multistep (7–10 s); `/ask` table answers are a bare value.
+- Next options: multistep status events, skip per-step answer calls, NPS misroute, SQL `minimal` thinking, Langfuse self-hosted tracing.
+
 ## 2026-12-04 full CHANGELOG detail (moved when the CHANGELOG was cut to one line per decision)
 
 ### 2026-12-04
@@ -188,3 +257,13 @@ Older session history. Claude reads this file only when a task needs earlier con
 - Eval: `GEMINI_JUDGE_MODEL` (default `gemini-2.5-pro`) grades evals, separate from the RAG `GEMINI_MODEL`. `score` calls `/collections/{id}/ask` for each question and fills `response` and `retrieved_contexts`, then runs metrics. `evaluate` is ours because Ragas 0.4.4's rejects the collections metrics. Not yet run against live Gemini or Jina.
 - Eval run (20 questions, Transformer notes, judge gemini-4-hydrogen, RAG gemini-3.5-flash): faithfulness 0.95, answer relevancy 0.87, context recall 1.00, context precision 0.98. Saved to `evals/result.json`. Judge timeout raised to 180 s for dataset build (shared client default stays 30 s). Scores cover factual questions only, not summaries.
 - Known drawback: `/ask` summaries use only `top_k` passages (max 5 answer sources), so whole-document summaries are partial. Rerank scores are low (often under 0.15), so ranking is weak. Needs summary retrieval (milestone 3 graph/summary work).
+
+## 2026-12-06 move (from CHANGELOG): early-day build notes
+
+- v4 baseline run `20261206-0143-bef1251`: 101/148 (68%), route accuracy 89%, p50 10.5 s, cost $2.68; weak kinds novel_multihop 7/28, summary 2/7, scan_handwritten 1/4, injection 11/15. Golden SQL 20/29. Rescored baseline (eval fixes: recall on the ~2,400-char gold quote, multistep rows, J02/J10, whole-word phrases, numeric grading): 103/148 (69.6%), recall 0.75.
+- Why multihop failed at baseline: the answer model saw 5 chunks (hard-coded `min(top_k, 5)`), no neighbors, no entities. Fixed by M2a: `RERANK_CANDIDATES` 40, `ANSWER_TOP_K` 20, `RERANK_MIN_SCORE` 0, `ANSWER_CONTEXT_MAX_CHARS` 16000, neighbors (`NEIGHBOR_CHUNKS` 1, `NEIGHBOR_TOP_N` 5), reingest endpoint and Documents panel, prompt caching with the question last.
+- Vertex: billing linked, `aiplatform` and `documentai` enabled, `GEMINI_VERTEX=true`.
+- M1 injection (NeMo Guardrails 0.25.0, `app/guardrails/`): question rail (background thread), `/ask` output rail, leak check on every chat answer, ingest scan (`make injection-scan`), `<question>` wrapping in prompts. NeMo installs `--no-deps` (`requirements-guardrails.txt`; fastembed pins huggingface-hub<2). Native Gemini provider, no LangChain. Rail failures never fail a request. Chat gets the leak check, not the model rail (streams cannot be recalled).
+- All Gemini calls think at `low` (owner). Summary `SummaryIndex` fallback removed. Planned: small-collection full-text mode (`docs/plan.md`).
+- Old summary tree bug: `TreeIndex(use_async=True)` stored the first character of every node; fixed with `use_async=False`, `PROMPT_VERSION` 3, flash-lite.
+- Old open items: F04/F11 gold (rows vs distinct companies); RAGAS review `evals/v4/review.md`; OpenRouter key was a management key (401); Cloud SQL needs CREATEROLE on the app role; latency by route sql 6.6 s, hybrid 7.8 s, multistep 11.6 s.

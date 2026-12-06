@@ -14,13 +14,14 @@ from typing import Any, Literal
 
 from llama_index.core.llms import LLM
 
+from app.guardrails.untrusted import QUESTION_RULE, user_question
 from app.observability import get_logger
 from app.observability.langfuse_tracing import record_step
 from app.observability.llm_usage import llm_stage
 from app.observability.tracing import timed_stage
 from app.rag.prompts.prompts import INSUFFICIENT_EVIDENCE
 from app.rag.routing.planner import PLACEHOLDER, dependencies
-from app.schema.models import PlanStep, QueryPlan
+from app.schema.models import CitedPassage, PlanStep, QueryPlan
 
 logger = get_logger(__name__)
 
@@ -30,19 +31,24 @@ SYNTHESIS_PROMPT = (
     "Answer the user question using only the step results below. Use only results whose "
     "status is ok. For any step whose status is not_found, failed, or blocked, say plainly "
     "which part could not be answered from the data, and never guess it. When a result lists "
-    "several matching records, mention all of them. Do not include bracketed citation numbers."
+    "several matching records, mention only those that answer the question. Do not include "
+    f"bracketed citation numbers. {QUESTION_RULE}"
     "\n\nUser question: {question}\n\nStep results:\n{results}\n\nAnswer:"
 )
 
 
 @dataclass(frozen=True)
 class StepResult:
-    """The outcome of one step: its status, the answer text, and the value later steps use."""
+    """The outcome of one step: its status, the answer text, and the value later steps use.
+
+    contexts holds the passages a document step retrieved (empty for table steps).
+    """
 
     step: PlanStep
     status: StepStatus
     text: str = ""
     value: Any = None
+    contexts: tuple[CitedPassage, ...] = ()
 
 
 StepRunner = Callable[[PlanStep, dict[str, Any]], StepResult]
@@ -103,7 +109,9 @@ def synthesize_stream(llm: LLM, question: str, results: list[StepResult]) -> Ite
         return iter([INSUFFICIENT_EVIDENCE])
     if len(results) == 1:
         return iter([usable[0].text])
-    prompt = SYNTHESIS_PROMPT.format(question=question, results=_results_text(results))
+    prompt = SYNTHESIS_PROMPT.format(
+        question=user_question(question), results=_results_text(results)
+    )
     return _stream_deltas(llm, prompt)
 
 
@@ -126,7 +134,9 @@ def synthesize(llm: LLM, question: str, results: list[StepResult]) -> str:
         return INSUFFICIENT_EVIDENCE
     if len(results) == 1:
         return usable[0].text
-    prompt = SYNTHESIS_PROMPT.format(question=question, results=_results_text(results))
+    prompt = SYNTHESIS_PROMPT.format(
+        question=user_question(question), results=_results_text(results)
+    )
     with timed_stage("plan_synthesis"), llm_stage("plan_synthesis"):
         return str(llm.complete(prompt).text).strip()
 

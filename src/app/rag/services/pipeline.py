@@ -196,7 +196,8 @@ def _docling_chunks(document_id: str, nodes: list[BaseNode]) -> list[Chunk]:
         page = _first_page(node.metadata)
         index = next_index.get(page, 0)
         headings = _heading_path(node.metadata)
-        chunks.append(Chunk(chunk_id_for(document_id, page, index, text), page, text, headings))
+        chunk_id = chunk_id_for(document_id, page, index, text)
+        chunks.append(Chunk(chunk_id, page, text, headings, position=len(chunks)))
         next_index[page] = index + 1
     return chunks
 

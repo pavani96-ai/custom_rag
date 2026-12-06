@@ -49,7 +49,7 @@ def test_answer_resolves_citation_to_passage(monkeypatch) -> None:
     )
 
     def search(_conn, _collection, body, _embedder, _settings):
-        assert body.top_k == 20
+        assert body.top_k == 40
         return [other, passage, duplicate]
 
     def rerank(session, url, *, json, **kwargs):  # type: ignore[no-untyped-def]
@@ -57,7 +57,7 @@ def test_answer_resolves_citation_to_passage(monkeypatch) -> None:
         assert session.headers["Authorization"] == "Bearer test"
         assert json["documents"] == [other.text, passage.text]
         assert json["model"] == "jina-reranker-v3.5"
-        assert json["top_n"] == 5
+        assert json["top_n"] == 20
         return FakeResponse(
             {
                 "results": [

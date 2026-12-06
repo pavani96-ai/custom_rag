@@ -73,7 +73,10 @@ class SearchIn(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)
 
     query: str = Field(min_length=1, max_length=2000)
-    top_k: int = Field(default=5, ge=1, le=20)
+    top_k: int = Field(default=5, ge=1, le=40)
+    # Set by the router for a question that needs several linked facts: the graph branch then
+    # reads more chunks with its multihop weight. Plain callers leave it off.
+    multihop: bool = False
 
 
 class HistoryMessage(BaseModel):
@@ -109,6 +112,10 @@ class Passage(BaseModel):
     page: int
     text: str
     score: float = Field(description="Relative fusion score (60% vector, 40% BM25).")
+    # Set at ingest when the chunk holds instructions aimed at an AI assistant. Not returned.
+    injection_risk: bool = Field(False, exclude=True)
+    # The chunk's position in its document, used to find its neighbors. Not returned.
+    chunk_index: int | None = Field(None, exclude=True)
 
 
 class GeneratedAnswer(BaseModel):
@@ -172,6 +179,16 @@ class JobOut(BaseModel):
     document_id: UUID
     status: Literal["queued", "running", "succeeded", "failed"]
     error_message: str | None = None
+
+
+class DocumentOut(BaseModel):
+    """One document of a collection with its indexing state, for the documents list."""
+
+    document_id: UUID
+    filename: str
+    status: Literal["queued", "processing", "ready", "failed"]
+    error_message: str | None = None
+    updated_at: datetime
 
 
 class ChatIn(BaseModel):
@@ -285,3 +302,6 @@ class RouteDecision(BaseModel):
     document_number: int | None = None
     confidence: float = Field(default=0.0, ge=0.0, le=1.0)
     reason: str = Field(default="", max_length=300)
+    # True when the answer needs facts linked across the text. Document search then reads more
+    # graph chunks (not a route: the question still uses hybrid search).
+    multihop: bool = False

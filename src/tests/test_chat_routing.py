@@ -16,7 +16,7 @@ from app.utils.chat import ChatStatus
 
 def _table_decision() -> SimpleNamespace:
     """Build a router decision that names one table."""
-    return SimpleNamespace(route="sql", dataset_number=1, reason="test")
+    return SimpleNamespace(route="sql", dataset_number=1, reason="test", multihop=False)
 
 
 def _route_chat(monkeypatch, decision, **patches) -> question_router.RoutedChat | None:
@@ -54,7 +54,7 @@ def test_routed_chat_answer_yields_table_answer(monkeypatch) -> None:
 
 def test_routed_chat_answer_returns_none_for_hybrid_route(monkeypatch) -> None:
     """A hybrid decision leaves the question to the document path."""
-    decision = SimpleNamespace(route="hybrid", dataset_number=None)
+    decision = SimpleNamespace(route="hybrid", dataset_number=None, multihop=False)
     assert _route_chat(monkeypatch, decision) is None
 
 
@@ -75,7 +75,7 @@ def _no_database(monkeypatch) -> None:
 
 def test_routed_chat_answer_streams_progress_then_the_multistep_answer(monkeypatch) -> None:
     """Multistep notes planning, each finished step, and writing, then streams the answer."""
-    decision = SimpleNamespace(route="multistep", dataset_number=None)
+    decision = SimpleNamespace(route="multistep", dataset_number=None, multihop=False)
     plan = _two_step_plan()
     outcomes = {1: "ok", 2: "not_found"}
     seen: list = []
@@ -106,7 +106,7 @@ def test_routed_chat_answer_streams_progress_then_the_multistep_answer(monkeypat
 
 def test_failed_plan_answers_from_the_documents_inside_the_stream(monkeypatch) -> None:
     """When planning fails, the multistep stream answers from document search instead."""
-    decision = SimpleNamespace(route="multistep", dataset_number=None)
+    decision = SimpleNamespace(route="multistep", dataset_number=None, multihop=False)
     _no_database(monkeypatch)
     answer = Answer(answer="From the policy [1].", sources=[], retrieved_contexts=None)
     result = _route_chat(
@@ -139,35 +139,32 @@ def test_status_notes_become_status_events_and_are_not_answer_text() -> None:
 
 
 def test_routed_chat_answer_streams_the_summary(monkeypatch) -> None:
-    """A summary streams its heading, the summary pieces, then the note about left-out chunks."""
-    decision = SimpleNamespace(route="summary", document_number=1)
+    """A summary streams its heading, the summary pieces, then ends."""
+    decision = SimpleNamespace(route="summary", document_number=1, multihop=False)
     document = SimpleNamespace(document_id="doc-1", filename="policy.pdf")
     monkeypatch.setattr(question_router, "document_for", lambda d, docs: document)
     result = _route_chat(
         monkeypatch,
         decision,
-        fetch_summary_texts=lambda settings, ids: (["a", "b"], 3),
+        context_nodes=lambda conn, doc, n: ["part 1", "part 2"],
         _profile_text=lambda *args: "",
-        stream_summary=lambda settings, question, texts, profile: iter(["Returns ", "30 days."]),
+        stream_from_tree=lambda settings, question, nodes, profile: iter(["Returns ", "30 days."]),
     )
     assert result.route == "summary"
-    pieces = list(result.deltas)
-    assert pieces[:3] == ["## policy.pdf\n\n", "Returns ", "30 days."]
-    assert "2 of 3 chunks" in pieces[3]
+    assert list(result.deltas) == ["## policy.pdf\n\n", "Returns ", "30 days."]
 
 
-def test_routed_chat_answer_leaves_failed_summaries_to_document_chat(monkeypatch) -> None:
-    """A summary that fails before streaming leaves the turn to document chat."""
-    decision = SimpleNamespace(route="summary", document_number=1)
+def test_routed_chat_answer_says_a_long_document_is_still_being_prepared(monkeypatch) -> None:
+    """With no ready tree and many chunks, the stream says the summary is not ready."""
+    decision = SimpleNamespace(route="summary", document_number=1, multihop=False)
     document = SimpleNamespace(document_id="doc-1", filename="policy.pdf")
     monkeypatch.setattr(question_router, "document_for", lambda d, docs: document)
-
-    def broken(settings, ids):
-        """Fail like a search outage."""
-        raise RuntimeError("search down")
-
-    result = _route_chat(monkeypatch, decision, fetch_summary_texts=broken)
-    assert result is None
+    result = _route_chat(
+        monkeypatch,
+        decision,
+        _summary_parts=lambda conn, settings, document_id: [],
+    )
+    assert "still being prepared" in "".join(result.deltas)
 
 
 def test_routed_chat_answer_returns_none_when_table_fails(monkeypatch) -> None:
@@ -260,7 +257,9 @@ def test_chat_stream_routes_the_rewritten_follow_up(monkeypatch) -> None:
     asked: list[str] = []
     document_events = Mock(return_value=iter([]))
     monkeypatch.setattr(
-        routes, "routed_chat_answer", lambda conn, emb, cid, question, s: asked.append(question)
+        routes,
+        "routed_chat_answer",
+        lambda conn, emb, cid, question, s, search=None: asked.append(question),
     )
     monkeypatch.setattr(routes, "chat_events", document_events)
     body = SimpleNamespace(query="What is their average rate?", conversation_id=uuid4())

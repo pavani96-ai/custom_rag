@@ -47,11 +47,11 @@ def test_unknown_thinking_level_is_rejected() -> None:
 
 
 def test_call_thinking_levels_default_to_fast_settings() -> None:
-    """Answers, summaries, and rewrites think minimally by default; SQL thinks a little."""
+    """Every Gemini call thinks at the low level by default."""
     settings = Settings()
-    assert settings.answer_thinking_level == "minimal"
-    assert settings.summary_thinking_level == "minimal"
-    assert settings.rewrite_thinking_level == "minimal"
+    assert settings.answer_thinking_level == "low"
+    assert settings.summary_thinking_level == "low"
+    assert settings.rewrite_thinking_level == "low"
     assert settings.table_sql_thinking_level == "low"
 
 
@@ -75,8 +75,9 @@ def test_summary_model_uses_the_summary_level(monkeypatch: pytest.MonkeyPatch) -
         return MockLLM()
 
     monkeypatch.setattr(summary, "build_llm", build)
-    summary.build_summary_engine(Settings(summary_thinking_level="medium"), ["text"])
-    assert calls == [{"thinking_level": "medium"}]
+    settings = Settings(summary_thinking_level="medium", SUMMARY_ANSWER_TIMEOUT_MS=90_000)
+    summary.answer_from_tree(settings, "q", ["text"])
+    assert calls == [{"thinking_level": "medium", "timeout_ms": 90_000}]
 
 
 def test_rewrite_model_uses_the_rewrite_level(monkeypatch: pytest.MonkeyPatch) -> None:

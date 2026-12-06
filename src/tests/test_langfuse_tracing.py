@@ -3,7 +3,6 @@
 Spans go to an in-memory exporter on an isolated tracer provider; nothing leaves the process.
 """
 
-import contextvars
 import json
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -31,7 +30,6 @@ from app.observability.langfuse_tracing import (
     start_request_trace,
 )
 from app.observability.tracing import timed_stage
-from app.rag.routing import summary
 from app.utils.chat import sse_frame
 from app.workers import tasks
 
@@ -141,16 +139,6 @@ def test_parse_frame_reads_event_and_json() -> None:
     assert parse_frame("event: delta\ndata: not json\n\n") == ("delta", {})
 
 
-def test_summary_map_calls_run_in_the_callers_context(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Map calls on worker threads see the caller's context, so their spans nest in the trace."""
-    marker: contextvars.ContextVar[str] = contextvars.ContextVar("marker", default="lost")
-    monkeypatch.setattr(summary, "build_llm", lambda *args, **kwargs: None)
-    monkeypatch.setattr(summary, "_extract_batch", lambda llm, batch: marker.get())
-    marker.set("kept")
-    settings = Settings(summary_map_batch=1, summary_map_workers=2)
-    assert summary.extract_notes(settings, ["a", "b", "c"]) == ["kept", "kept", "kept"]
-
-
 def test_model_calls_are_named_after_their_stage() -> None:
     """Instrumentor model calls take the llm_stage name; other spans keep theirs."""
     spans = InMemorySpanExporter()
@@ -199,8 +187,11 @@ def test_thinking_tokens_count_as_output_on_model_calls() -> None:
 
 
 def _fake_worker(monkeypatch: pytest.MonkeyPatch, index: Any) -> list[str]:
-    """Stub the task's clients and storage; record job outcomes."""
+    """Stub the task's clients and storage; record job outcomes and queued tree builds."""
     outcomes: list[str] = []
+    monkeypatch.setattr(
+        tasks, "_queue_summary_tree", lambda doc, col: outcomes.append(f"tree:{doc}")
+    )
 
     @contextmanager
     def clients(settings: Settings) -> Iterator[tuple[Mock, Mock]]:
@@ -239,7 +230,7 @@ def test_worker_job_is_one_trace_with_its_stages(
     assert (_json(root, INPUT), _json(root, OUTPUT)) == ({"filename": "notes.pdf"}, {"chunks": 3})
     assert _json(root, "langfuse.trace.metadata.document_id") == "d1"
     assert parse.parent is not None and parse.parent.span_id == root.context.span_id
-    assert outcomes == ["completed"]
+    assert outcomes == ["completed", "tree:d1"]
 
 
 def test_a_failed_worker_job_marks_the_trace_error(

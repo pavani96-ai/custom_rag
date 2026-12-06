@@ -1,14 +1,13 @@
-"""Tests for the summary route: chunk loading, the SummaryIndex pipeline, and per-document routing.
+"""Tests for the summary route: chunk loading, the single-call answer, and per-document routing.
 
-The LLM is LlamaIndex's MockLLM and the chunk index is a fake client. No provider or OpenSearch
+The chunk index is a fake client. No provider or OpenSearch
 calls are made.
 """
 
-from types import SimpleNamespace
 from typing import Any
 from uuid import uuid4
 
-from llama_index.core.llms import MockLLM
+import pytest
 
 from app.api import question_router
 from app.config.settings import get_settings
@@ -84,61 +83,6 @@ def test_fetch_summary_texts_skips_opensearch_without_documents(monkeypatch: Any
     assert summary.fetch_summary_texts(get_settings(), []) == ([], 0)
 
 
-def test_summary_engine_keeps_every_chunk_node(monkeypatch: Any) -> None:
-    """SummaryIndex keeps one node per chunk, so tree_summarize sees the whole set."""
-    monkeypatch.setattr(summary, "build_llm", lambda settings, **kwargs: MockLLM())
-    engine = summary.build_summary_engine(get_settings(), TEXTS)
-    assert len(engine.retriever.retrieve("Summarize the reports")) == len(TEXTS)
-
-
-class FakeLLM:
-    """Records every extraction prompt and returns a note that names the batch."""
-
-    def __init__(self) -> None:
-        self.prompts: list[str] = []
-
-    def complete(self, prompt: str) -> Any:
-        """Return an object with a text field, as LlamaIndex LLMs do."""
-        self.prompts.append(prompt)
-        return SimpleNamespace(text=f"note {len(self.prompts)}")
-
-
-def test_map_step_runs_one_call_per_batch_in_order(monkeypatch: Any) -> None:
-    """Five chunks in batches of two make three extraction calls, and the notes keep their order."""
-    llm = FakeLLM()
-    monkeypatch.setattr(summary, "build_llm", lambda settings, **kwargs: llm)
-    texts = ["c1", "c2", "c3", "c4", "c5"]
-    settings = get_settings().model_copy(update={"summary_map_batch": 2, "summary_map_workers": 1})
-    notes = summary.extract_notes(settings, texts)
-    assert notes == ["note 1", "note 2", "note 3"]
-    assert len(llm.prompts) == 3
-    assert llm.prompts[0].endswith("c1\n\nc2")
-    assert llm.prompts[2].endswith("c5")
-
-
-def test_small_document_skips_the_map_step(monkeypatch: Any) -> None:
-    """A document that fits one batch is summarized directly, with no extraction calls."""
-    llm = FakeLLM()
-    monkeypatch.setattr(summary, "build_llm", lambda settings, **kwargs: llm)
-    assert summary.notes_for(get_settings(), TEXTS) == TEXTS
-    assert llm.prompts == []
-
-
-def test_summary_template_carries_the_instructions() -> None:
-    """The final prompt starts with the summary instructions and keeps the question and context."""
-    template = summary._summary_template().template
-    assert template.startswith(summary.SUMMARY_INSTRUCTIONS)
-    assert "{query_str}" in template and "{context_str}" in template
-
-
-def test_answer_summary_returns_text(monkeypatch: Any) -> None:
-    """The summary answer is the tree_summarize text, with no provider call beyond the LLM."""
-    monkeypatch.setattr(summary, "build_llm", lambda settings, **kwargs: MockLLM(max_tokens=20))
-    answer = summary.answer_summary(get_settings(), "Summarize the reports", TEXTS)
-    assert isinstance(answer, str)
-    assert answer
-
-
 def call_router(
     monkeypatch: Any,
     decision: RouteDecision,
@@ -160,7 +104,8 @@ def call_router(
     monkeypatch.setattr(question_router, "classify_question", lambda *args: decision)
     monkeypatch.setattr(question_router, "ready_documents", lambda conn, cid: DOCUMENTS)
     monkeypatch.setattr(question_router, "fetch_summary_texts", fetch)
-    monkeypatch.setattr(question_router, "answer_summary", summarize)
+    monkeypatch.setattr(question_router, "context_nodes", lambda conn, doc, n: [])
+    monkeypatch.setattr(question_router, "answer_from_tree", summarize)
     monkeypatch.setattr(question_router, "profile_document", lambda *args: PROFILE)
     monkeypatch.setattr(
         question_router,
@@ -209,17 +154,22 @@ def test_summary_without_a_named_document_asks_for_one(monkeypatch: Any) -> None
     assert "report.pdf" in answer.answer
 
 
-def test_truncated_summary_says_it_is_partial(monkeypatch: Any) -> None:
-    """When the document has more chunks than were loaded, the answer says so."""
+def test_long_document_without_a_tree_says_the_summary_is_being_prepared(
+    monkeypatch: Any,
+) -> None:
+    """No tree and too many chunks to answer directly: say so, never a partial summary."""
+
+    def unused(settings: Any, question: str, texts: Any, profile: str = "") -> str:
+        raise AssertionError("no summary call without a tree")
+
     answer = call_router(
         monkeypatch,
         RouteDecision(route="summary", document_number=1),
         TEXTS,
-        lambda settings, question, texts, profile="": "partial summary",
+        unused,
         total=224,
     )
-    assert answer.answer.startswith("## policy.pdf\n\npartial summary")
-    assert "covers 3 of 224 chunks of policy.pdf" in answer.answer
+    assert "summary of policy.pdf is still being prepared" in answer.answer
 
 
 def test_summary_failure_falls_back_to_documents(monkeypatch: Any) -> None:
@@ -234,16 +184,6 @@ def test_summary_failure_falls_back_to_documents(monkeypatch: Any) -> None:
     assert answer.answer == "docs"
 
 
-def test_summary_without_chunks_falls_back_to_documents(monkeypatch: Any) -> None:
-    """A document with no loaded chunks is answered from the documents, not the summary."""
-
-    def unused(settings: Any, question: str, texts: Any, profile: str = "") -> str:
-        raise AssertionError("summary must not run without chunks")
-
-    answer = call_router(monkeypatch, RouteDecision(route="summary", document_number=1), [], unused)
-    assert answer.answer == "docs"
-
-
 def test_other_routes_do_not_use_the_summary_pipeline(monkeypatch: Any) -> None:
     """Only the summary route loads chunks for tree_summarize."""
 
@@ -255,23 +195,11 @@ def test_other_routes_do_not_use_the_summary_pipeline(monkeypatch: Any) -> None:
         assert answer.answer == "docs"
 
 
-def test_profile_is_added_to_the_summary_question(monkeypatch: Any) -> None:
-    """The exact table facts reach the summary engine as part of the question."""
-    sent: list[str] = []
-
-    class Engine:
-        """Records the question the summary engine receives."""
-
-        def query(self, question: str) -> str:
-            """Return a fixed answer and keep the question."""
-            sent.append(question)
-            return "done"
-
-    monkeypatch.setattr(summary, "notes_for", lambda settings, texts: texts)
-    monkeypatch.setattr(summary, "build_summary_engine", lambda settings, texts: Engine())
-    answer = summary.answer_summary(get_settings(), "Summarize", TEXTS, profile=PROFILE)
-    assert answer == "done"
-    assert sent == [f"Summarize\n\n{PROFILE}"]
+def test_profile_is_added_to_the_summary_question() -> None:
+    """The exact table facts go into the question the single summary call receives."""
+    prompt = summary._tree_prompt("Summarize", ["part"], PROFILE)
+    assert f"<question>Summarize\n\n{PROFILE}</question>" in prompt
+    assert "Part 1:\npart" in prompt
 
 
 def test_summary_without_profile_keeps_the_question(monkeypatch: Any) -> None:
@@ -302,7 +230,8 @@ def test_profile_failure_still_gives_the_summary(monkeypatch: Any) -> None:
     )
     monkeypatch.setattr(question_router, "ready_documents", lambda conn, cid: DOCUMENTS)
     monkeypatch.setattr(question_router, "fetch_summary_texts", lambda s, ids: (TEXTS, 3))
-    monkeypatch.setattr(question_router, "answer_summary", summarize)
+    monkeypatch.setattr(question_router, "context_nodes", lambda conn, doc, n: [])
+    monkeypatch.setattr(question_router, "answer_from_tree", summarize)
     answer = question_router.answer_routed(
         conn=None,  # type: ignore[arg-type]
         embedder=None,  # type: ignore[arg-type]
@@ -315,29 +244,23 @@ def test_profile_failure_still_gives_the_summary(monkeypatch: Any) -> None:
     assert fetched_profile == [""]
 
 
-def test_stream_summary_streams_the_final_call(monkeypatch: Any) -> None:
-    """The streaming engine's pieces are returned as they come, with the profile in the query."""
-    from llama_index.core.base.response.schema import StreamingResponse
-
-    built: list[bool] = []
-    sent: list[str] = []
-
-    class Engine:
-        """Returns a streaming response for the question."""
-
-        def query(self, question: str) -> StreamingResponse:
-            """Keep the question and stream two pieces."""
-            sent.append(question)
-            return StreamingResponse(response_gen=iter(["Returns ", "30 days."]))
-
-    def build(settings: Any, texts: list[str], streaming: bool = False) -> Engine:
-        """Record whether streaming was asked for."""
-        built.append(streaming)
-        return Engine()
-
-    monkeypatch.setattr(summary, "notes_for", lambda settings, texts: texts)
-    monkeypatch.setattr(summary, "build_summary_engine", build)
-    pieces = summary.stream_summary(get_settings(), "Summarize", TEXTS, profile=PROFILE)
-    assert list(pieces) == ["Returns ", "30 days."]
-    assert built == [True]
-    assert sent == [f"Summarize\n\n{PROFILE}"]
+def test_summary_uses_global_search_when_the_document_has_communities(monkeypatch: Any) -> None:
+    """With GRAPH_GLOBAL_SEARCH on and communities stored, global search answers, not the tree."""
+    monkeypatch.setenv("GRAPH_GLOBAL_SEARCH", "true")
+    get_settings.cache_clear()
+    monkeypatch.setattr(question_router, "load_communities", lambda settings, doc: ["c1", "c2"])
+    monkeypatch.setattr(
+        question_router,
+        "answer_global",
+        lambda settings, question, reports, profile="": f"global over {len(reports)}",
+    )
+    try:
+        answer = call_router(
+            monkeypatch,
+            RouteDecision(route="summary", document_number=2),
+            TEXTS,
+            lambda *args, **kwargs: pytest.fail("the tree must not answer"),
+        )
+    finally:
+        get_settings.cache_clear()
+    assert answer.answer == "## report.pdf\n\nglobal over 2"

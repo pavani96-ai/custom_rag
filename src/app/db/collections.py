@@ -5,7 +5,7 @@ from uuid import UUID
 import psycopg
 from psycopg.types.json import Jsonb
 
-from app.schema.models import CollectionIn, DocumentSummary
+from app.schema.models import CollectionIn, DocumentOut, DocumentSummary
 
 
 def insert_collection(conn: psycopg.Connection, workspace_id: UUID, body: CollectionIn) -> dict:
@@ -102,6 +102,24 @@ def ready_documents(conn: psycopg.Connection, collection_id: UUID) -> list[Docum
         )
         rows = cur.fetchall()
     return [DocumentSummary(document_id=str(row[0]), filename=row[1]) for row in rows]
+
+
+def list_documents(conn: psycopg.Connection, collection_id: UUID) -> list[DocumentOut]:
+    """Return every document of the collection with its status, newest change first."""
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT id, filename, status, error_message, updated_at FROM documents "
+            "WHERE collection_id = %s ORDER BY updated_at DESC, id",
+            (collection_id,),
+        )
+        rows = cur.fetchall()
+    return [
+        DocumentOut(
+            document_id=row[0], filename=row[1], status=row[2], error_message=row[3],
+            updated_at=row[4],
+        )
+        for row in rows
+    ]
 
 
 def ready_document_ids(conn: psycopg.Connection, collection_id: UUID) -> list[str]:

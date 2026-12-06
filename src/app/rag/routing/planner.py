@@ -11,6 +11,7 @@ from llama_index.core import PromptTemplate
 from pydantic import ValidationError
 
 from app.config.settings import Settings
+from app.guardrails.untrusted import QUESTION_RULE, user_question
 from app.observability import get_logger
 from app.observability.llm_usage import llm_stage
 from app.observability.tracing import timed_stage
@@ -53,7 +54,8 @@ PLAN_PROMPT = (
     "a step that only calculates from earlier results. Never write a table number or file "
     "name in a step question; table_number already says which table it uses. A "
     "question with one part is one step.\n\n"
-    "Tables:\n{tables}\n\nDocuments:\n{documents}\n\nUser question: {question}\n"
+    f"{QUESTION_RULE}\n\nTables:\n{{tables}}\n\nDocuments:\n{{documents}}\n\n"
+    "User question: {question}\n"
 )
 
 
@@ -84,7 +86,7 @@ def plan_question(
         max_steps=str(settings.plan_max_steps),
         tables=_table_lines(datasets),
         documents=_document_lines(documents),
-        question=question,
+        question=user_question(question),
     )
     with timed_stage("plan"), llm_stage("planner"):
         reply = json_chat(llm, prompt, QueryPlan)

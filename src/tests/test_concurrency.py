@@ -1,4 +1,4 @@
-"""Tests for the steps that now run at the same time: search branches and summary tree levels.
+"""Tests for the steps that now run at the same time: the search branches.
 
 The branches are fakes that wait on a shared barrier. If the code ran them one after another,
 the first branch would wait alone and the barrier would time out. No provider calls are made.
@@ -8,12 +8,10 @@ import threading
 from typing import Any
 
 import pytest
-from llama_index.core.llms import MockLLM
 from llama_index.core.schema import NodeWithScore, TextNode
 
 from app.config.settings import get_settings
 from app.rag.retrieval import retrieval
-from app.rag.routing import summary
 
 
 def node(node_id: str, score: float) -> NodeWithScore:
@@ -68,24 +66,3 @@ def test_search_branch_error_is_raised(monkeypatch: pytest.MonkeyPatch) -> None:
             query="q",
             settings=get_settings(),
         )
-
-
-def test_summary_tree_runs_levels_concurrently(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The tree_summarize engine is built with use_async, so each level's calls run at once."""
-    monkeypatch.setattr(summary, "build_llm", lambda settings, **kwargs: MockLLM())
-    engine = summary.build_summary_engine(get_settings(), ["one", "two"])
-    assert engine._response_synthesizer._use_async is True  # type: ignore[attr-defined]
-
-
-def test_async_summary_still_answers(monkeypatch: pytest.MonkeyPatch) -> None:
-    """With use_async on, the summary still returns text from a worker thread."""
-    monkeypatch.setattr(summary, "build_llm", lambda settings, **kwargs: MockLLM(max_tokens=10))
-    result: list[str] = []
-    worker = threading.Thread(
-        target=lambda: result.append(
-            summary.answer_summary(get_settings(), "Summarize", ["a", "b", "c"])
-        )
-    )
-    worker.start()
-    worker.join(timeout=30)
-    assert result and result[0]

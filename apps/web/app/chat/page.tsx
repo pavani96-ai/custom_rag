@@ -12,10 +12,14 @@ import {
   type ChatMessage,
   type CitedPassage,
   type ConversationSummary,
+  type DocumentView,
   getConversation,
   listConversations,
+  listDocuments,
   originalUrl,
+  reingestDocument,
 } from "../../lib/api";
+import { anyInProgress, canReingest, statusLabel } from "../../lib/documents";
 import { answerLines, splitCitations } from "../../lib/citations";
 import { streamChat, withMessage } from "../../lib/chat-stream";
 
@@ -105,6 +109,68 @@ function SourcePanel({
         Open page {passage.page} of the original
       </a>
     </aside>
+  );
+}
+
+/** Lists the collection's documents with their status and a button to index each one again. */
+function DocumentsPanel({ base, collectionId }: { base: string; collectionId: string }) {
+  const [documents, setDocuments] = useState<DocumentView[]>([]);
+  const [message, setMessage] = useState<string | null>(null);
+
+  /** Reload the list; a failed read shows a message instead of breaking the page. */
+  async function refresh(): Promise<void> {
+    try {
+      setDocuments(await listDocuments(base, collectionId));
+      setMessage(null);
+    } catch (caught) {
+      setMessage(caught instanceof Error ? caught.message : "Documents could not load.");
+    }
+  }
+
+  useEffect(() => {
+    void refresh();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [base, collectionId]);
+
+  useEffect(() => {
+    if (!anyInProgress(documents)) {
+      return undefined;
+    }
+    const timer = setTimeout(() => void refresh(), 3000);
+    return () => clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [documents]);
+
+  /** Queue one document again, then refresh so its status shows as queued. */
+  async function reingest(documentId: string): Promise<void> {
+    try {
+      await reingestDocument(base, collectionId, documentId);
+      setMessage(null);
+    } catch (caught) {
+      setMessage(caught instanceof Error ? caught.message : "Reingest could not start.");
+    }
+    await refresh();
+  }
+
+  return (
+    <section aria-label="Documents">
+      <h2>Documents</h2>
+      {message ? <p role="alert">{message}</p> : null}
+      <ul>
+        {documents.map((item) => (
+          <li key={item.document_id}>
+            {item.filename}: {statusLabel(item)}{" "}
+            <button
+              type="button"
+              disabled={!canReingest(item)}
+              onClick={() => void reingest(item.document_id)}
+            >
+              Reingest
+            </button>
+          </li>
+        ))}
+      </ul>
+    </section>
   );
 }
 
@@ -258,6 +324,7 @@ export default function ChatPage() {
             </li>
           ))}
         </ul>
+        <DocumentsPanel base={base} collectionId={collectionId} />
       </nav>
 
       <section className="chat-main">

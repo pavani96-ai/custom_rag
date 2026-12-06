@@ -43,6 +43,7 @@ def call_router(
     table: Any = None,
     documents: Any = None,
     client: Any = "configured",
+    include_contexts: bool = False,
 ) -> Answer:
     """Call answer_routed with the decision and each pipeline replaced by a fake."""
     monkeypatch.setattr(question_router, "list_datasets", lambda conn, cid: datasets or DATASETS)
@@ -70,7 +71,7 @@ def call_router(
         embedder=None,  # type: ignore[arg-type]
         collection_id=uuid4(),
         body=SearchIn(query="Total revenue?"),
-        include_contexts=False,
+        include_contexts=include_contexts,
         settings=get_settings(),
     )
 
@@ -252,6 +253,27 @@ def test_document_step_without_evidence_is_not_found(monkeypatch: Any) -> None:
     assert [result.status for result in results] == ["not_found"]
 
 
+def test_multistep_returns_each_document_step_passage_once(monkeypatch: Any) -> None:
+    """With include_contexts, retrieved passages of document steps are returned, deduplicated."""
+    shared = cited_answer("Found [1]")
+    plan = QueryPlan(
+        steps=[
+            PlanStep(id=1, question="Who?", source="documents"),
+            PlanStep(id=2, question="Where?", source="documents"),
+        ]
+    )
+    monkeypatch.setattr(question_router, "plan_question", lambda *args: plan)
+    monkeypatch.setattr(question_router, "synthesize", lambda llm, question, results: "final")
+    documents = shared.model_copy(update={"retrieved_contexts": shared.sources})
+    answer = call_router(
+        monkeypatch,
+        RouteDecision(route="multistep"),
+        documents=lambda conn, emb, cid, body, include, settings: documents,
+        include_contexts=True,
+    )
+    assert answer.retrieved_contexts == shared.sources
+
+
 def test_failed_plan_falls_back_to_documents(monkeypatch: Any) -> None:
     """If planning fails, the question is answered from the documents."""
 
@@ -382,3 +404,15 @@ def test_joined_table_step_loads_every_table(monkeypatch) -> None:
     result = question_router._table_step(Mock(), Mock(), uuid4(), step, {}, datasets)
     assert result.status == "ok"
     assert seen["tables"] == [("orders", "d_1"), ("inventory", "d_2")]
+
+
+def test_ask_passes_the_routers_multihop_flag_to_document_search(monkeypatch: Any) -> None:
+    """A hybrid decision with multihop reaches document search with body.multihop set."""
+    seen: dict[str, Any] = {}
+
+    def documents(conn, embedder, collection_id, body, include_contexts, settings):
+        seen["multihop"] = body.multihop
+        return document_answer("from the documents")
+
+    call_router(monkeypatch, RouteDecision(route="hybrid", multihop=True), documents=documents)
+    assert seen == {"multihop": True}

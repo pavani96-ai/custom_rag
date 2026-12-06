@@ -73,13 +73,22 @@ def queue_one(
 
 
 def retry_one(
-    conn: psycopg.Connection, settings: Settings, collection_id: UUID, document_id: UUID
+    conn: psycopg.Connection,
+    settings: Settings,
+    collection_id: UUID,
+    document_id: UUID,
+    reingest: bool = False,
 ) -> IngestOut:
-    """Queue a failed or empty document again. 404 if unknown, 409 if it cannot be retried."""
+    """Queue a document for indexing again. 404 if unknown, 409 if it cannot be queued.
+
+    A retry accepts a failed document, or a ready one with no searchable chunks. A reingest
+    (reingest=True) also accepts any ready document, to index it again with the current
+    chunking, scan, and models. A document that is queued or running is always refused.
+    """
     candidate = find_retry_candidate(conn, collection_id, document_id)
     if candidate is None:
         raise HTTPException(status_code=404, detail="Unknown document.")
-    if not _is_retryable(candidate, settings):
+    if not (reingest and candidate.status == "ready") and not _is_retryable(candidate, settings):
         detail = "Only failed or empty documents can be retried."
         raise HTTPException(status_code=409, detail=detail)
     result = _requeue_or_conflict(conn, collection_id, candidate)

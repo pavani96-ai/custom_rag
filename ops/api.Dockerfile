@@ -9,8 +9,10 @@ WORKDIR /app
 # the CUDA wheels out of the image; the requirements install then finds torch already present.
 RUN pip install --extra-index-url https://download.pytorch.org/whl/cpu \
     torch==2.14.1+cpu torchvision==0.29.1+cpu
-COPY requirements.txt ./
+COPY requirements.txt requirements-guardrails.txt ./
 RUN pip install -r requirements.txt
+# NeMo Guardrails without its fastembed dependency, which conflicts with Docling's Hugging Face stack.
+RUN pip install --no-deps -r requirements-guardrails.txt
 COPY app ./app
 RUN useradd --create-home --uid 10001 app \
     && mkdir -p /home/app/.cache/huggingface \
@@ -30,5 +32,6 @@ RUN ruff check app tests && pytest -q -p no:cacheprovider
 # Offline evaluation tooling is kept out of the API and worker image.
 FROM runtime AS eval
 USER root
-RUN pip install ragas==0.4.4
+# rapidfuzz: RAGAS testset generation (entity overlap between chunks).
+RUN pip install ragas==0.4.4 rapidfuzz==3.14.7
 USER app

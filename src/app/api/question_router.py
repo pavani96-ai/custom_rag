@@ -23,10 +23,14 @@ from app.api.answer_pipeline import (
 )
 from app.config.settings import Settings
 from app.db.collections import ready_documents
+from app.db.summary_trees import context_nodes
+from app.guardrails.untrusted import QUESTION_RULE, user_question
 from app.observability import get_logger
 from app.observability.llm_usage import llm_stage
 from app.observability.metrics import record_query_route
 from app.observability.tracing import timed_stage
+from app.rag.graph.communities import load_communities
+from app.rag.graph.global_search import answer_global, stream_global
 from app.rag.prompts.prompts import INSUFFICIENT_EVIDENCE
 from app.rag.providers.embedder import Embedder
 from app.rag.providers.llm import build_plan_llm
@@ -52,7 +56,11 @@ from app.rag.routing.executor import (
 )
 from app.rag.routing.planner import plan_question
 from app.rag.routing.rewriter import catalog_text
-from app.rag.routing.summary import answer_summary, fetch_summary_texts, stream_summary
+from app.rag.routing.summary import (
+    answer_from_tree,
+    fetch_summary_texts,
+    stream_from_tree,
+)
 from app.rag.structured.profile import profile_document
 from app.rag.structured.query import (
     NOT_FOUND_MARKER,
@@ -62,6 +70,7 @@ from app.rag.structured.query import (
 )
 from app.schema.models import (
     Answer,
+    CitedPassage,
     DatasetSummary,
     DocumentSummary,
     PlanStep,
@@ -77,13 +86,13 @@ ROUTING_FAILED = "Routing failed, so the question uses document search."
 NOT_CONFIGURED = "The decision model is not configured, so the question uses document search."
 NO_READY_DOCUMENTS = "There are no ready documents to summarize."
 NAME_A_DOCUMENT = "Summaries cover one document at a time. Name the document to summarize:"
-TRUNCATED_NOTE = (
-    "\n\nNote: this summary covers {loaded} of {total} chunks of {filename}, "
-    "so it may leave out parts of the document."
+SUMMARY_PREPARING = (
+    "The summary of {filename} is still being prepared. Ask again in a few minutes."
 )
 EXTRACT_VALUE_PROMPT = (
     "From the answer below, give only the {output}, with no other words. If the answer does "
-    f"not give it, reply {NOT_FOUND_MARKER}.\n\nQuestion: {{question}}\n\nAnswer: {{answer}}"
+    f"not give it, reply {NOT_FOUND_MARKER}. {QUESTION_RULE}\n\nQuestion: {{question}}\n\n"
+    "Answer: {answer}"
 )
 COLUMN_SLUG = re.compile(r"[^a-z0-9]+")
 # Progress notes the chat shows while a multistep answer is prepared.
@@ -115,11 +124,13 @@ def routed_chat_answer(
     collection_id: UUID,
     query: str,
     settings: Settings,
+    search: SearchIn | None = None,
 ) -> RoutedChat | None:
     """Return a routed answer with its route, or None for the document chat path.
 
     Returns None for the hybrid route, and when a table or summary fails, so the caller uses
-    its document path. For summary and table answers every database read happens before this
+    its document path; search.multihop is then set from the router so that path can read more
+    graph chunks. For summary and table answers every database read happens before this
     returns. Multistep plans and runs its steps while the response streams, on its own
     connection, sending ChatStatus notes as it goes; a failed plan answers from the documents
     inside that stream. Multistep answers have no passage citations in chat.
@@ -127,7 +138,9 @@ def routed_chat_answer(
     datasets = list_datasets(conn, collection_id)
     documents = ready_documents(conn, collection_id)
     decision = _decide(settings, query, datasets, documents)
-    body = SearchIn(query=query)
+    body = SearchIn(query=query, multihop=decision.multihop)
+    if search is not None:
+        search.multihop = decision.multihop
     if _uses_multistep(decision):
         deltas = _stream_multistep(embedder, collection_id, body, datasets, documents, settings)
         return RoutedChat("multistep", deltas)
@@ -167,8 +180,10 @@ def answer_routed(
     documents = ready_documents(conn, collection_id)
     decision = _decide(settings, body.query, datasets, documents)
     record_query_route(decision.route)
+    body = body.model_copy(update={"multihop": decision.multihop})
     answer = _routed_answer(
-        conn, embedder, collection_id, body, decision, datasets, documents, settings
+        conn, embedder, collection_id, body, decision, datasets, documents, settings,
+        include_contexts,
     )
     if answer is not None:
         return answer.model_copy(update={"route": decision.route})
@@ -224,11 +239,12 @@ def _routed_answer(
     datasets: list[DatasetSummary],
     documents: list[DocumentSummary],
     settings: Settings,
+    include_contexts: bool = False,
 ) -> Answer | None:
     """Answer with the decision's pipeline, or return None when that pipeline does not apply."""
     if _uses_multistep(decision):
         return _answer_multistep(
-            conn, embedder, collection_id, body, datasets, documents, settings
+            conn, embedder, collection_id, body, datasets, documents, settings, include_contexts
         )
     if decision.route == "sql":
         return _answer_table(conn, settings, collection_id, body.query, decision, datasets)
@@ -267,20 +283,19 @@ def _answer_summary(
     document = document_for(decision, documents)
     if document is None:
         return Answer(answer=_document_prompt(documents), sources=[], retrieved_contexts=None)
+    reports = _community_reports(settings, document.document_id)
+    parts = reports or _summary_parts(conn, settings, document.document_id)
+    if not parts:
+        text = SUMMARY_PREPARING.format(filename=document.filename)
+        return Answer(answer=text, sources=[], retrieved_contexts=None)
     try:
-        texts, total = fetch_summary_texts(settings, [document.document_id])
-        if not texts:
-            return None
         profile = _profile_text(settings, conn, collection_id, document.document_id)
-        text = answer_summary(settings, question, texts, profile=profile)
+        answer = answer_global if reports else answer_from_tree
+        text = answer(settings, question, parts, profile=profile)
     except Exception:
         logger.exception("summary_answer_failed")
         return None
-    if total > len(texts):
-        note = TRUNCATED_NOTE.format(loaded=len(texts), total=total, filename=document.filename)
-        text += note
-    titled = f"## {document.filename}\n\n{text}"
-    return Answer(answer=titled, sources=[], retrieved_contexts=None)
+    return Answer(answer=f"## {document.filename}\n\n{text}", sources=[], retrieved_contexts=None)
 
 
 def _stream_summary(
@@ -291,23 +306,44 @@ def _stream_summary(
     documents: list[DocumentSummary],
     question: str,
 ) -> Iterator[str] | None:
-    """Stream the summary of the named document: heading, summary text, then any cap note."""
+    """Stream the summary of the named document: heading, then the summary text."""
     document = document_for(decision, documents)
     if document is None:
         return iter([_document_prompt(documents)])
+    reports = _community_reports(settings, document.document_id)
+    parts = reports or _summary_parts(conn, settings, document.document_id)
+    if not parts:
+        return iter([SUMMARY_PREPARING.format(filename=document.filename)])
+    profile = _profile_text(settings, conn, collection_id, document.document_id)
+    stream = stream_global if reports else stream_from_tree
+    deltas = stream(settings, question, parts, profile=profile)
+    return _framed(f"## {document.filename}\n\n", deltas, "")
+
+
+def _community_reports(settings: Settings, document_id: str) -> list[str]:
+    """Return the document's graph community summaries for global search ([] when the feature
+    is off, the document has none, or Neo4j fails: the tree then answers)."""
+    if not settings.graph_global_search:
+        return []
     try:
-        texts, total = fetch_summary_texts(settings, [document.document_id])
-        if not texts:
-            return None
-        profile = _profile_text(settings, conn, collection_id, document.document_id)
-        deltas = stream_summary(settings, question, texts, profile=profile)
+        return load_communities(settings, document_id)
     except Exception:
-        logger.exception("summary_answer_failed")
-        return None
-    note = ""
-    if total > len(texts):
-        note = TRUNCATED_NOTE.format(loaded=len(texts), total=total, filename=document.filename)
-    return _framed(f"## {document.filename}\n\n", deltas, note)
+        logger.exception("graph_communities_failed", document_id=document_id)
+        return []
+
+
+def _summary_parts(conn: psycopg.Connection, settings: Settings, document_id: str) -> list[str]:
+    """Return what the summary answers from: the stored tree's nodes, else a short document's
+    chunks. [] when the document is long and its tree is not ready (or the read fails)."""
+    try:
+        nodes = context_nodes(conn, document_id, settings.summary_context_nodes)
+        if nodes:
+            return nodes
+        texts, total = fetch_summary_texts(settings, [document_id])
+    except Exception:
+        logger.exception("summary_parts_failed")
+        return []
+    return texts if total <= settings.summary_context_nodes else []
 
 
 def _framed(head: str, deltas: Iterator[str], tail: str) -> Iterator[str]:
@@ -370,14 +406,16 @@ def _answer_multistep(
     datasets: list[DatasetSummary],
     documents: list[DocumentSummary],
     settings: Settings,
+    include_contexts: bool = False,
 ) -> Answer:
     """Plan the sub-questions, run them, and write one answer from the checked results.
 
-    If planning fails, the question uses document search.
+    If planning fails, the question uses document search. With include_contexts, the passages
+    the document steps retrieved are returned in retrieved_contexts (for evals).
     """
     results = _run_multistep(conn, embedder, collection_id, body, datasets, documents, settings)
     if results is None:
-        return answer_documents(conn, embedder, collection_id, body, False, settings)
+        return answer_documents(conn, embedder, collection_id, body, include_contexts, settings)
     text = synthesize(
         build_plan_llm(
             settings, settings.plan_synthesis_thinking_level, settings.plan_synthesis_model
@@ -385,7 +423,20 @@ def _answer_multistep(
         body.query,
         results,
     )
-    return Answer(answer=text, sources=[], retrieved_contexts=None)
+    contexts = _step_contexts(results) if include_contexts else None
+    return Answer(answer=text, sources=[], retrieved_contexts=contexts)
+
+
+def _step_contexts(results: list[StepResult]) -> list[CitedPassage]:
+    """Return the passages the steps retrieved, each chunk once, in step order."""
+    seen: set[UUID] = set()
+    contexts: list[CitedPassage] = []
+    for result in results:
+        for cited in result.contexts:
+            if cited.passage.chunk_id not in seen:
+                seen.add(cited.passage.chunk_id)
+                contexts.append(cited)
+    return contexts
 
 
 def _stream_multistep(
@@ -588,17 +639,20 @@ def _document_step(
     values = {name: value_text(value) for name, value in inputs.items()}
     question = fill_question(step.question, values)
     step_body = body.model_copy(update={"query": question})
-    answer = answer_documents(conn, embedder, collection_id, step_body, False, settings)
+    answer = answer_documents(conn, embedder, collection_id, step_body, True, settings)
+    contexts = tuple(answer.retrieved_contexts or ())
     if not answer.sources or INSUFFICIENT_EVIDENCE in answer.answer:
-        return StepResult(step=step, status="not_found")
-    return StepResult(step=step, status="ok", text=answer.answer, value=answer.answer)
+        return StepResult(step=step, status="not_found", contexts=contexts)
+    return StepResult(
+        step=step, status="ok", text=answer.answer, value=answer.answer, contexts=contexts
+    )
 
 
 def _with_extracted_value(settings: Settings, result: StepResult) -> StepResult:
     """Cut a document answer down to the short value a later step needs."""
     prompt = EXTRACT_VALUE_PROMPT.format(
         output=result.step.output or "answer",
-        question=result.step.question,
+        question=user_question(result.step.question),
         answer=result.text,
     )
     with timed_stage("plan_extract"), llm_stage("value_extract"):
@@ -618,7 +672,7 @@ def answer_documents(
     settings: Settings,
 ) -> Answer:
     """Answer from the document passages: search, rerank, then a cited answer."""
-    candidates = body.model_copy(update={"top_k": 20})
+    candidates = body.model_copy(update={"top_k": settings.rerank_candidates})
     passages = search_passages(conn, collection_id, candidates, embedder, settings)
     if not passages:
         return Answer(
@@ -626,7 +680,7 @@ def answer_documents(
             sources=[],
             retrieved_contexts=[] if include_contexts else None,
         )
-    sources = rerank_sources(passages, body.query, min(body.top_k, 5), settings)
+    sources = rerank_sources(passages, body.query, settings.answer_top_k, settings)
     with timed_stage("generation"):
         generated = generate_answer(conn, collection_id, body.query, sources, settings)
     return answer_from_generated(generated, sources, include_contexts)

@@ -7,6 +7,7 @@ from dataclasses import dataclass
 
 from llama_index.llms.google_genai import GoogleGenAI
 
+from app.guardrails.untrusted import model_text
 from app.observability.llm_usage import llm_stage
 from app.rag.providers.llm import make_messages
 from app.schema.models import CitedPassage
@@ -36,16 +37,19 @@ def build_contents(
 ) -> str:
     """Serialize the question, summary of older turns, recent turns, and passages as JSON.
 
-    Everything is data inside the JSON, so stored text cannot act as instructions.
+    Everything is data inside the JSON, so stored text cannot act as instructions. The parts
+    that stay the same from turn to turn come first and the question last, so Gemini's prompt
+    cache can reuse the shared prefix.
     """
     return json.dumps(
         {
             "conversation_summary": summary,
             "history": history,
-            "question": question,
             "passages": [
-                {"source_id": source.source_id, "text": source.passage.text} for source in sources
+                {"source_id": source.source_id, "text": model_text(source.passage)}
+                for source in sources
             ],
+            "question": question,
         }
     )
 

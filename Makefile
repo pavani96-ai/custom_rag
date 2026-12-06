@@ -14,7 +14,7 @@ EVAL_DATASET ?= eval-dataset.json
 EVAL_REPORT ?= eval-report.json
 export EVAL_DATASET EVAL_REPORT
 
-.PHONY: env up down prune-old migrate logs document-status demo-ingest demo-search demo-ask eval-build eval-dataset eval-run eval-sql check metrics metrics-targets metrics-raw
+.PHONY: env up down prune-old migrate logs document-status demo-ingest demo-search demo-ask eval-build eval-dataset eval-run eval-sql eval-v4-novel eval-v4-run eval-v4-compare summary-trees graph injection-scan check metrics metrics-targets metrics-raw
 
 # Create .env from the template once, then edit the placeholder values.
 env:
@@ -79,6 +79,23 @@ eval-sql: eval-build
 		"/evals/$(SQL_GOLD)" "/evals/$$EVAL_REPORT" --collection-id "$$COLLECTION_ID" \
 		--run-name "$(shell date -u +%F) $(shell git rev-parse --short HEAD)"
 
+# Queue summary tree builds for a collection's ready documents (documents indexed before trees
+# existed). The worker builds them; progress is in the summary_trees table and worker logs.
+summary-trees:
+	@test -n "$$COLLECTION_ID" || (echo "Set COLLECTION_ID"; exit 1)
+	$(COMPOSE) exec -T api python - "$$COLLECTION_ID" < ops/backfill_summary_trees.py
+
+# Build the knowledge graph for documents already indexed (about one small-model call per chunk).
+# Optional DOCUMENT_IDS="id1 id2" limits it to those documents.
+graph:
+	@test -n "$$COLLECTION_ID" || (echo "Set COLLECTION_ID"; exit 1)
+	$(COMPOSE) exec -T api python - "$$COLLECTION_ID" $$DOCUMENT_IDS < ops/backfill_graph.py
+
+# Scan chunks indexed earlier for instructions aimed at an AI assistant and mark them in place.
+injection-scan:
+	@test -n "$$COLLECTION_ID" || (echo "Set COLLECTION_ID"; exit 1)
+	$(COMPOSE) exec -T api python - "$$COLLECTION_ID" < ops/backfill_injection_scan.py
+
 # Print where to look at metrics. Prometheus and Grafana run in `make up`.
 metrics:
 	@echo "Prometheus: http://127.0.0.1:9090   (targets: http://127.0.0.1:9090/targets)"
@@ -100,3 +117,30 @@ metrics-raw:
 check:
 	docker build -f ops/api.Dockerfile --target test -t rag-api-test src
 	docker build --target build -t rag-web-build apps/web
+
+# Eval v4 (novel + finance + scans). Model calls go to Vertex AI only.
+V4_SIZE ?= 90
+eval-v4-novel: eval-build
+	GEMINI_VERTEX=true $(COMPOSE) run --rm --no-deps --entrypoint python eval /app/v4_build_novel.py \
+		/evals/v4/data/red_house_mystery.txt /evals/v4/novel_candidates.json \
+		/evals/v4/review.md --size $(V4_SIZE) $(V4_ARGS)
+
+# Full v4 run: chat (TTFT) and /ask for every question, V4_PASSES times, judge on Vertex,
+# then token usage joined from the API logs. Compare two reports with eval-v4-compare.
+V4_RUN ?= $(shell date -u +%Y%m%d-%H%M)-$(shell git rev-parse --short HEAD)
+V4_PASSES ?= 2
+eval-v4-run: eval-build
+	@test -n "$$COLLECTION_ID" || (echo "Set COLLECTION_ID"; exit 1)
+	@date -u +%Y-%m-%dT%H:%M:%SZ > evals/v4/.run-start
+	GEMINI_VERTEX=true $(COMPOSE) run --rm --no-deps -e EVAL_GIT_SHA=$(shell git rev-parse --short HEAD) \
+		--entrypoint python eval /app/v4_eval.py /evals/v4/questions.json \
+		/evals/v4/report-$(V4_RUN).json --collection-id "$$COLLECTION_ID" \
+		--run-name $(V4_RUN) --passes $(V4_PASSES) $(V4_ARGS)
+	$(COMPOSE) logs api --no-log-prefix --since $$(cat evals/v4/.run-start) \
+		> evals/v4/api-logs-$(V4_RUN).jsonl
+	$(COMPOSE) run --rm --no-deps --entrypoint python eval /app/v4_report.py usage \
+		/evals/v4/report-$(V4_RUN).json /evals/v4/api-logs-$(V4_RUN).jsonl $(V4_PRICES)
+
+eval-v4-compare: eval-build
+	$(COMPOSE) run --rm --no-deps --entrypoint python eval /app/v4_report.py compare \
+		/evals/v4/$(BASE) /evals/v4/$(NEW)

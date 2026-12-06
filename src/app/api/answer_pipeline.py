@@ -32,6 +32,9 @@ from app.db.conversations import (
     save_turn,
 )
 from app.exception_handling.exceptions import EmbeddingError, RerankError
+from app.guardrails.leaks import has_leak
+from app.guardrails.refusals import ANSWER_REFUSAL
+from app.guardrails.untrusted import drop_excluded, model_text
 from app.observability import get_logger
 from app.observability.llm_usage import llm_stage
 from app.observability.metrics import (
@@ -106,6 +109,12 @@ INVALID_CITED_ANSWER = "Gemini returned an invalid cited answer."
 SEARCH_UNAVAILABLE = "Search service unavailable."
 
 
+def _log_provider_failure(stage: str, exc: BaseException) -> None:
+    """Log which stage failed and the underlying provider error behind a 503."""
+    cause = exc.__cause__ or exc
+    logger.error("provider_failed", stage=stage, error=f"{type(cause).__name__}: {cause}"[:500])
+
+
 def search_passages(
     conn: psycopg.Connection,
     collection_id: UUID,
@@ -120,9 +129,11 @@ def search_passages(
     try:
         return _run_search(str(collection_id), document_ids, body, embedder, settings)
     except EmbeddingError as exc:
+        _log_provider_failure("search_embed", exc)
         record_provider_error("jina", exc.__cause__ or exc)
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except OpenSearchException as exc:
+        _log_provider_failure("search_opensearch", exc)
         raise HTTPException(status_code=503, detail=SEARCH_UNAVAILABLE) from exc
 
 
@@ -133,8 +144,8 @@ def search_reranked(
     embedder: Embedder,
     settings: Settings,
 ) -> list[Passage]:
-    """Return the top body.top_k passages: 20 fused candidates, reranked against the question."""
-    candidates = body.model_copy(update={"top_k": 20})
+    """Return the top body.top_k passages: fused candidates, reranked against the question."""
+    candidates = body.model_copy(update={"top_k": settings.rerank_candidates})
     passages = search_passages(conn, collection_id, candidates, embedder, settings)
     ranked = rerank_sources(passages, body.query, body.top_k, settings)
     return [source.passage for source in ranked]
@@ -155,9 +166,16 @@ def _run_search(
             embed_model=JinaLlamaEmbedding(embedder, embedder, settings.embed_batch_size),
         )
         matches = fused_search(
-            index, client, collection_id, document_ids, body.top_k, body.query, settings
+            index,
+            client,
+            collection_id,
+            document_ids,
+            body.top_k,
+            body.query,
+            settings,
+            multihop=body.multihop,
         )
-    return [to_passage(match) for match in matches]
+    return drop_excluded([to_passage(match) for match in matches], settings)
 
 
 def rerank_sources(
@@ -170,6 +188,7 @@ def rerank_sources(
     try:
         ranked = rerank_passages(passages, query, top_n, settings)
     except RerankError as exc:
+        _log_provider_failure("rerank", exc)
         record_provider_error("jina", exc.__cause__ or exc)
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     logger.info(
@@ -221,19 +240,25 @@ def _call_structured_llm(
                 },
             )
     except (errors.APIError, GoogleAuthError, RequestError) as exc:
+        _log_provider_failure("answer_generation", exc)
         record_provider_error("gemini", exc)
         raise HTTPException(status_code=503, detail=GENERATION_UNAVAILABLE) from exc
     return response
 
 
 def _question_payload(question: str, sources: list[CitedPassage]) -> str:
-    """Serialize the question and numbered passages as the model's user message."""
+    """Serialize the numbered passages, then the question, as the model's user message.
+
+    The question goes last: passages that repeat between questions then form a shared prefix
+    that Gemini's prompt cache can reuse.
+    """
     return json.dumps(
         {
-            "question": question,
             "passages": [
-                {"source_id": source.source_id, "text": source.passage.text} for source in sources
+                {"source_id": source.source_id, "text": model_text(source.passage)}
+                for source in sources
             ],
+            "question": question,
         }
     )
 
@@ -299,12 +324,17 @@ def retrieve_for_question(
     collection_id: UUID,
     query: str,
     settings: Settings,
+    multihop: bool = False,
 ) -> list[CitedPassage]:
     """Return the reranked passages that may support an answer. Empty when nothing matched."""
     passages = search_passages(
-        conn, collection_id, SearchIn(query=query, top_k=20), embedder, settings
+        conn,
+        collection_id,
+        SearchIn(query=query, top_k=settings.rerank_candidates, multihop=multihop),
+        embedder,
+        settings,
     )
-    return rerank_sources(passages, query, 5, settings)
+    return rerank_sources(passages, query, settings.answer_top_k, settings)
 
 
 def answer_deltas(
@@ -427,6 +457,8 @@ def _finish_turn(
         return
     answer = strip_citation_markers(raw_answer)
     citations = [passage.model_dump(mode="json") for passage in cited_passages(sources, ids)]
+    if has_leak(answer):
+        answer, citations = ANSWER_REFUSAL, []
     try:
         with timed_stage("persist_turn"):
             message_id = persist_turn(settings, conversation_id, question, answer, citations)
@@ -525,6 +557,7 @@ def chat_events(
     *,
     turn: ChatTurn | None = None,
     search_query: str | None = None,
+    multihop: bool = False,
     clock: StageClock | None = None,
 ) -> Iterator[str]:
     """Prepare one chat turn (conversation, history, retrieval, model) and return its events.
@@ -532,12 +565,15 @@ def chat_events(
     turn is the already opened turn, if any. search_query is the question passages are
     searched for (a rewritten follow-up); the model still sees the user's own words. clock is
     the request's clock, started when the request arrived; without one a new clock starts here.
+    multihop (from the router) makes the graph branch read more chunks.
     """
     clock = clock or StageClock()
     turn = turn or open_chat_turn(conn, body, collection_id, workspace_id, settings, user_id)
     record_query_route("chat")
     query = search_query or body.query
-    sources = retrieve_for_question(conn, embedder, collection_id, query, settings)
+    sources = retrieve_for_question(
+        conn, embedder, collection_id, query, settings, multihop
+    )
     clock.mark("retrieval")
     question = _with_standalone(body.query, query)
     return turn_events(

@@ -27,6 +27,7 @@ from app.rag.structured.sql_query import run_select
 from app.rag.structured.table_schema import TableSet, table_set
 from app.utils.eval_checks import value_present
 from app.utils.sql_result_match import compare_results
+from app.utils.v4_eval import fact_present
 
 AskFunction = Callable[[str], dict[str, Any]]
 
@@ -77,11 +78,32 @@ def evaluate(output: dict[str, Any], expected: dict[str, Any]) -> list[dict[str,
     else:
         result = compare_results(expected["rows"], output["rows"])
         match, exact, detail = result.match, result.exact, result.detail
+    if not match and answer_has_gold_numbers(output, expected):
+        match, detail = True, "multistep: every gold number is in the final answer"
     return [
         _score("execution_accuracy", match, detail),
         _score("exact_result", exact, detail),
         _score("route_is_sql", route_is_sql, f"route {output.get('route')}"),
     ]
+
+
+def answer_has_gold_numbers(output: dict[str, Any], expected: dict[str, Any]) -> bool:
+    """True when a multistep answer states every number of the golden result.
+
+    A multistep plan answers in several queries, so the last query holds only one part of the
+    golden rows. Its final answer is checked instead: each numeric golden cell must appear in it
+    (text cells such as tickers are skipped, since the answer may name the company instead).
+    """
+    if output.get("route") != "multistep":
+        return False
+    numbers = [
+        cell
+        for row in expected["rows"]
+        for cell in row
+        if isinstance(cell, (int, float)) and not isinstance(cell, bool)
+    ]
+    answer = str(output.get("answer", ""))
+    return bool(numbers) and all(fact_present(str(number), answer) for number in numbers)
 
 
 def dataset_item(item: dict[str, Any], gold: dict[str, Any]) -> dict[str, Any]:

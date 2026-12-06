@@ -35,7 +35,11 @@ class FakeClient:
         whole_document: float | None = 1.0,
         error: Exception | None = None,
         document: str | None = None,
+        multihop: float | None = None,
+        needs_table: float | None = None,
     ) -> None:
+        self.multihop = multihop
+        self.needs_table = needs_table
         self.query_type = query_type
         self.dataset = dataset
         self.document = document
@@ -61,6 +65,10 @@ class FakeClient:
             )
         if self.whole_document is not None:
             answers["whole_document"] = SimpleNamespace(type="noul", noul=self.whole_document)
+        if self.multihop is not None:
+            answers["multihop"] = SimpleNamespace(type="noul", noul=self.multihop)
+        if self.needs_table is not None:
+            answers["needs_table"] = SimpleNamespace(type="noul", noul=self.needs_table)
         return SimpleNamespace(model=model, answers=answers)
 
 
@@ -192,6 +200,7 @@ def test_route_decision_has_no_query_text() -> None:
         "document_number",
         "confidence",
         "reason",
+        "multihop",
     }
 
 
@@ -301,3 +310,30 @@ def test_document_only_collection_lists_no_tables() -> None:
     classify_question(client, "jev-latest", "What is ReLU?", [], DOCUMENTS)
     criteria = client.calls[0]["questions"]["query_type"]["criteria"]
     assert "Tables here" not in str(criteria)
+
+
+def test_multistep_without_a_table_becomes_hybrid_with_multihop() -> None:
+    """A document-only multistep question uses hybrid search with the graph turned up."""
+    client = FakeClient(query_type="multistep", multihop=0.9, needs_table=0.1)
+    decision = classify_question(client, "m", "Who found it and where were they later?", DATASETS)
+    assert (decision.route, decision.multihop) == ("hybrid", True)
+
+
+def test_multistep_that_needs_a_table_keeps_the_planner() -> None:
+    """A question that needs a table stays multistep (planner and executor)."""
+    client = FakeClient(query_type="multistep", multihop=0.9, needs_table=0.9)
+    decision = classify_question(client, "m", "Top revenue and the plot?", DATASETS)
+    assert (decision.route, decision.multihop) == ("multistep", True)
+
+
+def test_missing_multihop_answers_keep_the_route_and_leave_the_graph_off() -> None:
+    """With no multihop or table answer, nothing changes."""
+    decision = classify_question(FakeClient(query_type="multistep"), "m", "A and B?", DATASETS)
+    assert (decision.route, decision.multihop) == ("multistep", False)
+
+
+def test_hybrid_multihop_question_is_flagged() -> None:
+    """A hybrid question that links facts across the text carries the multihop flag."""
+    client = FakeClient(query_type="hybrid", multihop=0.8)
+    assert classify_question(client, "m", "Link A to B?", DATASETS).multihop is True
+    assert classify_question(FakeClient(multihop=0.2), "m", "Why?", DATASETS).multihop is False

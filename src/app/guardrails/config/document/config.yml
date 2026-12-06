@@ -1,0 +1,9 @@
+models:
+  - type: main
+    engine: llamaindex
+    model: guard
+
+rails:
+  input:
+    flows:
+      - self check input

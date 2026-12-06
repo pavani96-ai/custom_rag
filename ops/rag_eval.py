@@ -56,6 +56,7 @@ from app.rag.services.pipeline import (
     normalize,
 )
 from app.utils.eval_checks import check_answer, summarize_checks
+from app.utils.v4_eval import judge_backend
 
 # Judge calls write whole questions from long PDF pages, so they need more than the API's 30 s.
 JUDGE_TIMEOUT_MS = 180_000
@@ -72,22 +73,44 @@ RAGAS_KINDS = {"document", "summary", "multistep", "follow_up", "vague"}
 def get_gemini_client(
     settings: Settings, timeout_ms: int | None = None
 ) -> genai.Client:
-    """Build the judge client: the Gemini API key when set, else Vertex AI for a project."""
+    """Build the judge client with the app's rule: Vertex AI when GEMINI_VERTEX is true or no
+    API key is set, else the Gemini API key."""
     options = types.HttpOptions(
         api_version="v1", timeout=timeout_ms or settings.generation_timeout_ms
     )
-    if key := settings.gemini_api_key.get_secret_value().strip():
+    if judge_backend(settings) == "api_key":
+        key = settings.gemini_api_key.get_secret_value().strip()
         return genai.Client(api_key=key, http_options=options)
     if settings.google_cloud_project:
-        return genai.Client(
-            vertexai=True,
-            project=settings.google_cloud_project,
-            location=settings.google_cloud_location,
-            http_options=options,
-        )
+        return vertex_client(settings, options)
     raise ValueError(
-        "Set GEMINI_API_KEY in .env or configure Vertex AI for the eval judge."
+        "Set GOOGLE_CLOUD_PROJECT (Vertex AI) or GEMINI_API_KEY in .env for the eval judge."
     )
+
+
+def vertex_client(settings: Settings, options: types.HttpOptions) -> genai.Client:
+    """Build a Gemini client on Vertex AI in the configured project and location."""
+    return genai.Client(
+        vertexai=True,
+        project=settings.google_cloud_project,
+        location=settings.google_cloud_location,
+        http_options=options,
+    )
+
+
+def get_vertex_judge_client(settings: Settings, timeout_ms: int | None = None) -> genai.Client:
+    """Build the judge client on Vertex AI only; refuse to run on a Gemini API key."""
+    if not settings.google_cloud_project:
+        raise ValueError("Set GOOGLE_CLOUD_PROJECT: the v4 eval runs its judge on Vertex AI only.")
+    options = types.HttpOptions(
+        api_version="v1", timeout=timeout_ms or settings.generation_timeout_ms
+    )
+    print(
+        f"judge backend: vertex (project {settings.google_cloud_project}, "
+        f"location {settings.google_cloud_location})",
+        file=sys.stderr,
+    )
+    return vertex_client(settings, options)
 
 
 def is_transient(error: Exception) -> bool:

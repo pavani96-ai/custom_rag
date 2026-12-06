@@ -219,7 +219,7 @@ def test_document_chat_searches_the_rewritten_question(monkeypatch) -> None:
     monkeypatch.setattr(
         answer_pipeline,
         "retrieve_for_question",
-        lambda conn, emb, cid, query, settings: searched.append(query) or [],
+        lambda conn, emb, cid, query, settings, multihop=False: searched.append(query) or [],
     )
     monkeypatch.setattr(answer_pipeline, "collection_prompt_settings", lambda conn, cid: {})
     monkeypatch.setattr(

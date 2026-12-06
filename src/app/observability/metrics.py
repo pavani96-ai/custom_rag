@@ -218,7 +218,10 @@ def record_llm_usage(
 
 
 def llm_cost_usd(
-    input_tokens: int, output_tokens: int, input_price_per_mtok: float, output_price_per_mtok: float
+    input_tokens: float,
+    output_tokens: float,
+    input_price_per_mtok: float,
+    output_price_per_mtok: float,
 ) -> float:
     """Return the cost of one call from prices per million tokens. Zero prices give zero cost."""
     return (

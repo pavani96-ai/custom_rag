@@ -168,3 +168,21 @@ def test_a_gold_query_without_the_expected_values_is_rejected(
     right = QueryResult(columns=["product"], rows=[("Keyboard",)], truncated=False)
     monkeypatch.setattr(sql_gold_eval, "run_select", lambda *args: right)
     assert sql_gold_eval._run_gold(Mock(), Mock(), tables, GOLD_ITEM)["rows"] == [["Keyboard"]]
+
+
+def test_multistep_is_graded_on_the_numbers_in_its_final_answer() -> None:
+    """A multistep answer matches when its final answer states every golden number."""
+    expected = {"rows": [["AAPL", 391035000000], ["MSFT", 245122000000]]}
+    output = {
+        "route": "multistep",
+        "rows": [[245122000000]],
+        "answer": "Apple earned $391.0 billion and Microsoft $245.1 billion.",
+    }
+    scores = {s["name"]: s["value"] for s in sql_gold_eval.evaluate(output, expected)}
+    assert scores["execution_accuracy"] is True
+    assert scores["exact_result"] is False
+    missing = {**output, "answer": "Apple earned $391.0 billion."}
+    scores = {s["name"]: s["value"] for s in sql_gold_eval.evaluate(missing, expected)}
+    assert scores["execution_accuracy"] is False
+    single = {**output, "route": "sql"}
+    assert sql_gold_eval.answer_has_gold_numbers(single, expected) is False

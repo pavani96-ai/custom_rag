@@ -10,6 +10,7 @@ from opensearchpy import OpenSearch
 
 from app.config.settings import Settings
 from app.db.jobs import record_failure, record_success, set_status
+from app.guardrails.scan import InjectionScanner
 from app.observability import get_logger
 from app.observability.langfuse_tracing import record_step
 from app.observability.tracing import timed_stage
@@ -24,8 +25,10 @@ from app.rag.services.pipeline import (
     is_docling_suffix,
 )
 from app.rag.storage.document_storage import ObjectStorage
-from app.rag.storage.vectorstore import build_vector_store, count_chunks
+from app.rag.storage.vectorstore import build_vector_store, count_chunks, delete_document_chunks
 from app.rag.structured.ingest import index_tables
+from app.rag.structured.overview import sheet_overview
+from app.rag.structured.parse import Sheet, is_tabular_suffix, parse_tabular
 
 logger = get_logger(__name__)
 
@@ -77,6 +80,7 @@ def _run_steps(
         if not chunks:
             _record_no_text(conn, job, pages)
             return 0
+        _clear_old_chunks(search, job, settings)
         _write_chunks(embedder, search, chunks, job, settings)
         _index_tables(conn, data, job, settings)
     except Exception:
@@ -131,13 +135,36 @@ def _load_chunks(
     suffix = PurePosixPath(storage_key).suffix
     with timed_stage("parse_document"):
         record_step(input={"file_type": suffix, "bytes": len(data)})
-        if is_docling_suffix(suffix):
+        large = _large_sheets(data, suffix, settings)
+        if large:
+            overviews = [sheet_overview(sheet) for sheet in large]
+            pages, chunks = len(large), build_chunks(document_id, overviews, settings)
+            logger.info("index_large_table_overview", document_id=document_id, sheets=pages)
+        elif is_docling_suffix(suffix):
             pages, chunks = build_docling_chunks(document_id, data, suffix, settings)
         else:
             text_pages = extract_pages(data, suffix)
             pages, chunks = len(text_pages), build_chunks(document_id, text_pages, settings)
         record_step(output={"pages": pages, "chunks": len(chunks)})
     return pages, chunks
+
+
+def _large_sheets(data: bytes, suffix: str, settings: Settings) -> list[Sheet] | None:
+    """Return a spreadsheet's sheets when it has more rows than Docling can chunk quickly.
+
+    Returns None for other files, small spreadsheets, and files the table parser rejects (those
+    keep the Docling path, and the table import reports its own error).
+    """
+    if not is_tabular_suffix(suffix):
+        return None
+    try:
+        sheets = parse_tabular(
+            data, suffix, settings.max_dataset_rows, settings.max_dataset_columns
+        )
+    except ValueError:
+        return None
+    total = sum(len(sheet.rows) for sheet in sheets)
+    return sheets if total > settings.table_text_max_rows else None
 
 
 def _ocr_enabled(storage_key: str, settings: Settings) -> bool:
@@ -157,6 +184,13 @@ def _ocr_chunks(data: bytes, document_id: str, settings: Settings) -> tuple[int,
     return len(pages), chunks
 
 
+def _clear_old_chunks(search: OpenSearch, job: IndexJob, settings: Settings) -> None:
+    """Remove the document's chunks from an earlier run, so a reingest leaves no stale ones."""
+    with timed_stage("clear_old_chunks"):
+        deleted = delete_document_chunks(search, job.document_id, settings)
+        record_step(output={"deleted": deleted})
+
+
 def _write_chunks(
     embedder: Embedder,
     search: OpenSearch,
@@ -171,6 +205,8 @@ def _write_chunks(
         vector_store=build_vector_store(search, embedder.dimension, settings)
     )
     nodes = [_chunk_node(chunk, job) for chunk in chunks]
+    with timed_stage("scan_chunks"):
+        nodes = list(InjectionScanner(settings)(nodes))
     with timed_stage("embed_chunks"):
         record_step(input={"chunks": len(nodes)})
         VectorStoreIndex(

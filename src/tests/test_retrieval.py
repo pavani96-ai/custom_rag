@@ -6,6 +6,7 @@ from unittest.mock import Mock
 from uuid import UUID, uuid4
 
 import pytest
+from fastapi import HTTPException
 from llama_index.core.schema import TextNode
 from llama_index.core.vector_stores.utils import node_to_metadata_dict
 
@@ -13,6 +14,7 @@ from app.api import answer_pipeline, auth
 from app.api import routes as retrieval
 from app.api.main import app
 from app.config.settings import get_settings
+from app.exception_handling.exceptions import RerankError
 from app.schema.models import CitedPassage, Passage
 
 
@@ -112,8 +114,8 @@ def fake_rerank(passages, query, top_n, settings):  # type: ignore[no-untyped-de
     ]
 
 
-def test_search_reranks_twenty_candidates_to_top_k(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The search fetches 20 candidates, then keeps the top_k that the reranker orders first."""
+def test_search_reranks_forty_candidates_to_top_k(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The search fetches 40 candidates, then keeps the top_k that the reranker orders first."""
     fetched: list[int] = []
     reranked: list[int] = []
     candidates = [passage_at(n) for n in range(20)]
@@ -135,7 +137,7 @@ def test_search_reranks_twenty_candidates_to_top_k(monkeypatch: pytest.MonkeyPat
     result = answer_pipeline.search_reranked(
         Mock(), uuid4(), retrieval.SearchIn(query="question", top_k=3), Mock(), get_settings()
     )
-    assert fetched == [20]
+    assert fetched == [40]
     assert reranked == [3]
     expected = [candidates[19], candidates[18], candidates[17]]
     assert [p.chunk_id for p in result] == [p.chunk_id for p in expected]
@@ -160,3 +162,37 @@ def passage_at(n: int) -> Passage:
         text=f"passage {n}",
         score=float(n),
     )
+
+
+
+def test_chat_retrieval_request_accepts_rerank_candidates(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Chat builds a fresh request with RERANK_CANDIDATES; the model must accept that count."""
+    fetched: list[int] = []
+
+    def fake_search(conn: Any, cid: Any, body: Any, embedder: Any, settings: Any) -> list:
+        fetched.append(body.top_k)
+        return []
+
+    monkeypatch.setattr(answer_pipeline, "search_passages", fake_search)
+    monkeypatch.setattr(answer_pipeline, "rerank_sources", lambda *args: [])
+    settings = get_settings()
+    answer_pipeline.retrieve_for_question(Mock(), Mock(), uuid4(), "question", settings)
+    assert fetched == [settings.rerank_candidates]
+
+
+def test_rerank_failure_logs_the_provider_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A 503 from reranking is logged with its stage and the provider's own error."""
+    logged: list[tuple[str, dict[str, Any]]] = []
+    monkeypatch.setattr(
+        answer_pipeline.logger, "error", lambda event, **kw: logged.append((event, kw))
+    )
+
+    def failing(*args: Any) -> list:
+        raise RerankError("rerank failed") from RuntimeError("429 rate limit")
+
+    monkeypatch.setattr(answer_pipeline, "rerank_passages", failing)
+    with pytest.raises(HTTPException):
+        answer_pipeline.rerank_sources([passage_at(1)], "q", 3, get_settings())
+    assert logged[0][0] == "provider_failed"
+    assert logged[0][1]["stage"] == "rerank"
+    assert "429 rate limit" in logged[0][1]["error"]

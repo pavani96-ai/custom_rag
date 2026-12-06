@@ -95,3 +95,80 @@ def _texts_from_hits(result: dict, settings: Settings) -> tuple[list[str], int]:
     field = settings.opensearch_text_field
     texts = [hit["_source"][field] for hit in hits if field in hit.get("_source", {})]
     return texts, total
+
+
+# Page size when reading every chunk of one document (summary tree build).
+ALL_CHUNKS_PAGE = 500
+
+
+def load_all_chunks(
+    client: OpenSearch, document_id: str, settings: Settings
+) -> list[tuple[str, str]]:
+    """Return every (chunk_id, text) of one document in document order, with no cap.
+
+    Pages with search_after; the chunk ID breaks ties, so the order is stable. [] if no index.
+    """
+    sort = [*_document_order(), {"metadata.chunk_id.keyword": {"order": "asc"}}]
+    body: dict = {
+        "size": ALL_CHUNKS_PAGE,
+        "_source": [settings.opensearch_text_field, "metadata.chunk_id"],
+        "query": {"term": {"metadata.source_document_id.keyword": document_id}},
+        "sort": sort,
+    }
+    chunks: list[tuple[str, str]] = []
+    while True:
+        try:
+            hits = client.search(index=settings.opensearch_index_name, body=body)["hits"]["hits"]
+        except NotFoundError:
+            return []
+        chunks += [_chunk_pair(hit, settings) for hit in hits]
+        if len(hits) < ALL_CHUNKS_PAGE:
+            return chunks
+        body["search_after"] = hits[-1]["sort"]
+
+
+def _chunk_pair(hit: dict, settings: Settings) -> tuple[str, str]:
+    """Return the chunk ID and text of one hit."""
+    source = hit["_source"]
+    return source["metadata"]["chunk_id"], source.get(settings.opensearch_text_field, "")
+
+
+def load_neighbors(
+    client: OpenSearch, document_id: str, positions: list[int], settings: Settings
+) -> list[dict]:
+    """Return the chunks of one document at the given chunk_index positions, as _source dicts.
+
+    [] when there is no index or no position. Chunks indexed before chunk_index existed have no
+    position and are never returned.
+    """
+    if not positions:
+        return []
+    body = {
+        "size": len(positions),
+        "query": {
+            "bool": {
+                "filter": [
+                    {"term": {"metadata.source_document_id.keyword": document_id}},
+                    {"terms": {"metadata.chunk_index": positions}},
+                ]
+            }
+        },
+    }
+    try:
+        hits = client.search(index=settings.opensearch_index_name, body=body)["hits"]["hits"]
+    except NotFoundError:
+        return []
+    return [hit["_source"] for hit in hits]
+
+
+def delete_document_chunks(client: OpenSearch, document_id: str, settings: Settings) -> int:
+    """Delete every chunk of one document (before it is indexed again) and return the count."""
+    try:
+        result = client.delete_by_query(
+            index=settings.opensearch_index_name,
+            body={"query": {"term": {"metadata.source_document_id.keyword": document_id}}},
+            refresh=True,
+        )
+    except NotFoundError:
+        return 0
+    return int(result.get("deleted", 0))

@@ -27,6 +27,9 @@ WHOLE_DOCUMENT_QUESTION = "whole_document"
 WHOLE_DOCUMENT_THRESHOLD = 0.5
 # The route criteria show at most this many characters of columns per table.
 MAX_TABLE_COLUMN_CHARS = 300
+MULTIHOP_QUESTION = "multihop"
+NEEDS_TABLE_QUESTION = "needs_table"
+YES_THRESHOLD = 0.5
 DOCUMENT_QUESTION = "document"
 DOCUMENT_INSTRUCTIONS = (
     "Which numbered document does this summary question cover? Answer with its number."
@@ -44,7 +47,10 @@ ROUTE_CRITERIA = {
         "(a month, quarter, half-year, or year), and a percent change, ratio, or share that "
         "one query over the table can compute"
     ),
-    "summary": "Summarize or give an overview of one whole document",
+    "summary": (
+        "Summarize or give an overview of one whole document, including its overall story, "
+        "plot, or how it ends"
+    ),
     "multistep": (
         "The question has several parts, or one part needs the answer of another, from tables, "
         "documents, or both, including broad questions about table data that need several "
@@ -54,12 +60,28 @@ ROUTE_CRITERIA = {
 TYPE_INSTRUCTIONS = "Select the retrieval strategy required to answer the user query."
 DATASET_INSTRUCTIONS = "Which numbered table does this question use? Answer with its number."
 WHOLE_DOCUMENT_INSTRUCTIONS = (
-    "Does the user ask for a summary or overview of a whole document, rather than specific facts "
-    "from it?"
+    "Does the user ask for a summary or overview of a whole document (including its overall "
+    "story, plot, outcome, or ending), rather than specific facts from it?"
 )
 WHOLE_DOCUMENT_CRITERIA = {
-    "true": "Asks to summarize or give an overview of a whole document",
+    "true": (
+        "Asks to summarize or give an overview of a whole document, or how the whole story or "
+        "document ends or turns out"
+    ),
     "false": "Asks for specific facts, values, examples, or a calculation",
+}
+MULTIHOP_INSTRUCTIONS = (
+    "Does answering need facts from different places in the text linked together (for example "
+    "who did one thing and what that person did elsewhere), rather than one fact in one place?"
+)
+MULTIHOP_CRITERIA = {
+    "true": "Links two or more facts found in different parts of a document",
+    "false": "Asks for one fact, or a whole-document summary, or a calculation over a table",
+}
+NEEDS_TABLE_INSTRUCTIONS = "Does answering need numbers or rows from a table?"
+NEEDS_TABLE_CRITERIA = {
+    "true": "Needs a total, count, ratio, ranking, or value read from a table",
+    "false": "Can be answered from the text of documents alone",
 }
 
 
@@ -93,6 +115,7 @@ def classify_question(
         dataset_number=decision.dataset_number,
         document_number=decision.document_number,
         confidence=decision.confidence,
+        multihop=decision.multihop,
         reason=decision.reason,
     )
     return decision
@@ -151,7 +174,17 @@ def _questions(
             "criteria": dict(WHOLE_DOCUMENT_CRITERIA),
         },
     }
+    questions[MULTIHOP_QUESTION] = {
+        "type": "noul",
+        "instructions": MULTIHOP_INSTRUCTIONS,
+        "criteria": dict(MULTIHOP_CRITERIA),
+    }
     if datasets:
+        questions[NEEDS_TABLE_QUESTION] = {
+            "type": "noul",
+            "instructions": NEEDS_TABLE_INSTRUCTIONS,
+            "criteria": dict(NEEDS_TABLE_CRITERIA),
+        }
         questions[DATASET_QUESTION] = {
             "type": "choice",
             "instructions": DATASET_INSTRUCTIONS,
@@ -216,8 +249,13 @@ def _choice_answer(response: Any, name: str) -> Any:
 
 def _whole_document_score(response: Any) -> float | None:
     """Read the whole-document score, or None when it is missing or unreadable."""
+    return _score(response, WHOLE_DOCUMENT_QUESTION)
+
+
+def _score(response: Any, name: str) -> float | None:
+    """Read a yes/no question's score, or None when it is missing or unreadable."""
     answers = getattr(response, "answers", None) or {}
-    answer = answers.get(WHOLE_DOCUMENT_QUESTION)
+    answer = answers.get(name)
     score = getattr(answer, "noul", None)
     if getattr(answer, "type", None) != "noul" or not isinstance(score, int | float):
         return None
@@ -268,7 +306,7 @@ def _validated(
     if route == "summary":
         return _summary_decision(response, documents, type_answer.confidence, reason)
     if route != "sql":
-        return RouteDecision(route=route, confidence=type_answer.confidence, reason=reason)
+        return _document_decision(response, route, type_answer.confidence, reason)
     number = _dataset_number(response, datasets)
     if number is None:
         return _fallback(
@@ -282,6 +320,27 @@ def _validated(
         confidence=type_answer.confidence,
         reason=reason,
     )
+
+
+def _document_decision(
+    response: Any, route: str, confidence: float, reason: str
+) -> RouteDecision:
+    """Mark multihop questions. A multistep question that needs no table uses hybrid search.
+
+    The planner and executor stay for questions that need a table. A document-only question
+    is answered by hybrid search with a higher graph weight, one model call fewer than a plan.
+    A missing answer keeps the route and leaves multihop off.
+    """
+    multihop = (_score(response, MULTIHOP_QUESTION) or 0.0) >= YES_THRESHOLD
+    needs_table = _score(response, NEEDS_TABLE_QUESTION)
+    if route == "multistep" and needs_table is not None and needs_table < YES_THRESHOLD:
+        return RouteDecision(
+            route="hybrid",
+            multihop=True,
+            confidence=confidence,
+            reason=f"{reason} It needs no table, so it uses document search with the graph.",
+        )
+    return RouteDecision(route=route, multihop=multihop, confidence=confidence, reason=reason)
 
 
 def _summary_decision(

@@ -34,6 +34,10 @@ STAGE_TYPES = {
     "vector_search": "retriever",
     "keyword_search": "retriever",
     "table_sql_run": "tool",
+    "neighbors": "retriever",
+    "guard_question": "guardrail",
+    "guard_answer": "guardrail",
+    "scan_chunks": "guardrail",
 }
 LLM_METHODS = ("complete", "chat", "stream_complete", "stream_chat", "acomplete", "achat")
 INSTRUMENTOR_SCOPE = "openinference"
