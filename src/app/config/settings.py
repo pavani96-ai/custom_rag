@@ -35,6 +35,11 @@ class Settings(BaseSettings):
     # Read-only role used to run dataset queries. Migration 0007 creates rag_readonly (NOLOGIN).
     readonly_database_url: str = Field("", validation_alias="READONLY_DATABASE_URL")
     opensearch_url: str = Field("http://localhost:9200", validation_alias="OPENSEARCH_URL")
+    # Seconds one OpenSearch request may take: API requests, and the worker's bulk writes.
+    opensearch_timeout_s: int = Field(30, ge=1, validation_alias="OPENSEARCH_TIMEOUT_S")
+    opensearch_worker_timeout_s: int = Field(
+        60, ge=1, validation_alias="OPENSEARCH_WORKER_TIMEOUT_S"
+    )
     # Neo4j holds the knowledge graph only (entities and which chunks mention them). Chunks,
     # vectors, BM25 and tables stay in OpenSearch and PostgreSQL.
     neo4j_uri: str = Field("bolt://localhost:7687", validation_alias="NEO4J_URI")
@@ -112,6 +117,13 @@ class Settings(BaseSettings):
     chunk_chars: int = Field(800, validation_alias="CHUNK_CHARS")
     chunk_overlap_chars: int = Field(100, validation_alias="CHUNK_OVERLAP_CHARS")
     embed_batch_size: int = Field(32, validation_alias="EMBED_BATCH_SIZE")
+    # Jina rate limits (HTTP 429): attempts per batch, and seconds to wait before the next one.
+    embed_rate_limit_attempts: int = Field(
+        3, ge=1, le=10, validation_alias="EMBED_RATE_LIMIT_ATTEMPTS"
+    )
+    embed_rate_limit_wait_s: float = Field(
+        62.0, ge=0, validation_alias="EMBED_RATE_LIMIT_WAIT_S"
+    )
     # Table files: most distinct values of one varied text column (tickers, names) on its card
     table_card_max_values: int = Field(
         10000, ge=0, le=100000, validation_alias="TABLE_CARD_MAX_VALUES"
@@ -220,8 +232,11 @@ class Settings(BaseSettings):
     chat_memory_token_limit: int = Field(1500, validation_alias="CHAT_MEMORY_TOKEN_LIMIT")
 
     # ---------------------------------------------------------------------------------------
-    # Retrieval: weights for merging vector and BM25 result lists (scores rescaled to 0..1)
+    # Retrieval: weights for merging the vector, BM25 and graph result lists by rank (weighted
+    # reciprocal rank fusion: weight / (RETRIEVAL_RRF_K + rank))
     # ---------------------------------------------------------------------------------------
+    # 60 is the usual RRF constant; a smaller value gives a branch's top ranks more pull.
+    retrieval_rrf_k: int = Field(60, ge=1, validation_alias="RETRIEVAL_RRF_K")
     retrieval_vector_weight: float = Field(0.3, validation_alias="RETRIEVAL_VECTOR_WEIGHT")
     retrieval_keyword_weight: float = Field(0.7, validation_alias="RETRIEVAL_KEYWORD_WEIGHT")
     # Third branch: chunks found through the knowledge graph. Weight 0 turns the branch off
@@ -250,6 +265,15 @@ class Settings(BaseSettings):
         250, ge=50, validation_alias="GRAPH_COMMUNITY_REPORT_WORDS"
     )
     graph_global_workers: int = Field(8, ge=1, le=32, validation_alias="GRAPH_GLOBAL_WORKERS")
+    # Per-call timeout of the broad route's map step (one small-model call per report).
+    graph_broad_map_timeout_ms: int = Field(
+        60_000, ge=1000, validation_alias="GRAPH_BROAD_MAP_TIMEOUT_MS"
+    )
+    # Seconds the worker waits after a document is indexed before rebuilding the collection's
+    # communities, so a batch of uploads triggers one rebuild.
+    graph_communities_delay_s: int = Field(
+        60, ge=0, validation_alias="GRAPH_COMMUNITIES_DELAY_S"
+    )
     # Broad route (GraphRAG v2 cookbook, on trial 2026-12-07): the router may send broad and
     # thematic questions to collection-wide community reports. Off: the route is not offered.
     graph_broad_route: bool = Field(False, validation_alias="GRAPH_BROAD_ROUTE")
@@ -261,6 +285,9 @@ class Settings(BaseSettings):
     graph_collection_community_max: int = Field(
         200, ge=1, validation_alias="GRAPH_COLLECTION_COMMUNITY_MAX"
     )
+    # Celery ingest tasks: retries after a transient failure, and the first backoff in seconds.
+    worker_task_retries: int = Field(2, ge=0, le=10, validation_alias="WORKER_TASK_RETRIES")
+    worker_retry_backoff_s: int = Field(30, ge=1, validation_alias="WORKER_RETRY_BACKOFF_S")
     # Seconds one graph build may run before the worker stops it and logs the failure.
     graph_build_timeout_s: int = Field(1200, validation_alias="GRAPH_BUILD_TIMEOUT_S")
     # Per-call timeout for a summary answer; a long summary (thousands of tokens) outlasts the
@@ -281,6 +308,11 @@ class Settings(BaseSettings):
     # Time limit for one model-written SQL query on PostgreSQL.
     table_sql_timeout_ms: int = Field(
         15_000, ge=1000, le=120_000, validation_alias="TABLE_SQL_TIMEOUT_MS"
+    )
+    # Memory per sort or hash step for model-written SQL, so one query cannot take the
+    # server's RAM (PostgreSQL work_mem syntax, e.g. 64MB).
+    table_sql_work_mem: str = Field(
+        "64MB", pattern=r"^[0-9]+(kB|MB|GB)$", validation_alias="TABLE_SQL_WORK_MEM"
     )
     # Question rewrite: earlier messages it reads, characters kept per message, and the
     # longest usable rewrite (in characters, and as a multiple of the question's length).
@@ -338,6 +370,15 @@ class Settings(BaseSettings):
     # to the model rail, "all" sends every chunk. GUARDRAILS_DOC_ACTION: "wrap" keeps a risky
     # chunk but marks it as untrusted for the answer model, "exclude" drops it from answers.
     guardrails_enabled: bool = Field(True, validation_alias="GUARDRAILS_ENABLED")
+    # Question rails checked at the same time, chunks scanned at the same time at ingest, and
+    # rail verdicts kept in memory.
+    guardrails_question_workers: int = Field(
+        8, ge=1, le=64, validation_alias="GUARDRAILS_QUESTION_WORKERS"
+    )
+    guardrails_doc_concurrency: int = Field(
+        8, ge=1, le=64, validation_alias="GUARDRAILS_DOC_CONCURRENCY"
+    )
+    guardrails_cache_size: int = Field(4000, ge=0, validation_alias="GUARDRAILS_CACHE_SIZE")
     guardrails_model: str = Field("", validation_alias="GUARDRAILS_MODEL")
     guardrails_doc_scan: Literal["flagged", "all"] = Field(
         "flagged", validation_alias="GUARDRAILS_DOC_SCAN"

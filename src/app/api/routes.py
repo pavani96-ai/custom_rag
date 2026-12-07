@@ -9,11 +9,11 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from uuid import UUID
 
-import psycopg
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, status
 from fastapi.responses import Response, StreamingResponse
 
 from app.api.answer_pipeline import (
+    ChatTurn,
     ask_history,
     chat_events,
     open_chat_turn,
@@ -48,6 +48,7 @@ from app.db.conversations import (
     document_storage_key,
     list_conversations,
 )
+from app.db.database import Db
 from app.db.jobs import job_status
 from app.exception_handling.exceptions import StorageError
 from app.guardrails.leaks import has_leak
@@ -87,32 +88,32 @@ router = APIRouter()
     "/workspaces/{workspace_id}/collections", status_code=201, response_model=CollectionOut
 )
 def create_collection(
-    workspace_id: UUID, body: CollectionIn, conn: psycopg.Connection = Depends(get_db),
+    workspace_id: UUID, body: CollectionIn, db: Db = Depends(get_db),
     user_id: UUID = Depends(current_user_id),
 ) -> dict:
     """Create a collection in the workspace. Owners and editors only."""
-    authorize_workspace_write(conn, workspace_id, user_id)
-    return insert_collection(conn, workspace_id, body)
+    authorize_workspace_write(db, workspace_id, user_id)
+    return insert_collection(db, workspace_id, body)
 
 
 @router.get("/workspaces/{workspace_id}/collections", response_model=list[CollectionOut])
 def list_workspace_collections(
-    workspace_id: UUID, conn: psycopg.Connection = Depends(get_db),
+    workspace_id: UUID, db: Db = Depends(get_db),
     user_id: UUID = Depends(current_user_id),
 ) -> list[dict]:
     """List the workspace's collections, newest first. Any workspace member may read."""
-    authorize_workspace_read(conn, workspace_id, user_id)
-    return list_collections(conn, workspace_id)
+    authorize_workspace_read(db, workspace_id, user_id)
+    return list_collections(db, workspace_id)
 
 
 @router.post("/collections/{collection_id}/uploads", response_model=list[UploadResult])
 async def upload_files(
-    collection_id: UUID, files: list[UploadFile], conn: psycopg.Connection = Depends(get_db),
+    collection_id: UUID, files: list[UploadFile], db: Db = Depends(get_db),
     storage: ObjectStorage = Depends(get_storage), settings: Settings = Depends(get_settings),
     user_id: UUID = Depends(current_user_id),
 ) -> list[UploadResult]:
     """Store each uploaded PDF and report the outcome per file. Nothing is indexed here."""
-    authorize_collection(conn, collection_id, user_id, write=True)
+    authorize_collection(db, collection_id, user_id, write=True)
     check_batch_size(files, settings)
     return [await process_upload(storage, collection_id, upload, settings) for upload in files]
 
@@ -122,14 +123,14 @@ async def upload_files(
     response_model=list[IngestOut],
 )
 def ingest_documents(
-    collection_id: UUID, body: IngestIn, conn: psycopg.Connection = Depends(get_db),
+    collection_id: UUID, body: IngestIn, db: Db = Depends(get_db),
     storage: ObjectStorage = Depends(get_storage), settings: Settings = Depends(get_settings),
     user_id: UUID = Depends(current_user_id),
 ) -> list[IngestOut]:
     """Queue indexing for stored originals. Each file must already be in storage."""
     _check_batch_size(body, settings)
-    workspace_id = authorize_collection(conn, collection_id, user_id, write=True)
-    return [queue_one(conn, storage, collection_id, workspace_id, item) for item in body.documents]
+    workspace_id = authorize_collection(db, collection_id, user_id, write=True)
+    return [queue_one(db, storage, collection_id, workspace_id, item) for item in body.documents]
 
 
 @router.post(
@@ -137,12 +138,12 @@ def ingest_documents(
     status_code=status.HTTP_202_ACCEPTED, response_model=IngestOut,
 )
 def retry_document(
-    collection_id: UUID, document_id: UUID, conn: psycopg.Connection = Depends(get_db),
+    collection_id: UUID, document_id: UUID, db: Db = Depends(get_db),
     settings: Settings = Depends(get_settings), user_id: UUID = Depends(current_user_id),
 ) -> IngestOut:
     """Queue a failed document, or one with no searchable text, for indexing again."""
-    authorize_collection(conn, collection_id, user_id, write=True)
-    return retry_one(conn, settings, collection_id, document_id)
+    authorize_collection(db, collection_id, user_id, write=True)
+    return retry_one(db, settings, collection_id, document_id)
 
 
 @router.post(
@@ -150,22 +151,22 @@ def retry_document(
     status_code=status.HTTP_202_ACCEPTED, response_model=IngestOut,
 )
 def reingest_document(
-    collection_id: UUID, document_id: UUID, conn: psycopg.Connection = Depends(get_db),
+    collection_id: UUID, document_id: UUID, db: Db = Depends(get_db),
     settings: Settings = Depends(get_settings), user_id: UUID = Depends(current_user_id),
 ) -> IngestOut:
     """Index a stored document again from its original, replacing its chunks and tables."""
-    authorize_collection(conn, collection_id, user_id, write=True)
-    return retry_one(conn, settings, collection_id, document_id, reingest=True)
+    authorize_collection(db, collection_id, user_id, write=True)
+    return retry_one(db, settings, collection_id, document_id, reingest=True)
 
 
 @router.get("/collections/{collection_id}/documents", response_model=list[DocumentOut])
 def get_documents(
-    collection_id: UUID, conn: psycopg.Connection = Depends(get_db),
+    collection_id: UUID, db: Db = Depends(get_db),
     user_id: UUID = Depends(current_user_id),
 ) -> list[DocumentOut]:
     """List the collection's documents with their indexing status, for the documents panel."""
-    authorize_collection(conn, collection_id, user_id)
-    return list_documents(conn, collection_id)
+    authorize_collection(db, collection_id, user_id)
+    return list_documents(db, collection_id)
 
 
 def _check_batch_size(body: IngestIn, settings: Settings) -> None:
@@ -179,15 +180,15 @@ def _check_batch_size(body: IngestIn, settings: Settings) -> None:
 
 @router.post("/collections/{collection_id}/search", response_model=list[Passage])
 def search_collection(
-    collection_id: UUID, body: SearchIn, conn: psycopg.Connection = Depends(get_db),
+    collection_id: UUID, body: SearchIn, db: Db = Depends(get_db),
     embedder: Embedder = Depends(get_embedder), settings: Settings = Depends(get_settings),
     user_id: UUID = Depends(current_user_id),
 ) -> list[Passage]:
     """Rank passages from ready documents: semantic and keyword search, then reranking."""
-    authorize_collection(conn, collection_id, user_id)
+    authorize_collection(db, collection_id, user_id)
     trace = _trace("search-passages", body.query, collection_id, user_id, None)
     with _ended_on_error(trace), trace.active():
-        passages = search_reranked(conn, collection_id, body, embedder, settings)
+        passages = search_reranked(db, collection_id, body, embedder, settings)
     trace.end(
         [{"filename": item.filename, "page": item.page, "score": item.score} for item in passages]
     )
@@ -198,7 +199,7 @@ def search_collection(
     "/collections/{collection_id}/ask", response_model=Answer, response_model_exclude_none=True
 )
 def ask_collection(
-    collection_id: UUID, body: AskIn, conn: psycopg.Connection = Depends(get_db),
+    collection_id: UUID, body: AskIn, db: Db = Depends(get_db),
     embedder: Embedder = Depends(get_embedder), include_contexts: bool = False,
     include_sql: bool = False, settings: Settings = Depends(get_settings),
     user_id: UUID = Depends(current_user_id),
@@ -210,12 +211,12 @@ def ask_collection(
     changed. With include_sql, the answer also
     lists the table queries that ran and their rows (for evals).
     """
-    authorize_collection(conn, collection_id, user_id)
+    authorize_collection(db, collection_id, user_id)
     trace = _trace("answer-question", body.query, collection_id, user_id, body.conversation_id)
     with _ended_on_error(trace), trace.active():
         verdict = start_question_check(settings, body.query)
-        history, summary = ask_history(conn, settings, body, collection_id, user_id)
-        catalog = collection_catalog(conn, collection_id, settings)
+        history, summary = ask_history(db, settings, body, collection_id, user_id)
+        catalog = collection_catalog(db, collection_id, settings)
         question = rewrite_question(settings, body.query, history, summary, catalog)
         if not verdict.result().allowed:
             logger.warning("guard_blocked", rail="question_rail", route="ask")
@@ -223,7 +224,7 @@ def ask_collection(
             return Answer(answer=QUESTION_REFUSAL, sources=[])
         asked = SearchIn(query=question, top_k=body.top_k)
         with capture_sql() as queries:
-            answer = answer_routed(conn, embedder, collection_id, asked, include_contexts, settings)
+            answer = answer_routed(db, embedder, collection_id, asked, include_contexts, settings)
         answer = _checked_answer(settings, body.query, answer)
     trace.end(
         answer.answer,
@@ -254,7 +255,7 @@ def _checked_answer(settings: Settings, question: str, answer: Answer) -> Answer
 
 @router.post("/collections/{collection_id}/chat/stream")
 def chat_stream(
-    collection_id: UUID, body: ChatIn, conn: psycopg.Connection = Depends(get_db),
+    collection_id: UUID, body: ChatIn, db: Db = Depends(get_db),
     embedder: Embedder = Depends(get_embedder), settings: Settings = Depends(get_settings),
     user_id: UUID = Depends(current_user_id),
 ) -> StreamingResponse:
@@ -264,20 +265,13 @@ def chat_stream(
     goes as it is); the turn is saved with the user's own words.
     """
     clock = StageClock()
-    workspace_id = authorize_collection(conn, collection_id, user_id)
+    workspace_id = authorize_collection(db, collection_id, user_id)
     trace = _trace("chat-turn", body.query, collection_id, user_id, body.conversation_id)
     with _ended_on_error(trace), trace.active():
-        turn = open_chat_turn(conn, body, collection_id, workspace_id, settings, user_id)
+        turn = open_chat_turn(db, body, collection_id, workspace_id, settings, user_id)
     trace.set_session(str(turn.conversation_id))
     with _ended_on_error(trace), trace.active():
-        verdict = start_question_check(settings, body.query)
-        catalog = collection_catalog(conn, collection_id, settings)
-        question = rewrite_question(settings, body.query, turn.history, turn.summary, catalog)
-        search = SearchIn(query=question)
-        if verdict.result().allowed:
-            routed = routed_chat_answer(conn, embedder, collection_id, question, settings, search)
-        else:
-            routed = RoutedChat(route="blocked", deltas=iter([QUESTION_REFUSAL]))
+        question, search, routed = _route_turn(db, embedder, collection_id, body, settings, turn)
     route = "hybrid" if routed is None else routed.route
     trace.annotate(
         {
@@ -285,19 +279,48 @@ def chat_stream(
             "guardrails": settings.guardrails_enabled, "blocked": route == "blocked",
         }
     )
-    events: Iterator[str]
-    if routed is not None:
-        events = routed_chat_events(
-            conn, collection_id, workspace_id, body, settings, user_id, routed.deltas, turn=turn,
-            route=routed.route, clock=clock,
-        )
-    else:
-        events = chat_events(
-            conn, embedder, collection_id, workspace_id, body, settings, user_id, turn=turn,
-            search_query=question, multihop=search.multihop, clock=clock,
-        )
+    events = _turn_events(
+        db, embedder, collection_id, workspace_id, body, settings, user_id, turn, search, routed,
+        clock,
+    )
     return StreamingResponse(
         trace.stream(events), media_type="text/event-stream", headers={"cache-control": "no-cache"}
+    )
+
+
+def _route_turn(
+    db: Db, embedder: Embedder, collection_id: UUID, body: ChatIn, settings: Settings,
+    turn: ChatTurn,
+) -> tuple[str, SearchIn, RoutedChat | None]:
+    """Check and rewrite the question, then route it: (question, search, routed answer).
+
+    The question rail runs while the follow-up is rewritten; a blocked question gets the fixed
+    refusal. A None routed answer means the document chat path answers.
+    """
+    verdict = start_question_check(settings, body.query)
+    catalog = collection_catalog(db, collection_id, settings)
+    question = rewrite_question(settings, body.query, turn.history, turn.summary, catalog)
+    search = SearchIn(query=question)
+    if not verdict.result().allowed:
+        return question, search, RoutedChat(route="blocked", deltas=iter([QUESTION_REFUSAL]))
+    routed = routed_chat_answer(db, embedder, collection_id, question, settings, search)
+    return question, search, routed
+
+
+def _turn_events(
+    db: Db, embedder: Embedder, collection_id: UUID, workspace_id: str, body: ChatIn,
+    settings: Settings, user_id: UUID, turn: ChatTurn, search: SearchIn,
+    routed: RoutedChat | None, clock: StageClock,
+) -> Iterator[str]:
+    """Return the server-sent events of the routed answer, or of document chat."""
+    if routed is not None:
+        return routed_chat_events(
+            db, collection_id, workspace_id, body, settings, user_id, routed.deltas, turn=turn,
+            route=routed.route, clock=clock,
+        )
+    return chat_events(
+        db, embedder, collection_id, workspace_id, body, settings, user_id, turn=turn,
+        search_query=search.query, multihop=search.multihop, clock=clock,
     )
 
 
@@ -324,12 +347,12 @@ def _ended_on_error(trace: RequestTrace) -> Iterator[None]:
 
 @router.get("/collections/{collection_id}/conversations", response_model=list[ConversationOut])
 def list_collection_conversations(
-    collection_id: UUID, conn: psycopg.Connection = Depends(get_db),
+    collection_id: UUID, db: Db = Depends(get_db),
     user_id: UUID = Depends(current_user_id),
 ) -> list[dict]:
     """List the signed-in user's conversations in the collection, newest first."""
-    authorize_collection(conn, collection_id, user_id)
-    return list_conversations(conn, collection_id, user_id)
+    authorize_collection(db, collection_id, user_id)
+    return list_conversations(db, collection_id, user_id)
 
 
 @router.get(
@@ -337,17 +360,17 @@ def list_collection_conversations(
     response_model=ConversationDetail,
 )
 def get_collection_conversation(
-    collection_id: UUID, conversation_id: UUID, conn: psycopg.Connection = Depends(get_db),
+    collection_id: UUID, conversation_id: UUID, db: Db = Depends(get_db),
     user_id: UUID = Depends(current_user_id),
 ) -> dict:
     """Return one conversation with its messages and their citations."""
-    authorize_collection(conn, collection_id, user_id)
-    title = conversation_title(conn, conversation_id, collection_id, user_id)
+    authorize_collection(db, collection_id, user_id)
+    title = conversation_title(db, conversation_id, collection_id, user_id)
     if title is None:
         raise HTTPException(status_code=404, detail="Unknown conversation.")
     messages = [
         MessageOut.model_validate(message)
-        for message in conversation_messages(conn, conversation_id)
+        for message in conversation_messages(db, conversation_id)
     ]
     return {"id": conversation_id, "title": title, "messages": messages}
 
@@ -357,12 +380,12 @@ def get_collection_conversation(
     status_code=204,
 )
 def delete_collection_conversation(
-    collection_id: UUID, conversation_id: UUID, conn: psycopg.Connection = Depends(get_db),
+    collection_id: UUID, conversation_id: UUID, db: Db = Depends(get_db),
     user_id: UUID = Depends(current_user_id),
 ) -> Response:
     """Delete one of the user's conversations with its messages. Unknown IDs return 404."""
-    authorize_collection(conn, collection_id, user_id)
-    if not delete_conversation(conn, conversation_id, collection_id, user_id):
+    authorize_collection(db, collection_id, user_id)
+    if not delete_conversation(db, conversation_id, collection_id, user_id):
         raise HTTPException(status_code=404, detail="Unknown conversation.")
     return Response(status_code=204)
 
@@ -379,12 +402,12 @@ def original_response(key: str, data: bytes) -> Response:
 
 @router.get("/collections/{collection_id}/documents/{document_id}/original")
 def document_original(
-    collection_id: UUID, document_id: UUID, conn: psycopg.Connection = Depends(get_db),
+    collection_id: UUID, document_id: UUID, db: Db = Depends(get_db),
     storage: ObjectStorage = Depends(get_storage), user_id: UUID = Depends(current_user_id),
 ) -> Response:
     """Return the stored original so the source viewer can open it."""
-    authorize_collection(conn, collection_id, user_id)
-    key = document_storage_key(conn, collection_id, document_id)
+    authorize_collection(db, collection_id, user_id)
+    key = document_storage_key(db, collection_id, document_id)
     if key is None:
         raise HTTPException(status_code=404, detail="Unknown document.")
     try:
@@ -396,12 +419,12 @@ def document_original(
 
 @router.get("/collections/{collection_id}/jobs/{job_id}", response_model=JobOut)
 def get_job(
-    collection_id: UUID, job_id: UUID, conn: psycopg.Connection = Depends(get_db),
+    collection_id: UUID, job_id: UUID, db: Db = Depends(get_db),
     user_id: UUID = Depends(current_user_id),
 ) -> dict:
     """Return the status of one ingest job in the collection, for the upload page to poll."""
-    authorize_collection(conn, collection_id, user_id)
-    status_row = job_status(conn, collection_id, job_id)
+    authorize_collection(db, collection_id, user_id)
+    status_row = job_status(db, collection_id, job_id)
     if status_row is None:
         raise HTTPException(status_code=404, detail="Unknown job.")
     return status_row

@@ -9,13 +9,11 @@ before and is not stored. A failed decision counts as focused, which is always c
 summary prompt also refuses off-topic questions) and only costs more.
 """
 
-import hashlib
 from collections.abc import Callable
 from typing import Literal
 
-import psycopg
-
 from app.config.settings import Settings
+from app.db.database import Db
 from app.db.document_summaries import cached_summary, store_summary
 from app.guardrails.untrusted import user_question
 from app.observability import get_logger
@@ -24,6 +22,7 @@ from app.observability.tracing import timed_stage
 from app.rag.prompts.prompts import GENERIC_SUMMARY_QUESTION, SUMMARY_FOCUS_PROMPT
 from app.rag.providers.llm import build_llm, json_chat
 from app.schema.models import SummaryFocus
+from app.utils.fingerprint import fingerprint_parts
 
 logger = get_logger(__name__)
 
@@ -35,11 +34,7 @@ Focus = Literal["off_topic", "generic", "focused"]
 
 def summary_identity(texts: list[str], model: str) -> str:
     """Hash the chunk texts in order, the summary model, and the summary version."""
-    digest = hashlib.sha256()
-    for part in (SUMMARY_VERSION, model, *texts):
-        digest.update(part.encode())
-        digest.update(b"\0")
-    return digest.hexdigest()
+    return fingerprint_parts([SUMMARY_VERSION, model, *texts], separator="\0")
 
 
 def summary_focus(settings: Settings, question: str, filename: str) -> Focus:
@@ -59,7 +54,7 @@ def summary_focus(settings: Settings, question: str, filename: str) -> Focus:
 
 
 def generic_summary(
-    conn: psycopg.Connection, document_id: str, texts: list[str], model: str,
+    db: Db, document_id: str, texts: list[str], model: str,
     summarize: Callable[[str], str],
 ) -> str:
     """Return the document's stored generic summary, writing and storing it on a miss.
@@ -68,13 +63,13 @@ def generic_summary(
     and the summary is still returned.
     """
     identity = summary_identity(texts, model)
-    cached = cached_summary(conn, document_id, identity)
+    cached = cached_summary(db, document_id, identity)
     if cached is not None:
         logger.info("summary_cache_hit", document_id=document_id)
         return cached
     text = summarize(GENERIC_SUMMARY_QUESTION)
     try:
-        store_summary(conn, document_id, identity, model, text)
+        store_summary(db, document_id, identity, model, text)
     except Exception:
         logger.exception("summary_store_failed", document_id=document_id)
     return text

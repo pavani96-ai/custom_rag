@@ -9,10 +9,10 @@ import uuid
 from collections.abc import Sequence
 from typing import Any
 
-import psycopg
 from psycopg import sql
 from psycopg.types.json import Jsonb
 
+from app.db.database import Db
 from app.db.dataset_access import ensure_collection_role, grant_table
 from app.observability import get_logger
 from app.rag.structured.flatten import ROW_KEY, ChildRows, cell_text, nested_children
@@ -47,57 +47,56 @@ def child_table_for(dataset_id: uuid.UUID, column: str) -> str:
 
 
 def write_sheets(
-    conn: psycopg.Connection, *, collection_id: str, document_id: str, sheets: Sequence[Sheet],
+    db: Db, *, collection_id: str, document_id: str, sheets: Sequence[Sheet],
 ) -> list[str]:
     """Replace the document's dataset tables with the parsed sheets and return their names."""
     names: list[str] = []
-    with conn.transaction():
-        _drop_document_tables(conn, document_id)
-        role = ensure_collection_role(conn, collection_id)
+    with db.transaction():
+        _drop_document_tables(db, document_id)
+        role = ensure_collection_role(db, collection_id)
         for sheet in sheets:
             if not sheet.columns:
                 continue
             dataset_id = dataset_id_for(document_id, sheet.name)
-            _write_main_table(conn, dataset_id, collection_id, document_id, sheet, role)
-            _write_child_tables(conn, dataset_id, sheet, role)
+            _write_main_table(db, dataset_id, collection_id, document_id, sheet, role)
+            _write_child_tables(db, dataset_id, sheet, role)
             names.append(table_name_for(dataset_id))
     logger.info("datasets_written", document_id=document_id, tables=len(names))
     return names
 
 
-def _drop_document_tables(conn: psycopg.Connection, document_id: str) -> None:
+def _drop_document_tables(db: Db, document_id: str) -> None:
     """Drop the tables from an earlier run of this document and forget their metadata."""
-    with conn.cursor() as cur:
-        cur.execute(
-            """
-            SELECT c.table_name FROM dataset_child_tables c
-            JOIN dataset_tables d ON d.id = c.dataset_id
-            WHERE d.document_id = %s
-            UNION ALL
-            SELECT table_name FROM dataset_tables WHERE document_id = %s
-            """,
-            (document_id, document_id),
-        )
-        for (table_name,) in cur.fetchall():
-            cur.execute(sql.SQL("DROP TABLE IF EXISTS ds.{}").format(sql.Identifier(table_name)))
-        cur.execute("DELETE FROM dataset_tables WHERE document_id = %s", (document_id,))
+    rows = db.query(
+        """
+        SELECT c.table_name FROM dataset_child_tables c
+        JOIN dataset_tables d ON d.id = c.dataset_id
+        WHERE d.document_id = %s
+        UNION ALL
+        SELECT table_name FROM dataset_tables WHERE document_id = %s
+        """,
+        (document_id, document_id),
+    )
+    for row in rows:
+        db.execute(sql.SQL("DROP TABLE IF EXISTS ds.{}").format(sql.Identifier(row["table_name"])))
+    db.execute("DELETE FROM dataset_tables WHERE document_id = %s", (document_id,))
 
 
 def _write_main_table(
-    conn: psycopg.Connection, dataset_id: uuid.UUID, collection_id: str, document_id: str,
+    db: Db, dataset_id: uuid.UUID, collection_id: str, document_id: str,
     sheet: Sheet, role: str,
 ) -> None:
     """Create, record, fill, and grant the sheet's main table."""
     table_name = table_name_for(dataset_id)
-    _create_table(conn, table_name, sheet.columns, primary_key=True)
-    _record_dataset(conn, dataset_id, collection_id, document_id, sheet)
+    _create_table(db, table_name, sheet.columns, primary_key=True)
+    _record_dataset(db, dataset_id, collection_id, document_id, sheet)
     rows = [(number, *row) for number, row in enumerate(sheet.rows, start=1)]
-    _copy_rows(conn, table_name, sheet.columns, rows)
-    grant_table(conn, table_name, role)
+    _copy_rows(db, table_name, sheet.columns, rows)
+    grant_table(db, table_name, role)
 
 
 def _create_table(
-    conn: psycopg.Connection, table_name: str, columns: Sequence[ColumnSpec], primary_key: bool
+    db: Db, table_name: str, columns: Sequence[ColumnSpec], primary_key: bool
 ) -> None:
     """Create a typed table: a source_row number plus one column per parsed column."""
     key = "source_row INTEGER NOT NULL"
@@ -108,8 +107,7 @@ def _create_table(
     statement = sql.SQL("CREATE TABLE ds.{} ({})").format(
         sql.Identifier(table_name), sql.SQL(", ").join(definitions)
     )
-    with conn.cursor() as cur:
-        cur.execute(statement)
+    db.execute(statement)
 
 
 def column_json(columns: Sequence[ColumnSpec]) -> list[dict[str, Any]]:
@@ -121,27 +119,26 @@ def column_json(columns: Sequence[ColumnSpec]) -> list[dict[str, Any]]:
 
 
 def _record_dataset(
-    conn: psycopg.Connection, dataset_id: uuid.UUID, collection_id: str, document_id: str,
+    db: Db, dataset_id: uuid.UUID, collection_id: str, document_id: str,
     sheet: Sheet,
 ) -> None:
     """Store the sheet's schema, row count, and warnings in dataset_tables."""
-    with conn.cursor() as cur:
-        cur.execute(
-            """
-            INSERT INTO dataset_tables
-                (id, collection_id, document_id, sheet_name, table_name, row_count, columns,
-                 warnings)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
-            """,
-            (
-                dataset_id, collection_id, document_id, sheet.name, table_name_for(dataset_id),
-                len(sheet.rows), Jsonb(column_json(sheet.columns)), Jsonb(sheet.warnings),
-            ),
-        )
+    db.execute(
+        """
+        INSERT INTO dataset_tables
+            (id, collection_id, document_id, sheet_name, table_name, row_count, columns,
+             warnings)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+        """,
+        (
+            dataset_id, collection_id, document_id, sheet.name, table_name_for(dataset_id),
+            len(sheet.rows), Jsonb(column_json(sheet.columns)), Jsonb(sheet.warnings),
+        ),
+    )
 
 
 def _copy_rows(
-    conn: psycopg.Connection, table_name: str, columns: Sequence[ColumnSpec],
+    db: Db, table_name: str, columns: Sequence[ColumnSpec],
     rows: Sequence[tuple[Any, ...]],
 ) -> None:
     """Bulk-load rows that start with their source_row, with COPY."""
@@ -149,13 +146,11 @@ def _copy_rows(
     statement = sql.SQL("COPY ds.{} ({}) FROM STDIN").format(
         sql.Identifier(table_name), sql.SQL(", ").join(map(sql.Identifier, names))
     )
-    with conn.cursor() as cur, cur.copy(statement) as copy:
-        for row in rows:
-            copy.write_row(row)
+    db.copy_rows(statement, rows)
 
 
 def _write_child_tables(
-    conn: psycopg.Connection, dataset_id: uuid.UUID, sheet: Sheet, role: str
+    db: Db, dataset_id: uuid.UUID, sheet: Sheet, role: str
 ) -> None:
     """Write one child table for each text column whose cells are lists or records."""
     for index, spec in enumerate(sheet.columns):
@@ -163,33 +158,30 @@ def _write_child_tables(
             continue
         child = nested_children(spec.name, [row[index] for row in sheet.rows])
         if child is not None:
-            _write_child_table(conn, dataset_id, child, role)
+            _write_child_table(db, dataset_id, child, role)
 
 
 def _write_child_table(
-    conn: psycopg.Connection, dataset_id: uuid.UUID, child: ChildRows, role: str
+    db: Db, dataset_id: uuid.UUID, child: ChildRows, role: str
 ) -> None:
     """Type the child's fields, then create, fill, index, record, and grant its table."""
     table_name = child_table_for(dataset_id, child.column)
     columns, rows = typed_child(child)
-    _create_table(conn, table_name, columns, primary_key=False)
-    _copy_rows(conn, table_name, columns, rows)
-    with conn.cursor() as cur:
-        cur.execute(
-            sql.SQL("CREATE INDEX ON ds.{} (source_row)").format(sql.Identifier(table_name))
-        )
-        cur.execute(
-            """
-            INSERT INTO dataset_child_tables
-                (table_name, dataset_id, column_name, shape, row_count, columns)
-            VALUES (%s, %s, %s, %s, %s, %s)
-            """,
-            (
-                table_name, dataset_id, child.column, child.shape, len(rows),
-                Jsonb(column_json(columns)),
-            ),
-        )
-    grant_table(conn, table_name, role)
+    _create_table(db, table_name, columns, primary_key=False)
+    _copy_rows(db, table_name, columns, rows)
+    db.execute(sql.SQL("CREATE INDEX ON ds.{} (source_row)").format(sql.Identifier(table_name)))
+    db.execute(
+        """
+        INSERT INTO dataset_child_tables
+            (table_name, dataset_id, column_name, shape, row_count, columns)
+        VALUES (%s, %s, %s, %s, %s, %s)
+        """,
+        (
+            table_name, dataset_id, child.column, child.shape, len(rows),
+            Jsonb(column_json(columns)),
+        ),
+    )
+    grant_table(db, table_name, role)
 
 
 def typed_child(child: ChildRows) -> tuple[list[ColumnSpec], list[tuple[Any, ...]]]:

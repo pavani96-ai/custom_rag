@@ -22,7 +22,7 @@ def source(position: int, text: str = "neighbor") -> dict[str, Any]:
 
 
 @pytest.fixture
-def stored(monkeypatch: pytest.MonkeyPatch) -> list[list[int]]:
+def stored(monkeypatch: pytest.MonkeyPatch, fake_search_client: Any) -> list[list[int]]:
     """Serve chunks 0 to 9 from a fake index and record each position request."""
     requests: list[list[int]] = []
 
@@ -31,9 +31,7 @@ def stored(monkeypatch: pytest.MonkeyPatch) -> list[list[int]]:
         return [source(p) for p in positions if 0 <= p <= 9]
 
     monkeypatch.setattr(neighbors, "load_neighbors", load)
-    monkeypatch.setattr(
-        neighbors, "OpenSearch", lambda **kwargs: type("C", (), {"close": lambda self: None})()
-    )
+    monkeypatch.setattr(neighbors, "search_client", fake_search_client(object()))
     return requests
 
 

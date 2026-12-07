@@ -1,12 +1,12 @@
 """Ingestion Celery tasks: heartbeat and the per-document indexing job."""
 
 from collections.abc import Iterator
-from contextlib import closing, contextmanager
+from contextlib import contextmanager
 
-import psycopg
 from opensearchpy import OpenSearch
 
 from app.config.settings import Settings, get_settings
+from app.db.database import Db, connect_db
 from app.observability import get_logger
 from app.observability.langfuse_tracing import job_trace
 from app.observability.metrics import record_job_outcome
@@ -15,6 +15,7 @@ from app.rag.graph.collection_communities import build_collection_communities
 from app.rag.ingestion.indexing import IndexJob, index_document
 from app.rag.providers.embedder import JinaEmbedder
 from app.rag.storage.document_storage import build_storage
+from app.rag.storage.vectorstore import search_client
 from app.rag.structured.parse import is_table_file
 from app.workers.celery_app import celery_app
 
@@ -22,9 +23,6 @@ logger = get_logger(__name__)
 INDEX_TASK_NAME = "ingestion.index_document"
 GRAPH_TASK_NAME = "ingestion.build_graph"
 COMMUNITIES_TASK_NAME = "ingestion.build_collection_communities"
-# Seconds to wait before rebuilding a collection's communities, so documents whose graphs
-# finish close together share one rebuild.
-COMMUNITIES_DELAY_S = 60
 
 
 @celery_app.task(name="ingestion.heartbeat")
@@ -46,11 +44,11 @@ def index_document_task(
     try:
         with (
             job_trace("index-document", {"filename": filename}, metadata=metadata) as trace,
-            _task_clients(settings) as (conn, search),
+            _task_clients(settings) as (db, search),
         ):
-            _lock_document(conn, document_id)
+            _lock_document(db, document_id)
             chunk_count = index_document(
-                conn=conn, storage=build_storage(settings),
+                db=db, storage=build_storage(settings),
                 embedder=JinaEmbedder(settings, "retrieval.passage"), search=search, job=job,
                 settings=settings,
             )
@@ -78,8 +76,8 @@ def _queue_graph(document_id: str, collection_id: str, settings: Settings) -> No
     name=GRAPH_TASK_NAME,
     soft_time_limit=get_settings().graph_build_timeout_s,
     autoretry_for=(OSError,),  # a network blip (DNS, reset): the rebuild starts clean
-    retry_backoff=30,
-    max_retries=2,
+    retry_backoff=get_settings().worker_retry_backoff_s,
+    max_retries=get_settings().worker_task_retries,
 )
 def build_graph_task(document_id: str, collection_id: str) -> str:
     """Build one ready document's knowledge graph in the background (after indexing)."""
@@ -88,9 +86,9 @@ def build_graph_task(document_id: str, collection_id: str) -> str:
     try:
         with (
             job_trace("graph-build", {}, metadata=metadata) as trace,
-            _task_clients(settings) as (conn, search),
+            _task_clients(settings) as (db, search),
         ):
-            _lock_document(conn, document_id)
+            _lock_document(db, document_id)
             outcome = build_document_graph(search, settings, document_id, collection_id)
             trace.finish({"outcome": outcome})
     except Exception:
@@ -108,7 +106,7 @@ def _queue_communities(collection_id: str, settings: Settings) -> None:
         return
     try:
         build_collection_communities_task.apply_async(
-            (collection_id,), countdown=COMMUNITIES_DELAY_S
+            (collection_id,), countdown=settings.graph_communities_delay_s
         )
     except Exception:
         logger.exception("communities_queue_failed", collection_id=collection_id)
@@ -116,7 +114,8 @@ def _queue_communities(collection_id: str, settings: Settings) -> None:
 
 @celery_app.task(
     name=COMMUNITIES_TASK_NAME, soft_time_limit=get_settings().graph_build_timeout_s,
-    autoretry_for=(OSError,), retry_backoff=30, max_retries=2,
+    autoretry_for=(OSError,), retry_backoff=get_settings().worker_retry_backoff_s,
+    max_retries=get_settings().worker_task_retries,
 )
 def build_collection_communities_task(collection_id: str) -> str:
     """Rebuild the collection's community reports (broad route) unless its graphs are unchanged.
@@ -127,9 +126,9 @@ def build_collection_communities_task(collection_id: str) -> str:
     try:
         with (
             job_trace("graph-communities", {}, metadata={"collection_id": collection_id}) as trace,
-            _task_clients(settings) as (conn, search),
+            _task_clients(settings) as (db, search),
         ):
-            _lock_document(conn, f"communities:{collection_id}")
+            _lock_document(db, f"communities:{collection_id}")
             outcome = build_collection_communities(search, settings, collection_id)
             trace.finish({"outcome": outcome})
     except Exception:
@@ -141,17 +140,16 @@ def build_collection_communities_task(collection_id: str) -> str:
 
 
 @contextmanager
-def _task_clients(settings: Settings) -> Iterator[tuple[psycopg.Connection, OpenSearch]]:
+def _task_clients(settings: Settings) -> Iterator[tuple[Db, OpenSearch]]:
     """Open the database and search connections for one task and close them on exit."""
     with (
-        psycopg.connect(settings.database_url, autocommit=True) as conn,
-        closing(OpenSearch(hosts=[settings.opensearch_url], timeout=60)) as search,
+        connect_db(settings.database_url) as db,
+        search_client(settings, settings.opensearch_worker_timeout_s) as search,
     ):
-        yield conn, search
+        yield db, search
 
 
-def _lock_document(conn: psycopg.Connection, document_id: str) -> None:
+def _lock_document(db: Db, document_id: str) -> None:
     """Serialize workers for one key (a document, or a collection's communities) until the
     task connection closes."""
-    with conn.cursor() as cur:
-        cur.execute("SELECT pg_advisory_lock(hashtextextended(%s, 0))", (document_id,))
+    db.execute("SELECT pg_advisory_lock(hashtextextended(%s, 0))", (document_id,))

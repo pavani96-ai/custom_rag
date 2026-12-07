@@ -14,7 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 from app.config.settings import Settings
 from app.guardrails.untrusted import user_question
-from app.observability.llm_usage import llm_stage
+from app.observability.llm_usage import llm_stage, stream_text
 from app.observability.tracing import timed_stage
 from app.rag.graph.collection_communities import (
     COLLECTION_COMMUNITY_VERSION,
@@ -24,7 +24,7 @@ from app.rag.graph.collection_communities import (
 from app.rag.graph.search import seed_entities
 from app.rag.prompts.prompts import MAP_PROMPT, REDUCE_PROMPT
 from app.rag.providers.llm import build_llm
-from app.rag.routing.summary import _summary_llm
+from app.rag.routing.summary import summary_llm
 from app.rag.storage.graph_store import get_graph_store
 
 NONE_REPLY = "NONE"
@@ -67,7 +67,10 @@ def community_answers(settings: Settings, question: str, reports: list[str]) -> 
 
     """Answer the question from each report in parallel (map); drop NONE replies."""
 
-    llm = build_llm(settings, model=settings.gemini_summary_model, timeout_ms=60_000)
+    llm = build_llm(
+        settings, model=settings.gemini_summary_model,
+        timeout_ms=settings.graph_broad_map_timeout_ms,
+    )
     wrapped = user_question(question)
 
     def read(report: str) -> str:
@@ -97,7 +100,7 @@ def answer_broad(settings: Settings, question: str, reports: list[str]) -> str |
     if not answers:
         return None
     with timed_stage("graph_broad_reduce"), llm_stage("graph_broad_reduce"):
-        return str(_summary_llm(settings).complete(combine_prompt(question, answers)).text)
+        return str(summary_llm(settings).complete(combine_prompt(question, answers)).text)
 
 
 def stream_broad(settings: Settings, question: str, reports: list[str]) -> Iterator[str] | None:
@@ -107,6 +110,5 @@ def stream_broad(settings: Settings, question: str, reports: list[str]) -> Itera
     answers = community_answers(settings, question, reports)
     if not answers:
         return None
-    with llm_stage("graph_broad_reduce"):  # set only while the stream is created
-        stream = _summary_llm(settings).stream_complete(combine_prompt(question, answers))
-    return (response.delta for response in stream if response.delta)
+    prompt = combine_prompt(question, answers)
+    return stream_text(summary_llm(settings), prompt, "graph_broad_reduce")

@@ -2,13 +2,13 @@
 
 from collections.abc import Iterator
 
-import psycopg
 from fastapi import Depends
 
 from app.config.settings import Settings, get_settings
+from app.db.database import Db, connect_db
 
 
-def get_db(settings: Settings = Depends(get_settings)) -> Iterator[psycopg.Connection]:
+def get_db(settings: Settings = Depends(get_settings)) -> Iterator[Db]:
     """Open an autocommit connection for one request and close it afterwards."""
-    with psycopg.connect(settings.database_url, autocommit=True) as conn:
-        yield conn
+    with connect_db(settings.database_url) as db:
+        yield db

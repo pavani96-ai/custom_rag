@@ -325,6 +325,7 @@ def claim_coverage(claims: list[dict[str, Any]], covered: list[bool | None]) -> 
     pairs = list(zip(claims, covered, strict=True))
 
     def share(group: list[bool | None]) -> float | None:
+        """Return the share of covered claims in the group, or None when it is empty."""
         return sum(1 for value in group if value) / len(group) if group else None
 
     return {

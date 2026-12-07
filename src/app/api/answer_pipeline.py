@@ -7,7 +7,6 @@ domain errors that routes map to HTTP.
 
 import json
 from collections.abc import Generator, Iterator
-from contextlib import closing
 from dataclasses import dataclass
 from uuid import UUID, uuid4
 
@@ -19,7 +18,7 @@ from httpx import RequestError
 from llama_index.core import VectorStoreIndex
 from llama_index.core.base.llms.types import ChatResponse
 from llama_index.llms.google_genai import GoogleGenAI
-from opensearchpy import OpenSearch, OpenSearchException
+from opensearchpy import OpenSearchException
 from pydantic import ValidationError
 
 from app.config.settings import Settings
@@ -31,6 +30,7 @@ from app.db.conversations import (
     create_conversation,
     save_turn,
 )
+from app.db.database import Db, connect_db
 from app.exception_handling.exceptions import EmbeddingError, RerankError
 from app.guardrails.leaks import has_leak
 from app.guardrails.refusals import ANSWER_REFUSAL
@@ -67,7 +67,7 @@ from app.rag.retrieval.retrieval import (
     rerank_passages,
     to_passage,
 )
-from app.rag.storage.vectorstore import build_vector_store
+from app.rag.storage.vectorstore import build_vector_store, search_client
 from app.schema.models import (
     Answer,
     AskIn,
@@ -116,11 +116,11 @@ def _log_provider_failure(stage: str, exc: BaseException) -> None:
 
 
 def search_passages(
-    conn: psycopg.Connection, collection_id: UUID, body: SearchIn, embedder: Embedder,
+    db: Db, collection_id: UUID, body: SearchIn, embedder: Embedder,
     settings: Settings,
 ) -> list[Passage]:
     """Rank passages from ready documents in the collection. 503 when search is unavailable."""
-    document_ids = ready_document_ids(conn, collection_id)
+    document_ids = ready_document_ids(db, collection_id)
     if not document_ids:
         return []
     try:
@@ -135,12 +135,12 @@ def search_passages(
 
 
 def search_reranked(
-    conn: psycopg.Connection, collection_id: UUID, body: SearchIn, embedder: Embedder,
+    db: Db, collection_id: UUID, body: SearchIn, embedder: Embedder,
     settings: Settings,
 ) -> list[Passage]:
     """Return the top body.top_k passages: fused candidates, reranked against the question."""
     candidates = body.model_copy(update={"top_k": settings.rerank_candidates})
-    passages = search_passages(conn, collection_id, candidates, embedder, settings)
+    passages = search_passages(db, collection_id, candidates, embedder, settings)
     ranked = rerank_sources(passages, body.query, body.top_k, settings)
     return [source.passage for source in ranked]
 
@@ -150,11 +150,13 @@ def _run_search(
     settings: Settings,
 ) -> list[Passage]:
     """Open the search client, run the vector and BM25 branches, and return fused passages."""
-    with closing(OpenSearch(hosts=[settings.opensearch_url], timeout=30)) as client:
+    with search_client(settings) as client:
         store = build_vector_store(client, embedder.dimension, settings)
         index = VectorStoreIndex.from_vector_store(
             store,
-            embed_model=JinaLlamaEmbedding(embedder, embedder, settings.embed_batch_size),
+            embed_model=JinaLlamaEmbedding(
+                embedder, embedder, settings.embed_batch_size, settings.jina_embedding_model
+            ),
         )
         matches = fused_search(
             index, client, collection_id, document_ids, body.top_k, body.query, settings,
@@ -184,11 +186,11 @@ def rerank_sources(
 
 
 def generate_answer(
-    conn: psycopg.Connection, collection_id: UUID, question: str, sources: list[CitedPassage],
+    db: Db, collection_id: UUID, question: str, sources: list[CitedPassage],
     settings: Settings,
 ) -> GeneratedAnswer:
     """Ask Gemini for a structured, cited answer. 502 when the reply does not parse."""
-    preferences = collection_prompt_settings(conn, collection_id)
+    preferences = collection_prompt_settings(db, collection_id)
     response = _call_structured_llm(settings, preferences, question, sources)
     try:
         return GeneratedAnswer.model_validate_json(response.message.content or "")
@@ -261,35 +263,35 @@ def answer_from_generated(
 
 
 def resolve_conversation(
-    conn: psycopg.Connection, body: ChatIn, collection_id: UUID, workspace_id: str, user_id: UUID,
+    db: Db, body: ChatIn, collection_id: UUID, workspace_id: str, user_id: UUID,
 ) -> UUID:
     """Return the conversation to continue, or create one for a first turn. 404 if unknown."""
     if body.conversation_id is None:
-        return _create_conversation(conn, body, collection_id, workspace_id, user_id)
-    if conversation_title(conn, body.conversation_id, collection_id, user_id) is None:
+        return _create_conversation(db, body, collection_id, workspace_id, user_id)
+    if conversation_title(db, body.conversation_id, collection_id, user_id) is None:
         raise HTTPException(status_code=404, detail="Unknown conversation.")
     return body.conversation_id
 
 
 def _create_conversation(
-    conn: psycopg.Connection, body: ChatIn, collection_id: UUID, workspace_id: str, user_id: UUID,
+    db: Db, body: ChatIn, collection_id: UUID, workspace_id: str, user_id: UUID,
 ) -> UUID:
     """Create a conversation titled from the first question and return its ID."""
     conversation_id = uuid4()
     create_conversation(
-        conn, conversation_id=conversation_id, workspace_id=workspace_id,
+        db, conversation_id=conversation_id, workspace_id=workspace_id,
         collection_id=collection_id, user_id=user_id, title=body.query[:80],
     )
     return conversation_id
 
 
 def retrieve_for_question(
-    conn: psycopg.Connection, embedder: Embedder, collection_id: UUID, query: str,
+    db: Db, embedder: Embedder, collection_id: UUID, query: str,
     settings: Settings, multihop: bool = False,
 ) -> list[CitedPassage]:
     """Return the reranked passages that may support an answer. Empty when nothing matched."""
     passages = search_passages(
-        conn, collection_id,
+        db, collection_id,
         SearchIn(query=query, top_k=settings.rerank_candidates, multihop=multihop), embedder,
         settings,
     )
@@ -310,9 +312,9 @@ def persist_turn(
     settings: Settings, conversation_id: UUID, question: str, answer: str, citations: list[dict]
 ) -> str:
     """Save one completed turn, then update conversation memory. A memory failure is logged."""
-    with psycopg.connect(settings.database_url, autocommit=True) as conn:
+    with connect_db(settings.database_url) as db:
         message_id = save_turn(
-            conn, conversation_id=conversation_id, question=question, answer=answer,
+            db, conversation_id=conversation_id, question=question, answer=answer,
             citations=citations,
         )
     _record_memory_safely(settings, conversation_id, question, answer)
@@ -408,7 +410,7 @@ def _finish_turn(
 
 
 def _open_turn(
-    conn: psycopg.Connection, body: ChatIn, collection_id: UUID, workspace_id: str,
+    db: Db, body: ChatIn, collection_id: UUID, workspace_id: str,
     settings: Settings, user_id: UUID,
 ) -> tuple[UUID, list[dict], str]:
     """Return the turn's conversation ID, recent history, and summary from conversation memory.
@@ -416,13 +418,13 @@ def _open_turn(
     A new conversation has no earlier messages and no summary. A missing working copy is
     reseeded from the committed transcript first.
     """
-    conversation_id = resolve_conversation(conn, body, collection_id, workspace_id, user_id)
+    conversation_id = resolve_conversation(db, body, collection_id, workspace_id, user_id)
     if body.conversation_id is None:
         return conversation_id, [], ""
     store = PostgresChatStore(database_url=settings.database_url)
     key = str(conversation_id)
     if not store.get_messages(key):
-        rows = all_messages(conn, conversation_id)
+        rows = all_messages(db, conversation_id)
         if rows:
             seed_memory(settings, conversation_id, rows)
     summary, history = split_memory(store.get_messages(key))
@@ -439,19 +441,19 @@ class ChatTurn:
 
 
 def open_chat_turn(
-    conn: psycopg.Connection, body: ChatIn, collection_id: UUID, workspace_id: str,
+    db: Db, body: ChatIn, collection_id: UUID, workspace_id: str,
     settings: Settings, user_id: UUID,
 ) -> ChatTurn:
     """Open the turn's conversation (creating it for a first question) and load its memory."""
     with timed_stage("open_turn"):
         conversation_id, history, summary = _open_turn(
-            conn, body, collection_id, workspace_id, settings, user_id
+            db, body, collection_id, workspace_id, settings, user_id
         )
     return ChatTurn(conversation_id, history, summary)
 
 
 def ask_history(
-    conn: psycopg.Connection, settings: Settings, body: AskIn, collection_id: UUID, user_id: UUID,
+    db: Db, settings: Settings, body: AskIn, collection_id: UUID, user_id: UUID,
 ) -> tuple[list[dict[str, str]], str]:
     """Return the earlier messages and summary an /ask follow-up refers to. Never writes.
 
@@ -462,19 +464,19 @@ def ask_history(
         return [message.model_dump() for message in body.history], ""
     if body.conversation_id is None:
         return [], ""
-    if conversation_title(conn, body.conversation_id, collection_id, user_id) is None:
+    if conversation_title(db, body.conversation_id, collection_id, user_id) is None:
         raise HTTPException(status_code=404, detail="Unknown conversation.")
     stored = PostgresChatStore(database_url=settings.database_url).get_messages(
         str(body.conversation_id)
     )
     if not stored:
-        return all_messages(conn, body.conversation_id), ""
+        return all_messages(db, body.conversation_id), ""
     summary, history = split_memory(stored)
     return history, summary
 
 
 def chat_events(
-    conn: psycopg.Connection, embedder: Embedder, collection_id: UUID, workspace_id: str,
+    db: Db, embedder: Embedder, collection_id: UUID, workspace_id: str,
     body: ChatIn, settings: Settings, user_id: UUID, *, turn: ChatTurn | None = None,
     search_query: str | None = None, multihop: bool = False, clock: StageClock | None = None,
 ) -> Iterator[str]:
@@ -486,15 +488,15 @@ def chat_events(
     multihop (from the router) makes the graph branch read more chunks.
     """
     clock = clock or StageClock()
-    turn = turn or open_chat_turn(conn, body, collection_id, workspace_id, settings, user_id)
+    turn = turn or open_chat_turn(db, body, collection_id, workspace_id, settings, user_id)
     record_query_route("chat")
     query = search_query or body.query
-    sources = retrieve_for_question(conn, embedder, collection_id, query, settings, multihop)
+    sources = retrieve_for_question(db, embedder, collection_id, query, settings, multihop)
     clock.mark("retrieval")
     question = _with_standalone(body.query, query)
     return turn_events(
         llm=_answer_llm(settings) if sources else None,
-        instruction=with_style(STREAM_INSTRUCTION, collection_prompt_settings(conn, collection_id)),
+        instruction=with_style(STREAM_INSTRUCTION, collection_prompt_settings(db, collection_id)),
         settings=settings, conversation_id=turn.conversation_id, question=body.query,
         contents=build_contents(question, turn.history, sources, turn.summary), sources=sources,
         clock=clock,
@@ -509,7 +511,7 @@ def _with_standalone(question: str, standalone: str) -> str:
 
 
 def routed_chat_events(
-    conn: psycopg.Connection, collection_id: UUID, workspace_id: str, body: ChatIn,
+    db: Db, collection_id: UUID, workspace_id: str, body: ChatIn,
     settings: Settings, user_id: UUID, deltas: Iterator[str | ChatStatus], *,
     turn: ChatTurn | None = None, route: str = "sql", clock: StageClock | None = None,
 ) -> Iterator[str]:
@@ -521,7 +523,7 @@ def routed_chat_events(
     closes once the route returns. route labels the first-token time; clock is the request's
     clock, started when the request arrived.
     """
-    turn = turn or open_chat_turn(conn, body, collection_id, workspace_id, settings, user_id)
+    turn = turn or open_chat_turn(db, body, collection_id, workspace_id, settings, user_id)
     return _routed_turn_events(
         settings, turn.conversation_id, body.query, deltas, route, clock or StageClock()
     )

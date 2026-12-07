@@ -93,6 +93,22 @@ def test_rate_limit_gives_up_after_the_retry_budget(monkeypatch) -> None:  # typ
     assert model.calls == 3
 
 
+def test_rate_limit_attempts_and_wait_come_from_settings(monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    """EMBED_RATE_LIMIT_ATTEMPTS and EMBED_RATE_LIMIT_WAIT_S set the retry budget and wait."""
+    waits: list[float] = []
+    monkeypatch.setattr("app.rag.providers.embedder.time.sleep", waits.append)
+    settings = Settings(
+        jina_api_key=SecretStr("test-key"), embed_rate_limit_attempts=2, embed_rate_limit_wait_s=5
+    )
+    embedder = JinaEmbedder(settings, "retrieval.passage")
+    model = RateLimitedModel(failures=99)
+    embedder._model = model
+    with pytest.raises(EmbeddingError):
+        embedder.embed(["a"])
+    assert model.calls == 2
+    assert waits == [5]
+
+
 def test_other_runtime_errors_are_not_retried(monkeypatch) -> None:  # type: ignore[no-untyped-def]
     """Errors that are not rate limits fail on the first attempt without waiting."""
     waits: list[float] = []

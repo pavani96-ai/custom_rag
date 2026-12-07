@@ -11,7 +11,6 @@ second chunk that names the same entity would get no link. MentionRecorder remem
 (chunk, entity) pair during extraction and link_mentions writes the missing links.
 """
 
-import hashlib
 import re
 from typing import Any
 
@@ -37,6 +36,7 @@ from app.rag.storage.graph_store import (
     stored_identity,
 )
 from app.rag.storage.vectorstore import load_all_chunks
+from app.utils.fingerprint import fingerprint, fingerprint_parts
 
 logger = get_logger(__name__)
 LINK_BATCH = 500
@@ -68,10 +68,8 @@ class NormalizeEntities(TransformComponent):
 
 def graph_identity(chunks: list[tuple[str, str]], model: str, max_paths: int) -> str:
     """Hash the ordered chunk IDs and texts, the model, and the settings that shape the graph."""
-    digest = hashlib.sha256(f"{model}\n{GRAPH_VERSION}\n{max_paths}\n".encode())
-    for chunk_id, text in chunks:
-        digest.update(f"{chunk_id}\n{hashlib.sha256(text.encode()).hexdigest()}\n".encode())
-    return digest.hexdigest()
+    texts = [part for chunk_id, text in chunks for part in (chunk_id, fingerprint(text))]
+    return fingerprint_parts([model, str(GRAPH_VERSION), str(max_paths), *texts])
 
 
 class MentionRecorder(TransformComponent):
@@ -169,7 +167,8 @@ def build_document_graph(
     )
     passage = JinaEmbedder(settings, "retrieval.passage")
     embedder = JinaLlamaEmbedding(
-        passage, JinaEmbedder(settings, "retrieval.query"), settings.embed_batch_size
+        passage, JinaEmbedder(settings, "retrieval.query"), settings.embed_batch_size,
+        settings.jina_embedding_model,
     )
     with timed_stage("graph_build"), llm_stage("graph_extract"):
         PropertyGraphIndex(

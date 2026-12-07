@@ -8,12 +8,12 @@ questions are answered by the table routes.
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 
-import psycopg
 from llama_index.core import StorageContext, VectorStoreIndex
 from llama_index.core.schema import TextNode
 from opensearchpy import OpenSearch
 
 from app.config.settings import Settings
+from app.db.database import Db
 from app.db.jobs import record_failure, record_success, set_status
 from app.guardrails.scan import InjectionScanner
 from app.observability import get_logger
@@ -52,22 +52,22 @@ class IndexJob:
 
 
 def index_document(
-    *, conn: psycopg.Connection, storage: ObjectStorage, embedder: Embedder, search: OpenSearch,
+    *, db: Db, storage: ObjectStorage, embedder: Embedder, search: OpenSearch,
     job: IndexJob, settings: Settings,
 ) -> int:
     """Run the full indexing steps for one document and return its chunk count."""
-    reused = _reuse_ready_index(conn, search, job, settings)
+    reused = _reuse_ready_index(db, search, job, settings)
     if reused is not None:
         return reused
 
-    set_status(conn, job.job_id, job.document_id, "running")
+    set_status(db, job.job_id, job.document_id, "running")
     if is_table_file(job.storage_key):
-        return _run_table_steps(conn, storage, embedder, search, job, settings)
-    return _run_steps(conn, storage, embedder, search, job, settings)
+        return _run_table_steps(db, storage, embedder, search, job, settings)
+    return _run_steps(db, storage, embedder, search, job, settings)
 
 
 def _run_steps(
-    conn: psycopg.Connection, storage: ObjectStorage, embedder: Embedder, search: OpenSearch,
+    db: Db, storage: ObjectStorage, embedder: Embedder, search: OpenSearch,
     job: IndexJob, settings: Settings,
 ) -> int:
     """Load, chunk, embed, and write one document, then record success or failure."""
@@ -77,21 +77,21 @@ def _run_steps(
         if not chunks and _ocr_enabled(job.storage_key, settings):
             pages, chunks = _ocr_chunks(data, job.storage_key, job.document_id, settings)
         if not chunks:
-            _record_no_text(conn, job, pages)
+            _record_no_text(db, job, pages)
             return 0
         _clear_old_chunks(search, job, settings)
         _write_chunks(embedder, search, chunks, job, settings)
     except Exception:
         logger.exception("index_failed", job_id=job.job_id, document_id=job.document_id)
-        record_failure(conn, job.job_id, job.document_id)
+        record_failure(db, job.job_id, job.document_id)
         raise
-    record_success(conn, job.job_id, job.document_id, pages)
+    record_success(db, job.job_id, job.document_id, pages)
     logger.info("index_succeeded", job_id=job.job_id, pages=pages, chunks=len(chunks))
     return len(chunks)
 
 
 def _run_table_steps(
-    conn: psycopg.Connection, storage: ObjectStorage, embedder: Embedder, search: OpenSearch,
+    db: Db, storage: ObjectStorage, embedder: Embedder, search: OpenSearch,
     job: IndexJob, settings: Settings,
 ) -> int:
     """Store a table file's sheets as typed tables and index a table card per sheet.
@@ -103,30 +103,30 @@ def _run_table_steps(
     try:
         data = storage.load(job.storage_key)
         _clear_old_chunks(search, job, settings)
-        tables = _index_tables(conn, data, job, settings)
+        tables = _index_tables(db, data, job, settings)
         if not tables:
-            record_failure(conn, job.job_id, job.document_id, TABLE_EMPTY)
+            record_failure(db, job.job_id, job.document_id, TABLE_EMPTY)
             return 0
-        chunks = _table_card_chunks(conn, job, settings)
+        chunks = _table_card_chunks(db, job, settings)
         _write_chunks(embedder, search, chunks, job, settings)
     except ValueError as error:
         logger.warning("index_table_unreadable", job_id=job.job_id, error=str(error))
-        record_failure(conn, job.job_id, job.document_id, TABLE_UNREADABLE.format(error=error))
+        record_failure(db, job.job_id, job.document_id, TABLE_UNREADABLE.format(error=error))
         return 0
     except Exception:
         logger.exception("index_failed", job_id=job.job_id, document_id=job.document_id)
-        record_failure(conn, job.job_id, job.document_id)
+        record_failure(db, job.job_id, job.document_id)
         raise
-    record_success(conn, job.job_id, job.document_id, len(tables))
+    record_success(db, job.job_id, job.document_id, len(tables))
     logger.info("index_tables_succeeded", job_id=job.job_id, tables=len(tables), chunks=len(chunks))
     return len(chunks)
 
 
-def _table_card_chunks(conn: psycopg.Connection, job: IndexJob, settings: Settings) -> list[Chunk]:
+def _table_card_chunks(db: Db, job: IndexJob, settings: Settings) -> list[Chunk]:
     """Write the stored sheets' table cards as search chunks."""
     with timed_stage("table_cards"):
         cards = table_cards(
-            conn, job.document_id, job.filename, settings.table_card_max_values,
+            db, job.document_id, job.filename, settings.table_card_max_values,
             settings.chunk_chars,
         )
         chunks = build_table_card_chunks(job.document_id, cards)
@@ -142,40 +142,39 @@ NO_TEXT_MESSAGE = (
 )
 
 
-def _record_no_text(conn: psycopg.Connection, job: IndexJob, pages: int) -> None:
+def _record_no_text(db: Db, job: IndexJob, pages: int) -> None:
     """Mark a document failed when parsing finds no text, so it is never shown as ready."""
     logger.warning("index_no_text", job_id=job.job_id, document_id=job.document_id, pages=pages)
-    record_failure(conn, job.job_id, job.document_id, NO_TEXT_MESSAGE)
+    record_failure(db, job.job_id, job.document_id, NO_TEXT_MESSAGE)
 
 
 def _reuse_ready_index(
-    conn: psycopg.Connection, search: OpenSearch, job: IndexJob, settings: Settings
+    db: Db, search: OpenSearch, job: IndexJob, settings: Settings
 ) -> int | None:
     """Return the existing chunk count when a ready document is already indexed, else None.
 
     A ready table file is reused only when both its typed tables and its chunks exist.
     """
     job_id, document_id = job.job_id, job.document_id
-    with conn.cursor() as cur:
-        cur.execute("SELECT status FROM documents WHERE id = %s", (document_id,))
-        row = cur.fetchone()
-    if row != ("ready",):
+    status = db.query_value("SELECT status FROM documents WHERE id = %s", (document_id,))
+    if status != "ready":
         return None
-    if is_table_file(job.storage_key) and not _has_tables(conn, document_id):
+    if is_table_file(job.storage_key) and not _has_tables(db, document_id):
         return None
     chunk_count = count_chunks(search, document_id, settings)
     if not chunk_count:
         return None
-    set_status(conn, job_id, document_id, "succeeded")
+    set_status(db, job_id, document_id, "succeeded")
     logger.info("index_reused", job_id=job_id, document_id=document_id, chunks=chunk_count)
     return chunk_count
 
 
-def _has_tables(conn: psycopg.Connection, document_id: str) -> bool:
+def _has_tables(db: Db, document_id: str) -> bool:
     """Return True when the document has at least one stored dataset table."""
-    with conn.cursor() as cur:
-        cur.execute("SELECT 1 FROM dataset_tables WHERE document_id = %s LIMIT 1", (document_id,))
-        return cur.fetchone() is not None
+    found = db.query_value(
+        "SELECT 1 FROM dataset_tables WHERE document_id = %s LIMIT 1", (document_id,)
+    )
+    return found is not None
 
 
 def _load_chunks(
@@ -242,18 +241,20 @@ def _write_chunks(
         record_step(input={"chunks": len(nodes)})
         VectorStoreIndex(
             nodes, storage_context=storage,
-            embed_model=JinaLlamaEmbedding(embedder, embedder, settings.embed_batch_size),
+            embed_model=JinaLlamaEmbedding(
+                embedder, embedder, settings.embed_batch_size, settings.jina_embedding_model
+            ),
             show_progress=False,
         )
 
 
 def _index_tables(
-    conn: psycopg.Connection, data: bytes, job: IndexJob, settings: Settings
+    db: Db, data: bytes, job: IndexJob, settings: Settings
 ) -> list[str]:
     """Store a table file's sheets as typed tables and return their names."""
     with timed_stage("index_tables"):
         tables = index_tables(
-            conn=conn, data=data, suffix=PurePosixPath(job.storage_key).suffix,
+            db=db, data=data, suffix=PurePosixPath(job.storage_key).suffix,
             collection_id=job.collection_id, document_id=job.document_id, settings=settings,
         )
         record_step(output={"tables": len(tables or [])})

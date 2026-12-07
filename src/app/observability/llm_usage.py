@@ -23,6 +23,7 @@ from llama_index.core.instrumentation.events.llm import (
     LLMCompletionEndEvent,
     LLMCompletionStartEvent,
 )
+from llama_index.core.llms import LLM
 
 from app.config.settings import Settings, get_settings
 from app.observability import get_logger
@@ -46,6 +47,17 @@ def llm_stage(name: str) -> Iterator[None]:
         yield
     finally:
         _stage.reset(token)
+
+
+def stream_text(llm: LLM, prompt: str, stage: str) -> Iterator[str]:
+    """Start one streamed completion under a stage label and return its text pieces.
+
+    The stage is set only while the stream is created: a generator resumed across yields can
+    run in another context, where resetting the context variable raises ValueError.
+    """
+    with llm_stage(stage):
+        stream = llm.stream_complete(prompt)
+    return (response.delta for response in stream if response.delta)
 
 
 def current_stage() -> str:

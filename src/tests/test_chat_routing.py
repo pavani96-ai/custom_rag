@@ -33,6 +33,11 @@ def _route_chat(monkeypatch, decision, **patches) -> question_router.RoutedChat 
     return question_router.routed_chat_answer(Mock(), Mock(), uuid4(), "Question?", settings)
 
 
+def chat_settings() -> Mock:
+    """Settings for a chat request: a mock with a real question-rail pool size."""
+    return Mock(guardrails_question_workers=1)
+
+
 def _patch_turn(monkeypatch, conversation_id=None) -> dict:
     """Patch the conversation open and the save; return the dict that collects the save."""
     saved: dict = {}
@@ -74,7 +79,7 @@ def _two_step_plan() -> QueryPlan:
 
 def _no_database(monkeypatch) -> None:
     """Make the stream's own database connection a fake."""
-    monkeypatch.setattr(question_router.psycopg, "connect", lambda *args, **kwargs: MagicMock())
+    monkeypatch.setattr(question_router, "connect_db", lambda *args, **kwargs: MagicMock())
 
 
 def test_routed_chat_answer_streams_progress_then_the_multistep_answer(monkeypatch) -> None:
@@ -303,7 +308,7 @@ def test_chat_stream_routes_the_rewritten_follow_up(monkeypatch) -> None:
     )
     monkeypatch.setattr(routes, "chat_events", document_events)
     body = SimpleNamespace(query="What is their average rate?", conversation_id=uuid4())
-    routes.chat_stream(uuid4(), body, Mock(), Mock(), Mock(), uuid4())
+    routes.chat_stream(uuid4(), body, Mock(), Mock(), chat_settings(), uuid4())
     assert asked == ["Average hourly rate at store S03?"]
     kwargs = document_events.call_args.kwargs
     assert kwargs["turn"] is turn
@@ -321,7 +326,7 @@ def test_chat_stream_uses_routed_path_when_router_answers(monkeypatch) -> None:
     monkeypatch.setattr(routes, "routed_chat_events", routed_events)
     monkeypatch.setattr(routes, "chat_events", document_events)
     body = SimpleNamespace(query="How many?", conversation_id=None)
-    routes.chat_stream(uuid4(), body, Mock(), Mock(), Mock(), uuid4())
+    routes.chat_stream(uuid4(), body, Mock(), Mock(), chat_settings(), uuid4())
     routed_events.assert_called_once()
     document_events.assert_not_called()
 
@@ -335,7 +340,7 @@ def test_chat_stream_uses_document_path_otherwise(monkeypatch) -> None:
     monkeypatch.setattr(routes, "routed_chat_events", routed_events)
     monkeypatch.setattr(routes, "chat_events", document_events)
     body = SimpleNamespace(query="Why?", conversation_id=None)
-    routes.chat_stream(uuid4(), body, Mock(), Mock(), Mock(), uuid4())
+    routes.chat_stream(uuid4(), body, Mock(), Mock(), chat_settings(), uuid4())
     document_events.assert_called_once()
     routed_events.assert_not_called()
 
@@ -379,7 +384,7 @@ def test_chat_stream_starts_the_clock_before_rewrite_and_routing(monkeypatch) ->
     routed_events = Mock(return_value=iter([]))
     monkeypatch.setattr(routes, "routed_chat_events", routed_events)
     body = SimpleNamespace(query="How many?", conversation_id=None)
-    routes.chat_stream(uuid4(), body, Mock(), Mock(), Mock(), uuid4())
+    routes.chat_stream(uuid4(), body, Mock(), Mock(), chat_settings(), uuid4())
     assert order == ["clock", "rewrite", "route"]
     assert routed_events.call_args.kwargs["clock"] is clocks[0]
     assert routed_events.call_args.kwargs["route"] == "sql"

@@ -13,13 +13,15 @@ from opentelemetry import metrics as otel_metrics
 from opentelemetry.metrics import CallbackOptions, Observation
 
 from app.config.settings import Settings
+from app.db.database import connect_db
 from app.observability.logs import get_logger
 from app.observability.metrics import METER_NAME
 
 CELERY_QUEUE = "celery"
 DOCUMENT_STATUSES = ("queued", "processing", "ready", "failed")
+# A scrape must not hang on a slow store: seconds to connect and to wait for a reply.
 CONNECT_TIMEOUT_SECONDS = 2
-DOCUMENTS_BY_STATUS_SQL = "SELECT status, count(*) FROM documents GROUP BY status"
+DOCUMENTS_BY_STATUS_SQL = "SELECT status, count(*) AS count FROM documents GROUP BY status"
 FRESHNESS_SQL = (
     "SELECT EXTRACT(EPOCH FROM now() - max(updated_at)) FROM documents WHERE status = 'ready'"
 )
@@ -48,7 +50,8 @@ def read_queue_depth(redis_url: str) -> int | None:
     """Return the number of jobs waiting in the ingestion queue, or None if Redis cannot answer."""
     try:
         client = redis.Redis.from_url(
-            redis_url, socket_connect_timeout=CONNECT_TIMEOUT_SECONDS, socket_timeout=2
+            redis_url, socket_connect_timeout=CONNECT_TIMEOUT_SECONDS,
+            socket_timeout=CONNECT_TIMEOUT_SECONDS,
         )
         try:
             return int(client.llen(CELERY_QUEUE))
@@ -62,25 +65,23 @@ def read_queue_depth(redis_url: str) -> int | None:
 def read_document_counts(database_url: str) -> dict[str, int] | None:
     """Return the document count for each status, or None if PostgreSQL cannot answer."""
     try:
-        with psycopg.connect(database_url, connect_timeout=CONNECT_TIMEOUT_SECONDS) as conn:
-            rows = conn.execute(DOCUMENTS_BY_STATUS_SQL).fetchall()
+        with connect_db(database_url, connect_timeout=CONNECT_TIMEOUT_SECONDS) as db:
+            rows = db.query(DOCUMENTS_BY_STATUS_SQL)
     except psycopg.Error:
         logger.warning("gauge_read_failed", gauge="documents")
         return None
-    return {status: int(count) for status, count in rows}
+    return {row["status"]: int(row["count"]) for row in rows}
 
 
 def read_freshness_seconds(database_url: str) -> float | None:
     """Return the age in seconds of the newest ready document, or None when there is none."""
     try:
-        with psycopg.connect(database_url, connect_timeout=CONNECT_TIMEOUT_SECONDS) as conn:
-            row = conn.execute(FRESHNESS_SQL).fetchone()
+        with connect_db(database_url, connect_timeout=CONNECT_TIMEOUT_SECONDS) as db:
+            age = db.query_value(FRESHNESS_SQL)
     except psycopg.Error:
         logger.warning("gauge_read_failed", gauge="index_freshness")
         return None
-    if row is None or row[0] is None:
-        return None
-    return float(row[0])
+    return None if age is None else float(age)
 
 
 def document_observations(counts: dict[str, int] | None) -> list[Observation]:
@@ -94,6 +95,7 @@ def _queue_depth_callback(settings: Settings) -> Callable[[CallbackOptions], lis
     """Build the scrape-time callback for the queue depth gauge."""
 
     def callback(_options: CallbackOptions) -> list[Observation]:
+        """Read the queue depth; no sample when Redis cannot answer."""
         depth = read_queue_depth(settings.redis_url)
         return [] if depth is None else [Observation(depth, {"queue": CELERY_QUEUE})]
 
@@ -104,6 +106,7 @@ def _documents_callback(settings: Settings) -> Callable[[CallbackOptions], list[
     """Build the scrape-time callback for the documents-by-status gauge."""
 
     def callback(_options: CallbackOptions) -> list[Observation]:
+        """Read the document counts by status."""
         return document_observations(read_document_counts(settings.database_url))
 
     return callback
@@ -113,6 +116,7 @@ def _freshness_callback(settings: Settings) -> Callable[[CallbackOptions], list[
     """Build the scrape-time callback for the index freshness gauge."""
 
     def callback(_options: CallbackOptions) -> list[Observation]:
+        """Read the newest ready document's age; no sample when there is none."""
         seconds = read_freshness_seconds(settings.database_url)
         return [] if seconds is None else [Observation(seconds)]
 

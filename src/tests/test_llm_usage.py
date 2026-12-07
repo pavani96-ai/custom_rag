@@ -135,3 +135,23 @@ def test_install_adds_one_handler(monkeypatch: pytest.MonkeyPatch) -> None:
     llm_usage.install_usage_logging()
     llm_usage.install_usage_logging()
     assert len(added) == 1
+
+
+def test_stream_text_labels_the_call_and_skips_empty_pieces() -> None:
+    """The stream is created under the stage, and empty deltas are dropped."""
+    seen: list[str] = []
+
+    class FakeLlm:
+        """Record the stage active when the stream is created."""
+
+        def stream_complete(self, prompt: str) -> Any:
+            """Return three pieces, one of them empty."""
+            seen.append(llm_usage.current_stage())
+            return iter([SimpleNamespace(delta="a"), SimpleNamespace(delta=""),
+                         SimpleNamespace(delta="b")])
+
+    llm: Any = FakeLlm()
+    pieces = list(llm_usage.stream_text(llm, "prompt", "plan_synthesis"))
+    assert pieces == ["a", "b"]
+    assert seen == ["plan_synthesis"]
+    assert llm_usage.current_stage() == llm_usage.DEFAULT_STAGE

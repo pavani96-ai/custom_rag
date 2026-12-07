@@ -1,6 +1,5 @@
 """Original-file storage for uploads: local folder in local mode, Cloud Storage otherwise."""
 
-import hashlib
 import re
 from pathlib import Path, PurePosixPath
 from typing import Protocol
@@ -11,6 +10,7 @@ from fastapi import Depends
 from app.config.settings import Settings, get_settings
 from app.exception_handling.exceptions import OriginalNotStoredError, StorageError
 from app.schema.models import UploadResult
+from app.utils.fingerprint import fingerprint
 
 _SUFFIX_PATTERN = re.compile(r"^\.[a-z0-9]{1,10}$")
 
@@ -150,7 +150,7 @@ def store_original(
     storage: ObjectStorage, collection_id: UUID, filename: str, data: bytes
 ) -> UploadResult:
     """Store one validated original under a key derived from its SHA-256 hash."""
-    digest = hashlib.sha256(data).hexdigest()
+    digest = fingerprint(data)
     key = original_key(collection_id, digest, file_suffix(filename))
     try:
         storage.save(key, data)

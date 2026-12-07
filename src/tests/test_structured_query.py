@@ -17,6 +17,7 @@ import psycopg
 import pytest
 
 from app.config.settings import Settings
+from app.db.database import Db
 from app.db.dataset_access import collection_role
 from app.observability.llm_usage import current_stage
 from app.rag.structured import query, sql_query, table_schema
@@ -56,6 +57,7 @@ class FakeCursor:
         self.conn = conn
         self.rows: list[tuple[Any, ...]] = []
         self.description: list[SimpleNamespace] | None = None
+        self.rowcount = 0
 
     def __enter__(self) -> "FakeCursor":
         """Return self so the cursor works as a context manager."""
@@ -173,7 +175,7 @@ def ask(
     llm = ScriptedLLM(replies)
     conn = FakeConnection(results, samples={"d_sales": [(1, Decimal("10.50"), "pen")]})
     result = sql_query.ask_dataset_sql(
-        **{"settings": Settings(), "llm": llm, "conn": conn, "collection_id": COLLECTION,
+        **{"settings": Settings(), "llm": llm, "db": Db(conn), "collection_id": COLLECTION,
            "tables": tables, "question": "Q?", **kwargs}
     )
     return result, llm, conn
@@ -371,41 +373,34 @@ def test_table_answer_puts_the_value_under_the_lead() -> None:
     assert query.table_answer(" 42\n") == "Computed from the table:\n\n42"
 
 
-class MetadataConnection:
-    """App connection that answers the dataset_tables and dataset_child_tables lookups."""
+DATASET_KEYS = ("id", "row_count", "columns")
+CHILD_KEYS = {
+    4: ("column_name", "table_name", "columns", "shape"), 3: ("column_name", "columns", "shape"),
+}
+
+
+class MetadataDb:
+    """App Db that answers the dataset_tables and dataset_child_tables lookups."""
 
     def __init__(self, dataset: tuple | None, children: list[tuple]) -> None:
         self.dataset = dataset
         self.children = children
 
-    def cursor(self) -> "MetadataConnection":
-        """Return self as the cursor."""
-        return self
-
-    def __enter__(self) -> "MetadataConnection":
-        """Return self."""
-        return self
-
-    def __exit__(self, *_exc: object) -> None:
-        """Nothing to close."""
-
-    def execute(self, statement: str, params: object = None) -> None:
-        """Remember which table was asked for."""
-        self.last = statement
-
-    def fetchone(self) -> tuple | None:
+    def query_one(self, statement: str, params: object = None) -> dict | None:
         """Return the dataset row."""
-        return self.dataset
+        if self.dataset is None:
+            return None
+        return dict(zip(DATASET_KEYS, self.dataset, strict=True))
 
-    def fetchall(self) -> list[tuple]:
+    def query(self, statement: str, params: object = None) -> list[dict]:
         """Return the child rows."""
-        return self.children
+        return [dict(zip(CHILD_KEYS[len(row)], row, strict=True)) for row in self.children]
 
 
 def test_table_set_adds_child_tables_and_hides_their_text_column() -> None:
     """A dataset's child tables are named for SQL and its nested text column is hidden."""
     children = [("items", "d_child", [column("sku", "text")], "dict_list")]
-    conn = MetadataConnection((uuid4(), 4, [column("items", "text")]), children)
+    conn = MetadataDb((uuid4(), 4, [column("items", "text")]), children)
     found = table_schema.table_set(conn, COLLECTION, [("orders", "d_main")])  # type: ignore
     assert found is not None and found.row_count == 4
     assert found.names() == {"orders": "d_main", "orders_items": "d_child"}
@@ -415,7 +410,7 @@ def test_table_set_adds_child_tables_and_hides_their_text_column() -> None:
 
 def test_table_set_is_none_for_a_table_outside_the_collection() -> None:
     """A table that is not registered in the collection is never described or read."""
-    conn = MetadataConnection(None, [])
+    conn = MetadataDb(None, [])
     assert table_schema.table_set(conn, COLLECTION, [("t", "d_x")]) is None  # type: ignore
 
 
@@ -426,7 +421,7 @@ def test_nested_notes_come_from_child_table_metadata() -> None:
         ("customer", [column("city", "text")], "dict"),
         ("tags", [column("value", "text")], "value_list"),
     ]
-    notes = table_schema.nested_column_notes(MetadataConnection(None, rows), "d_x")  # type: ignore
+    notes = table_schema.nested_column_notes(MetadataDb(None, rows), "d_x")  # type: ignore
     assert notes == {
         "items": "list of records with fields sku, qty", "customer": "record with fields city",
         "tags": "list of values",
@@ -439,7 +434,7 @@ def test_answer_from_dataset_returns_none_for_table_outside_collection() -> None
     result = query.answer_from_dataset(
         settings=Settings(readonly_database_url="postgresql://unused"),
         llm=llm,
-        app_conn=MetadataConnection(None, []),  # type: ignore[arg-type]
+        app_db=MetadataDb(None, []),  # type: ignore[arg-type]
         collection_id=uuid4(),
         table_name="d_missing",
         question="Total?",
@@ -457,14 +452,14 @@ def test_answer_from_dataset_passes_settings(monkeypatch: pytest.MonkeyPatch) ->
     def fake_readonly(settings: Settings) -> Iterator[str]:
         yield "readonly"
 
-    monkeypatch.setattr(query, "readonly_connection", fake_readonly)
-    monkeypatch.setattr(query, "table_set", lambda conn, cid, tables: sales_tables())
+    monkeypatch.setattr(query, "readonly_db", fake_readonly)
+    monkeypatch.setattr(query, "table_set", lambda db, cid, tables: sales_tables())
     monkeypatch.setattr(query, "ask_dataset_sql", lambda **kwargs: captured.update(kwargs))
     query.answer_from_dataset(
-        settings=settings, llm=None, app_conn=Mock(), collection_id=COLLECTION,
+        settings=settings, llm=None, app_db=Mock(), collection_id=COLLECTION,
         table_name="d_sales", question="Total?", params={"item": "ink"},
     )
-    assert captured["conn"] == "readonly"
+    assert captured["db"] == "readonly"
     assert captured["collection_id"] == COLLECTION
     assert captured["settings"] is settings
     assert captured["params"] == {"item": "ink"}
@@ -477,7 +472,7 @@ def test_answer_from_datasets_needs_every_table(monkeypatch: pytest.MonkeyPatch)
     result = query.answer_from_datasets(
         settings=Settings(),
         llm=Mock(),
-        app_conn=MetadataConnection(None, []),  # type: ignore[arg-type]
+        app_db=MetadataDb(None, []),  # type: ignore[arg-type]
         collection_id=uuid4(),
         tables=[("orders", "d_1"), ("inventory", "d_2")],
         question="Q?",
@@ -486,21 +481,26 @@ def test_answer_from_datasets_needs_every_table(monkeypatch: pytest.MonkeyPatch)
     called.assert_not_called()
 
 
-def test_readonly_connection_sets_read_only_and_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The table is read over a read-only connection with a statement timeout."""
+def test_readonly_db_sets_read_only_and_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The table is read over a read-only connection limited to TABLE_SQL_TIMEOUT_MS."""
     captured: dict = {}
 
-    def fake_connect(url: str, **kwargs: object) -> str:
+    @contextmanager
+    def fake_connect(url: str, **kwargs: object) -> Iterator[str]:
+        """Record the connection arguments."""
         captured["url"] = url
         captured.update(kwargs)
-        return "conn"
+        yield "db"
 
-    monkeypatch.setattr(query.psycopg, "connect", fake_connect)
-    settings = Settings(readonly_database_url="postgresql://reader@db/rag")
-    assert query.readonly_connection(settings) == "conn"
+    monkeypatch.setattr(query, "connect_db", fake_connect)
+    settings = Settings(
+        readonly_database_url="postgresql://reader@db/rag", table_sql_timeout_ms=7000
+    )
+    with query.readonly_db(settings) as db:
+        assert db == "db"
     assert captured["url"] == "postgresql://reader@db/rag"
     assert "default_transaction_read_only=on" in captured["options"]
-    assert f"statement_timeout={query.STATEMENT_TIMEOUT_MS}" in captured["options"]
+    assert "statement_timeout=7000" in captured["options"]
 
 
 def test_prompt_asks_for_exact_values_over_patterns() -> None:

@@ -23,8 +23,6 @@ from app.schema.models import CitedPassage, Passage
 
 logger = get_logger(__name__)
 
-# Reciprocal rank fusion constant. 60 is the standard value from the original RRF paper.
-
 
 def build_search_filters(collection_id: str, document_ids: list[str]) -> MetadataFilters:
     """Scope a search to one collection and to the given ready documents."""
@@ -71,7 +69,7 @@ def fused_search(
         if graph is not None:
             branches.append(graph.result())
             weights.append(graph_weight)
-        fused = weighted_fusion(branches, weights, top_k)
+        fused = weighted_fusion(branches, weights, top_k, settings.retrieval_rrf_k)
         record_step(output=_hits_view(fused))
     return fused
 
@@ -127,37 +125,27 @@ def _keyword_branch(
 
 
 def weighted_fusion(
-    branches: list[list[NodeWithScore]], weights: list[float], top_k: int
+    branches: list[list[NodeWithScore]], weights: list[float], top_k: int, rrf_k: int = 60
 ) -> list[NodeWithScore]:
-    """Merge branches with weights after rescaling each branch's scores to 0..1.
+    """Merge branches with weighted reciprocal rank fusion.
 
-    Each branch is min-max rescaled, as LlamaIndex's relative_score mode does. A branch whose
-    scores are all equal counts as 1.0 for every node. A node missing from a branch gets 0
-    from that branch. The weights are the only tuning knobs.
+    A node at rank r (from 1) in a branch adds weight / (rrf_k + r). Ranks, not raw scores,
+    are merged, so a node one branch ranks high keeps its place even when another branch's
+    top scores are larger (min-max score fusion dropped graph-only finds; 2026-12-07). A node
+    missing from a branch gets nothing from that branch. The weights and rrf_k are the knobs.
     """
     fused_scores: dict[str, float] = {}
     first_copy: dict[str, NodeWithScore] = {}
     for branch, weight in zip(branches, weights, strict=True):
-        scaled_scores = _rescale([match.get_score() for match in branch])
-        for match, scaled in zip(branch, scaled_scores, strict=True):
+        for rank, match in enumerate(branch, start=1):
             node_id = match.node.node_id
-            fused_scores[node_id] = fused_scores.get(node_id, 0.0) + weight * scaled
+            fused_scores[node_id] = fused_scores.get(node_id, 0.0) + weight / (rrf_k + rank)
             first_copy.setdefault(node_id, match)
     ordered_ids = sorted(fused_scores, key=lambda node_id: fused_scores[node_id], reverse=True)
     return [
         NodeWithScore(node=first_copy[node_id].node, score=fused_scores[node_id])
         for node_id in ordered_ids[:top_k]
     ]
-
-
-def _rescale(scores: list[float]) -> list[float]:
-    """Min-max rescale scores to 0..1. Equal scores all become 1.0."""
-    if not scores:
-        return []
-    low, high = min(scores), max(scores)
-    if high == low:
-        return [1.0 for _ in scores]
-    return [(score - low) / (high - low) for score in scores]
 
 
 def to_passage(match: NodeWithScore) -> Passage:

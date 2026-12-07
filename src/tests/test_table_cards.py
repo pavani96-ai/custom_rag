@@ -1,7 +1,9 @@
 """Table cards: what document search indexes for a table file instead of its rows."""
 
+from types import SimpleNamespace
 from typing import Any
 
+from app.db.database import Db
 from app.rag.structured.table_schema import table_cards
 
 COLUMNS = [
@@ -17,8 +19,10 @@ class CardCursor:
     """Answers the card queries by their text: sheets, child tables, sample rows, key values."""
 
     def __init__(self, log: list[tuple[str, Any]]) -> None:
+        """Share the connection's statement log."""
         self.log = log
         self.rows: list[tuple[Any, ...]] = []
+        self.description: list[SimpleNamespace] = []
 
     def __enter__(self) -> "CardCursor":
         """Return self so the cursor works as a context manager."""
@@ -31,7 +35,10 @@ class CardCursor:
         """Record the statement and load the rows it would return."""
         text = statement if isinstance(statement, str) else statement.as_string(None)
         self.log.append((text, params))
+        self.description = []
         if "FROM dataset_tables" in text:
+            names = ["id", "sheet_name", "table_name", "row_count", "columns"]
+            self.description = [SimpleNamespace(name=name) for name in names]
             self.rows = [("ds-1", "annual", STORED, 5575, COLUMNS)]
         elif "dataset_child_tables" in text:
             self.rows = []
@@ -44,11 +51,16 @@ class CardCursor:
         """Return the loaded rows."""
         return self.rows
 
+    def fetchmany(self, size: int) -> list[tuple[Any, ...]]:
+        """Return up to size loaded rows."""
+        return self.rows[:size]
+
 
 class CardConnection:
     """A connection whose cursors share one statement log."""
 
     def __init__(self) -> None:
+        """Start an empty statement log."""
         self.log: list[tuple[str, Any]] = []
 
     def cursor(self) -> CardCursor:
@@ -59,7 +71,8 @@ class CardConnection:
 def test_card_describes_the_table_and_lists_key_values_without_rows() -> None:
     """The card names the file and sheet, lists columns, values and samples, never the rows."""
     conn = CardConnection()
-    cards = table_cards(conn, "doc-1", "annual_statements.csv", 40, 120)  # type: ignore[arg-type]
+    db = Db(conn)  # type: ignore[arg-type]
+    cards = table_cards(db, "doc-1", "annual_statements.csv", 40, 120)
     assert [card.sheet for card in cards] == ["annual"]
     texts = cards[0].texts
     header = "Table file annual_statements.csv, sheet annual: 5575 rows."
@@ -77,7 +90,8 @@ def test_card_describes_the_table_and_lists_key_values_without_rows() -> None:
 def test_key_values_are_capped_and_only_for_varied_text_columns() -> None:
     """Only text columns too varied to list get a value run, read with the cap as a parameter."""
     conn = CardConnection()
-    cards = table_cards(conn, "doc-1", "annual_statements.csv", 5, 800)  # type: ignore[arg-type]
+    db = Db(conn)  # type: ignore[arg-type]
+    cards = table_cards(db, "doc-1", "annual_statements.csv", 5, 800)
     distinct = [(text, params) for text, params in conn.log if "DISTINCT" in text]
     assert len(distinct) == 1 and '"ticker"' in distinct[0][0] and distinct[0][1] == (5,)
     assert cards[0].texts[-1].endswith("T000, T001, T002, T003, T004")

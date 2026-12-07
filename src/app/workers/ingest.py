@@ -3,9 +3,9 @@
 from dataclasses import dataclass
 from uuid import UUID
 
-import psycopg
 from psycopg import errors
 
+from app.db.database import Db
 from app.db.jobs import (
     ExistingDocument,
     RetryCandidate,
@@ -30,7 +30,7 @@ class QueueResult:
 
 
 def queue_document(
-    conn: psycopg.Connection, storage: ObjectStorage, collection_id: UUID, workspace_id: str,
+    db: Db, storage: ObjectStorage, collection_id: UUID, workspace_id: str,
     item: IngestItem,
 ) -> QueueResult:
     """Queue a stored original for indexing, or reuse the unfailed document with the same bytes.
@@ -39,36 +39,36 @@ def queue_document(
     loses the insert race (unique index violation) also gets the winner's document.
     """
     storage_key = require_original(storage, collection_id, item.upload_id, item.filename)
-    existing = find_active_document(conn, collection_id, item.upload_id)
+    existing = find_active_document(db, collection_id, item.upload_id)
     if existing is not None:
         return _duplicate(existing)
     try:
         document_id, job_id = insert_queued(
-            conn, workspace_id=workspace_id, collection_id=collection_id, item=item,
+            db, workspace_id=workspace_id, collection_id=collection_id, item=item,
             storage_key=storage_key,
         )
     except errors.UniqueViolation:
-        winner = find_active_document(conn, collection_id, item.upload_id)
+        winner = find_active_document(db, collection_id, item.upload_id)
         if winner is None:
             raise
         return _duplicate(winner)
     _send_job(job_id, document_id, collection_id, workspace_id, item.filename, storage_key)
-    mark_published(conn, job_id)
+    mark_published(db, job_id)
     return QueueResult(document_id, job_id, item.filename, "queued")
 
 
 def requeue_document(
-    conn: psycopg.Connection, collection_id: UUID, candidate: RetryCandidate
+    db: Db, collection_id: UUID, candidate: RetryCandidate
 ) -> QueueResult | None:
     """Queue a failed or empty document again. Return None when another request got there first."""
-    job_id = reset_for_retry(conn, collection_id, candidate)
+    job_id = reset_for_retry(db, collection_id, candidate)
     if job_id is None:
         return None
     _send_job(
         job_id, candidate.document_id, collection_id, candidate.workspace_id, candidate.filename,
         candidate.storage_key,
     )
-    mark_published(conn, job_id)
+    mark_published(db, job_id)
     return QueueResult(candidate.document_id, job_id, candidate.filename, "queued")
 
 

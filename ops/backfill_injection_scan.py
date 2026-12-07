@@ -9,26 +9,23 @@ rail), and sets `injection_risk` and `injection_reason` on the flagged ones in p
 """
 
 import sys
-from contextlib import closing
 from uuid import UUID
-
-import psycopg
-from opensearchpy import OpenSearch
 
 from app.config.settings import get_settings
 from app.db.collections import ready_document_ids
+from app.db.database import connect_db
 from app.guardrails.scan import REASON_KEY, RISK_KEY, scan_chunks
-from app.rag.storage.vectorstore import load_all_chunks
+from app.rag.storage.vectorstore import load_all_chunks, search_client
 
 
 def main() -> None:
     """Scan every ready document of the collection and print how many chunks were flagged."""
     collection_id = str(UUID(sys.argv[1]))
     settings = get_settings()
-    with psycopg.connect(settings.database_url) as conn:
-        document_ids = ready_document_ids(conn, collection_id)
+    with connect_db(settings.database_url) as db:
+        document_ids = ready_document_ids(db, collection_id)
     flagged = 0
-    with closing(OpenSearch(hosts=[settings.opensearch_url], timeout=60)) as client:
+    with search_client(settings, settings.opensearch_worker_timeout_s) as client:
         for document_id in document_ids:
             flagged += _scan_document(client, settings, document_id)
         client.indices.refresh(index=settings.opensearch_index_name)

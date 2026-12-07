@@ -6,9 +6,11 @@ PostgreSQL is a fake connection that records every statement and copied row.
 from collections.abc import Iterator
 from contextlib import contextmanager
 from decimal import Decimal
+from types import SimpleNamespace
 from typing import Any
 from uuid import UUID
 
+from app.db.database import Db
 from app.rag.structured import load
 from app.rag.structured.flatten import nested_children
 from app.rag.structured.parse import ColumnSpec, Sheet
@@ -27,6 +29,8 @@ class RecordingCursor:
 
     def __init__(self, conn: "RecordingConnection") -> None:
         self.conn = conn
+        self.description = [SimpleNamespace(name="found")]
+        self.rowcount = 0
 
     def __enter__(self) -> "RecordingCursor":
         """Return self."""
@@ -93,7 +97,7 @@ def write(role_exists: bool) -> RecordingConnection:
     """Write the orders sheet into a recording connection and return it."""
     conn = RecordingConnection(role_exists)
     load.write_sheets(
-        conn,
+        Db(conn),
         collection_id=COLLECTION,
         document_id="doc-1",
         sheets=[orders_sheet()],  # type: ignore

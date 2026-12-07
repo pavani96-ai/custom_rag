@@ -14,7 +14,6 @@ Rebuilt only when the collection's set of document graphs (their identities) cha
 """
 
 import contextvars
-import hashlib
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
@@ -31,6 +30,7 @@ from app.rag.graph.search import load_chunk_nodes
 from app.rag.prompts.prompts import REPORT_PROMPT
 from app.rag.providers.llm import build_llm
 from app.rag.storage.graph_store import ENTITY_LABEL, get_graph_store
+from app.utils.fingerprint import fingerprint_parts
 
 logger = get_logger(__name__)
 COMMUNITY_LABEL = "Community"
@@ -75,14 +75,13 @@ def collection_mentions(store: Any, collection_id: str) -> list[tuple[str, str, 
 def collection_identity(store: Any, collection_id: str, settings: Settings) -> str:
     """Hash the collection's document graph identities and the settings that shape reports."""
     rows = store.structured_query(GRAPHS_QUERY, param_map={"collection_id": collection_id})
-    digest = hashlib.sha256(
-        f"{COLLECTION_COMMUNITY_VERSION}\n{settings.gemini_summary_model}\n"
-        f"{settings.graph_community_min_size}\n{settings.graph_collection_community_max}\n"
-        f"{settings.graph_community_report_words}\n".encode()
-    )
-    for row in rows or []:
-        digest.update(f"{row['document_id']}:{row['identity']}\n".encode())
-    return digest.hexdigest()
+    shape = [
+        COLLECTION_COMMUNITY_VERSION, settings.gemini_summary_model,
+        settings.graph_community_min_size, settings.graph_collection_community_max,
+        settings.graph_community_report_words,
+    ]
+    graphs = [f"{row['document_id']}:{row['identity']}" for row in rows or []]
+    return fingerprint_parts([str(part) for part in shape] + graphs)
 
 
 def summarize_community(

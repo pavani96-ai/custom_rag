@@ -73,7 +73,7 @@ class RecordingLLM(CustomLLM):
 def use_llm(monkeypatch: Any, window: int = 100_000) -> RecordingLLM:
     """Make the summary route use a fresh recording model."""
     llm = RecordingLLM(window=window, prompts=[], stages=[])
-    monkeypatch.setattr(summary, "_summary_llm", lambda settings: llm)
+    monkeypatch.setattr(summary, "summary_llm", lambda settings: llm)
     return llm
 
 
@@ -146,10 +146,10 @@ class PagedSearchClient:
         return {"hits": {"hits": hits}}
 
 
-def test_every_chunk_is_loaded_with_no_cap(monkeypatch: Any) -> None:
+def test_every_chunk_is_loaded_with_no_cap(monkeypatch: Any, fake_search_client: Any) -> None:
     """A document with more chunks than one page is read in full, in order."""
     client = PagedSearchClient(1_234)
-    monkeypatch.setattr(summary, "OpenSearch", lambda **kwargs: client)
+    monkeypatch.setattr(summary, "search_client", fake_search_client(client))
     texts = summary.load_document_texts(get_settings(), "doc-1")
     assert len(texts) == 1_234
     assert texts[0] == "chunk 0" and texts[-1] == "chunk 1233"
@@ -183,7 +183,7 @@ def call_router(
         ),
     )
     return question_router.answer_routed(
-        conn=None,  # type: ignore[arg-type]
+        db=None,  # type: ignore[arg-type]
         embedder=None,  # type: ignore[arg-type]
         collection_id=uuid4(),
         body=SearchIn(query="Summarize the policy"),
@@ -252,7 +252,7 @@ def test_other_routes_do_not_use_the_summary_pipeline(monkeypatch: Any) -> None:
     assert answer.answer == "docs"
 
 
-def test_summary_llm_uses_the_summary_answer_model_when_set(monkeypatch: Any) -> None:
+def testsummary_llm_uses_the_summary_answer_model_when_set(monkeypatch: Any) -> None:
     """The summary answer model overrides GEMINI_MODEL; empty falls back to it."""
     seen: list[str] = []
 
@@ -265,8 +265,8 @@ def test_summary_llm_uses_the_summary_answer_model_when_set(monkeypatch: Any) ->
     settings = get_settings().model_copy(
         update={"summary_answer_model": "flash-lite-x", "gemini_model": "flash-y"}
     )
-    summary._summary_llm(settings)
-    summary._summary_llm(settings.model_copy(update={"summary_answer_model": ""}))
+    summary.summary_llm(settings)
+    summary.summary_llm(settings.model_copy(update={"summary_answer_model": ""}))
     assert seen == ["flash-lite-x", "flash-y"]
 
 

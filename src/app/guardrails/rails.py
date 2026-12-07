@@ -9,7 +9,6 @@ flagged). Verdicts are cached by text, so a repeated question costs no model cal
 
 import asyncio
 import contextvars
-import hashlib
 import threading
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -27,13 +26,11 @@ from app.observability import get_logger
 from app.observability.langfuse_tracing import record_step
 from app.observability.llm_usage import llm_stage
 from app.observability.tracing import timed_stage
+from app.utils.fingerprint import fingerprint
 
 logger = get_logger(__name__)
 
 CONFIG_DIR = Path(__file__).parent / "config"
-# Chunks checked at the same time during one ingest.
-DOCUMENT_CONCURRENCY = 8
-MAX_CACHED_VERDICTS = 4000
 
 ConfigName = Literal["conversation", "document"]
 
@@ -71,18 +68,22 @@ def check_question(settings: Settings, question: str) -> Verdict:
         return Verdict(True)
     with timed_stage("guard_question"):
         record_step(input=question)
-        verdict = _checked("question", question, lambda: _run_question(question))
+        verdict = _checked(settings, "question", question, lambda: _run_question(question))
         record_step(output={"allowed": verdict.allowed, "failed": verdict.failed})
     return verdict
 
 
-_pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="question-rail")
+@lru_cache(maxsize=1)
+def _question_pool(workers: int) -> ThreadPoolExecutor:
+    """Return the process's question-rail thread pool (GUARDRAILS_QUESTION_WORKERS threads)."""
+    return ThreadPoolExecutor(max_workers=workers, thread_name_prefix="question-rail")
 
 
 def start_question_check(settings: Settings, question: str) -> Future[Verdict]:
     """Start check_question in a worker thread so it overlaps the rewrite; read `.result()`."""
     context = contextvars.copy_context()
-    return _pool.submit(context.run, check_question, settings, question)
+    pool = _question_pool(settings.guardrails_question_workers)
+    return pool.submit(context.run, check_question, settings, question)
 
 
 def check_answer(settings: Settings, question: str, answer: str) -> Verdict:
@@ -91,7 +92,9 @@ def check_answer(settings: Settings, question: str, answer: str) -> Verdict:
         return Verdict(True)
     with timed_stage("guard_answer"):
         record_step(input={"question": question, "answer": answer})
-        verdict = _checked("answer", f"{question}\n{answer}", lambda: _run_answer(question, answer))
+        verdict = _checked(
+            settings, "answer", f"{question}\n{answer}", lambda: _run_answer(question, answer)
+        )
         record_step(output={"allowed": verdict.allowed, "failed": verdict.failed})
     return verdict
 
@@ -101,23 +104,27 @@ def check_chunks(settings: Settings, texts: list[str]) -> list[Verdict]:
     if not settings.guardrails_enabled or not texts:
         return [Verdict(True) for _ in texts]
     with llm_stage("guard_document"):
-        return asyncio.run(_run_chunks(texts))
+        return asyncio.run(_run_chunks(texts, settings.guardrails_doc_concurrency))
 
 
-def _checked(kind: str, text: str, run: Callable[[], Verdict]) -> Verdict:
+def _checked(
+    settings: Settings, kind: str, text: str, run: Callable[[], Verdict]
+) -> Verdict:
     """Return the cached verdict for the text, or run the rail and cache its verdict."""
-    key = f"{kind}:{hashlib.sha256(text.encode()).hexdigest()}"
+    key = f"{kind}:{fingerprint(text)}"
     if key in _cache:
         return _cache[key]
     verdict = _safely(run)
     if not verdict.failed:
-        _remember(key, verdict)
+        _remember(key, verdict, settings.guardrails_cache_size)
     return verdict
 
 
-def _remember(key: str, verdict: Verdict) -> None:
-    """Cache a verdict, dropping the oldest when the cache is full."""
-    if len(_cache) >= MAX_CACHED_VERDICTS:
+def _remember(key: str, verdict: Verdict, max_size: int) -> None:
+    """Cache a verdict, dropping the oldest when the cache holds max_size (0 caches nothing)."""
+    if max_size <= 0:
+        return
+    if len(_cache) >= max_size:
         _cache.pop(next(iter(_cache)))
     _cache[key] = verdict
 
@@ -155,9 +162,10 @@ def _run_answer(question: str, answer: str) -> Verdict:
     return _verdict(result.status)
 
 
-async def _run_chunks(texts: list[str]) -> list[Verdict]:
-    """Run the document rail on each chunk, at most DOCUMENT_CONCURRENCY at once."""
-    gate = asyncio.Semaphore(DOCUMENT_CONCURRENCY)
+async def _run_chunks(texts: list[str], concurrency: int) -> list[Verdict]:
+    """Run the document rail on each chunk, at most concurrency (GUARDRAILS_DOC_CONCURRENCY)
+    at once."""
+    gate = asyncio.Semaphore(concurrency)
 
     async def one(text: str) -> Verdict:
         """Check one chunk; a failure keeps the other chunks' results."""

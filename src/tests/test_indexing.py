@@ -42,27 +42,27 @@ def text_pdf() -> bytes:
 def recorded(monkeypatch: pytest.MonkeyPatch) -> dict[str, list]:
     """Replace the database status writes with recorders."""
     calls: dict[str, list] = {"status": [], "success": [], "failure": []}
-    monkeypatch.setattr(indexing, "set_status", lambda conn, j, d, s: calls["status"].append(s))
+    monkeypatch.setattr(indexing, "set_status", lambda db, j, d, s: calls["status"].append(s))
     monkeypatch.setattr(
-        indexing, "record_success", lambda conn, j, d, pages: calls["success"].append(pages)
+        indexing, "record_success", lambda db, j, d, pages: calls["success"].append(pages)
     )
     monkeypatch.setattr(
         indexing, "record_failure",
-        lambda conn, j, d, message="": calls["failure"].append((d, message)),
+        lambda db, j, d, message="": calls["failure"].append((d, message)),
     )
     return calls
 
 
 def run(storage, embedder, search, status="queued"):  # type: ignore[no-untyped-def]
     """Run one indexing job with fixed IDs."""
-    conn = MagicMock()
-    conn.cursor.return_value.__enter__.return_value.fetchone.return_value = (status,)
+    db = MagicMock()
+    db.query_value.return_value = status
     job = indexing.IndexJob(
         job_id="job-1", document_id="doc-1", collection_id="col-1", workspace_id=WORKSPACE,
         filename="report.pdf", storage_key="collections/col-1/originals/abc.pdf",
     )
     return indexing.index_document(
-        conn=conn, storage=storage, embedder=embedder, search=search, job=job,
+        db=db, storage=storage, embedder=embedder, search=search, job=job,
         settings=get_settings(),
     )
 
@@ -118,14 +118,14 @@ def run_with_settings(storage: LocalStorage, settings: Settings) -> int:
     search = Mock()
     search.count.side_effect = NotFoundError(404, "index_not_found_exception")
     search.delete_by_query.return_value = {"deleted": 0}
-    conn = MagicMock()
-    conn.cursor.return_value.__enter__.return_value.fetchone.return_value = ("queued",)
+    db = MagicMock()
+    db.query_value.return_value = "queued"
     job = indexing.IndexJob(
         job_id="job-1", document_id="doc-1", collection_id="col-1", workspace_id=WORKSPACE,
         filename="scan.pdf", storage_key="collections/col-1/originals/abc.pdf",
     )
     return indexing.index_document(
-        conn=conn, storage=storage, embedder=FakeEmbedder(), search=search, job=job,
+        db=db, storage=storage, embedder=FakeEmbedder(), search=search, job=job,
         settings=settings,
     )
 
@@ -203,7 +203,7 @@ written: list = []  # chunks the last run_table call wrote
 CARD_TEXTS = ["Table file sales.csv, sheet sales: 5 rows.\n  - ticker (TEXT)", "ticker: T0"]
 
 
-def fake_cards(conn: object, document_id: str, filename: str, max_values: int, max_chars: int):
+def fake_cards(db: object, document_id: str, filename: str, max_values: int, max_chars: int):
     """Return one sheet's card, as table_cards would read it from the stored tables."""
     from app.rag.structured.table_schema import TableCard
 
@@ -234,14 +234,14 @@ def run_table(
     )
     monkeypatch.setattr(indexing, "count_chunks", lambda search, doc, cfg: 7)
     monkeypatch.setattr(indexing, "table_cards", fake_cards)
-    conn = MagicMock()
-    conn.cursor.return_value.__enter__.return_value.fetchone.return_value = (status,)
+    db = MagicMock()
+    db.query_value.return_value = status
     job = indexing.IndexJob(
         "job-1", "doc-1", "col-1", WORKSPACE, "sales.csv", "collections/col-1/originals/abc.csv"
     )
     embedder, search = FakeEmbedder(), Mock()
     count = indexing.index_document(
-        conn=conn, storage=storage, embedder=embedder, search=search, job=job,
+        db=db, storage=storage, embedder=embedder, search=search, job=job,
         settings=get_settings(),
     )
     return count, embedder, search, cleared

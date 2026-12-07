@@ -161,7 +161,7 @@ def test_map_per_report_then_one_combining_call(monkeypatch: pytest.MonkeyPatch)
     small = FakeLLM(lambda prompt: "NONE" if "r2" in prompt else "- fact")
     large = FakeLLM("final")
     monkeypatch.setattr(broad_search, "build_llm", lambda *a, **k: small)
-    monkeypatch.setattr(broad_search, "_summary_llm", lambda s: large)
+    monkeypatch.setattr(broad_search, "summary_llm", lambda s: large)
     assert broad_search.answer_broad(settings(), "Themes?", ["r1", "r2"]) == "final"
     assert len(small.prompts) == 2 and len(large.prompts) == 1
     assert "Answer 1:\n- fact" in large.prompts[0] and "Answer 2" not in large.prompts[0]
@@ -171,6 +171,6 @@ def test_no_useful_report_gives_no_answer(monkeypatch: pytest.MonkeyPatch) -> No
     """Every report says NONE: no combining call, and the caller uses document search."""
     large = FakeLLM("final")
     monkeypatch.setattr(broad_search, "build_llm", lambda *a, **k: FakeLLM("NONE"))
-    monkeypatch.setattr(broad_search, "_summary_llm", lambda s: large)
+    monkeypatch.setattr(broad_search, "summary_llm", lambda s: large)
     assert broad_search.answer_broad(settings(), "Q?", ["r1"]) is None
     assert large.prompts == []

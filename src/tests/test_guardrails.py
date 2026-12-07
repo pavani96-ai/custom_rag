@@ -64,6 +64,15 @@ def test_a_repeated_question_costs_no_second_model_call() -> None:
     assert StubLLM.calls == calls
 
 
+def test_a_zero_cache_size_checks_every_time() -> None:
+    """GUARDRAILS_CACHE_SIZE=0 keeps no verdicts, so a repeat calls the model again."""
+    rails.check_question(on(guardrails_cache_size=0), "What was revenue?")
+    calls = StubLLM.calls
+    rails.check_question(on(guardrails_cache_size=0), "What was revenue?")
+    assert StubLLM.calls == calls + 1
+    assert not rails._cache
+
+
 def test_disabled_rails_make_no_model_call() -> None:
     """GUARDRAILS_ENABLED=false skips every check."""
     off = Settings(guardrails_enabled=False)

@@ -8,10 +8,9 @@ With no document IDs, every ready text document is queued; table files never get
 import sys
 from uuid import UUID
 
-import psycopg
-
 from app.config.settings import get_settings
 from app.db.collections import ready_documents
+from app.db.database import connect_db
 from app.rag.structured.parse import is_table_file
 from app.workers.tasks import build_graph_task
 
@@ -20,8 +19,8 @@ def main() -> None:
     """Queue one build task per chosen document and print how many were queued."""
     collection_id = str(UUID(sys.argv[1]))
     chosen = [str(UUID(value)) for value in sys.argv[2:]]
-    with psycopg.connect(get_settings().database_url) as conn:
-        documents = ready_documents(conn, UUID(collection_id))
+    with connect_db(get_settings().database_url) as db:
+        documents = ready_documents(db, UUID(collection_id))
     texts = [d.document_id for d in documents if not is_table_file(d.filename)]
     document_ids = [d for d in chosen if d in texts] if chosen else texts
     for document_id in document_ids:

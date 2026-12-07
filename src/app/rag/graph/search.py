@@ -115,4 +115,6 @@ def load_chunk_nodes(
 def _query_embedder(settings: Settings) -> BaseEmbedding:
     """Embed a question the way entity names were embedded (Jina query task)."""
     query = JinaEmbedder(settings, "retrieval.query")
-    return JinaLlamaEmbedding(query, query, settings.embed_batch_size)
+    return JinaLlamaEmbedding(
+        query, query, settings.embed_batch_size, settings.jina_embedding_model
+    )

@@ -1,10 +1,24 @@
 """Chunk index on OpenSearch: LlamaIndex's vector store wrapper on the native SDK client."""
 
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
+
 from llama_index.vector_stores.opensearch import OpensearchVectorClient, OpensearchVectorStore
 from opensearchpy import NotFoundError, OpenSearch
 
 from app.config.settings import Settings
 from app.exception_handling.exceptions import IndexingError
+
+
+@contextmanager
+def search_client(settings: Settings, timeout_s: int | None = None) -> Iterator[OpenSearch]:
+    """Open an OpenSearch client for the block and close it afterwards.
+
+    The timeout defaults to OPENSEARCH_TIMEOUT_S; the worker passes its longer one.
+    """
+    timeout = settings.opensearch_timeout_s if timeout_s is None else timeout_s
+    with closing(OpenSearch(hosts=[settings.opensearch_url], timeout=timeout)) as client:
+        yield client
 
 
 def build_vector_store(

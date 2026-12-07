@@ -3,9 +3,8 @@
 import sys
 from pathlib import Path
 
-import psycopg
-
 from app.config.settings import get_settings
+from app.db.database import Db, connect_db
 
 MIGRATIONS_DIR = Path(__file__).resolve().parent / "migrations"
 
@@ -22,21 +21,23 @@ def list_migrations(directory: Path) -> list[Path]:
     return sorted(directory.glob("*.sql"))
 
 
-def apply_migrations(conn: psycopg.Connection, directory: Path) -> list[str]:
+def apply_migrations(db: Db, directory: Path) -> list[str]:
     """Apply every migration not yet recorded and return the versions applied."""
+    db.execute(CREATE_TRACKING_TABLE)
+    done = {row["version"] for row in db.query("SELECT version FROM schema_migrations")}
     applied: list[str] = []
-    with conn.cursor() as cur:
-        cur.execute(CREATE_TRACKING_TABLE)
-        cur.execute("SELECT version FROM schema_migrations")
-        done = {row[0] for row in cur.fetchall()}
     for path in list_migrations(directory):
-        if path.name in done:
-            continue
-        with conn.transaction(), conn.cursor() as cur:
-            cur.execute(path.read_text(encoding="utf-8"))
-            cur.execute("INSERT INTO schema_migrations (version) VALUES (%s)", (path.name,))
-        applied.append(path.name)
+        if path.name not in done:
+            _apply_one(db, path)
+            applied.append(path.name)
     return applied
+
+
+def _apply_one(db: Db, path: Path) -> None:
+    """Run one migration file and record it, in one transaction."""
+    with db.transaction():
+        db.execute(path.read_text(encoding="utf-8"))
+        db.execute("INSERT INTO schema_migrations (version) VALUES (%s)", (path.name,))
 
 
 def main() -> int:
@@ -45,8 +46,8 @@ def main() -> int:
     if not url:
         print("DATABASE_URL is not set.", file=sys.stderr)
         return 1
-    with psycopg.connect(url, autocommit=True) as conn:
-        for version in apply_migrations(conn, MIGRATIONS_DIR):
+    with connect_db(url) as db:
+        for version in apply_migrations(db, MIGRATIONS_DIR):
             print(f"applied {version}")
     return 0
 

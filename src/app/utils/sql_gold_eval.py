@@ -15,14 +15,13 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID
 
-import psycopg
-
 from app.config.settings import Settings
+from app.db.database import Db, connect_db
 from app.db.dataset_access import collection_session
 from app.observability.sql_capture import json_value
 from app.rag.routing.datasets import list_datasets
 from app.rag.structured.flatten import MAIN_TABLE
-from app.rag.structured.query import readonly_connection
+from app.rag.structured.query import readonly_db
 from app.rag.structured.sql_query import run_select
 from app.rag.structured.table_schema import TableSet, table_set
 from app.utils.eval_checks import value_present
@@ -47,12 +46,10 @@ def gold_results(
     """Run every golden query once and return {item id: {columns, rows}}. Raises GoldError."""
     tables = _gold_tables(settings, collection_id, gold["table_file"])
     results: dict[str, dict[str, Any]] = {}
-    with readonly_connection(settings) as conn:
-        with collection_session(conn, collection_id, settings.table_sql_timeout_ms) as cur:
-            for item in gold["items"]:
-                results[item["id"]] = _run_gold(
-                    conn, cur, tables, item, settings.table_max_result_rows
-                )
+    timeout, work_mem = settings.table_sql_timeout_ms, settings.table_sql_work_mem
+    with readonly_db(settings) as db, collection_session(db, collection_id, timeout, work_mem):
+        for item in gold["items"]:
+            results[item["id"]] = _run_gold(db, tables, item, settings.table_max_result_rows)
     return results
 
 
@@ -175,25 +172,19 @@ def _score(name: str, value: bool, comment: str) -> dict[str, Any]:
 
 def _gold_tables(settings: Settings, collection_id: UUID, filename: str) -> TableSet:
     """Find the collection's table for the file, under the short name the SQL uses."""
-    with psycopg.connect(settings.database_url, autocommit=True) as conn:
-        names = [
-            item.table_name
-            for item in list_datasets(conn, collection_id)
-            if item.filename == filename
-        ]
-        tables = table_set(conn, collection_id, [(MAIN_TABLE, names[0])]) if names else None
+    with connect_db(settings.database_url) as db:
+        datasets = list_datasets(db, collection_id)
+        names = [item.table_name for item in datasets if item.filename == filename]
+        tables = table_set(db, collection_id, [(MAIN_TABLE, names[0])]) if names else None
     if tables is None:
         raise GoldError(f"{filename} is not a table in collection {collection_id}")
     return tables
 
 
-def _run_gold(
-    conn: psycopg.Connection, cur: psycopg.Cursor, tables: TableSet, item: dict[str, Any],
-    max_rows: int,
-) -> dict[str, Any]:
+def _run_gold(db: Db, tables: TableSet, item: dict[str, Any], max_rows: int) -> dict[str, Any]:
     """Run one golden query and check its result holds the item's expected values."""
     try:
-        result = run_select(conn, cur, item["gold_sql"], tables.names(), {}, max_rows)
+        result = run_select(db, item["gold_sql"], tables.names(), {}, max_rows)
     except Exception as error:
         raise GoldError(f"golden SQL of {item['id']} failed: {error}") from error
     rows = [[json_value(cell) for cell in row] for row in result.rows]

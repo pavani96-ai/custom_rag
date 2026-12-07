@@ -144,9 +144,13 @@ class JinaLlamaEmbedding(BaseEmbedding):
     _index_embedder: Embedder = PrivateAttr()
     _query_embedder: Embedder = PrivateAttr()
 
-    def __init__(self, index_embedder: Embedder, query_embedder: Embedder, batch_size: int) -> None:
-        """Keep both embedders. Batches are sized to match our provider calls."""
-        super().__init__(embed_batch_size=batch_size, model_name="jina-embeddings-v5")
+    def __init__(
+        self, index_embedder: Embedder, query_embedder: Embedder, batch_size: int,
+        model_name: str,
+    ) -> None:
+        """Keep both embedders. Batches are sized to match our provider calls; model_name is
+        the label LlamaIndex reports (JINA_EMBEDDING_MODEL)."""
+        super().__init__(embed_batch_size=batch_size, model_name=model_name)
         self._index_embedder = index_embedder
         self._query_embedder = query_embedder
 

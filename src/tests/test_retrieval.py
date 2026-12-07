@@ -15,6 +15,7 @@ from app.api import routes as retrieval
 from app.api.main import app
 from app.config.settings import get_settings
 from app.exception_handling.exceptions import RerankError
+from app.rag.storage import vectorstore
 from app.schema.models import CitedPassage, Passage
 
 
@@ -68,7 +69,7 @@ def test_search_returns_ranked_passages(monkeypatch) -> None:
         return {"timed_out": False, "hits": {"hits": [hit]}}
 
     client.search.side_effect = search
-    monkeypatch.setattr(answer_pipeline, "OpenSearch", lambda *args, **kwargs: client)
+    monkeypatch.setattr(vectorstore, "OpenSearch", lambda *args, **kwargs: client)
     monkeypatch.setattr(answer_pipeline, "rerank_sources", fake_rerank)
     assert "post" in app.openapi()["paths"]["/collections/{collection_id}/search"]
 
@@ -81,8 +82,8 @@ def test_search_returns_ranked_passages(monkeypatch) -> None:
     scores = {passage.chunk_id: passage.score for passage in response}
     settings = get_settings()
     assert scores == {
-        UUID(vector_id): settings.retrieval_vector_weight,
-        UUID(keyword_id): settings.retrieval_keyword_weight,
+        UUID(vector_id): settings.retrieval_vector_weight / (settings.retrieval_rrf_k + 1),
+        UUID(keyword_id): settings.retrieval_keyword_weight / (settings.retrieval_rrf_k + 1),
     }
     assert all(passage.filename == "report.pdf" and passage.page == 2 for passage in response)
     client.close.assert_called_once()

@@ -9,9 +9,9 @@ from app.rag.ingestion.keyword import bm25_body, bm25_search, hit_to_node
 from app.rag.retrieval.retrieval import weighted_fusion
 
 
-def scored(node_id: str) -> NodeWithScore:
+def scored(node_id: str, score: float = 1.0) -> NodeWithScore:
     """Return a scored node with the given ID."""
-    return NodeWithScore(node=TextNode(id_=node_id, text=node_id), score=1.0)
+    return NodeWithScore(node=TextNode(id_=node_id, text=node_id), score=score)
 
 
 def test_bm25_body_scopes_to_collection_and_documents() -> None:
@@ -76,8 +76,8 @@ def test_weighted_fusion_uses_the_weights() -> None:
     assert favor_keyword[0].node.node_id == "k"
 
 
-def test_weighted_fusion_rescales_each_branch() -> None:
-    """Scores on very different scales still combine by their 0..1 rescaled values."""
+def test_weighted_fusion_merges_ranks_not_raw_scores() -> None:
+    """Branches on very different score scales combine by rank: weight / (rrf_k + rank)."""
     big = [
         NodeWithScore(node=TextNode(id_="a", text="a"), score=900.0),
         NodeWithScore(node=TextNode(id_="b", text="b"), score=100.0),
@@ -87,14 +87,30 @@ def test_weighted_fusion_rescales_each_branch() -> None:
         NodeWithScore(node=TextNode(id_="a", text="a"), score=0.1),
     ]
 
-    fused = weighted_fusion([big, small], [0.5, 0.5], top_k=2)
+    fused = weighted_fusion([big, small], [0.5, 0.5], top_k=2, rrf_k=60)
 
-    scores = {n.node.node_id: round(n.get_score(), 6) for n in fused}
-    assert scores == {"a": 0.5, "b": 0.5}
+    scores = {n.node.node_id: round(n.get_score(), 9) for n in fused}
+    expected = round(0.5 / 61 + 0.5 / 62, 9)
+    assert scores == {"a": expected, "b": expected}
 
 
-def test_single_hit_branch_counts_as_full_score() -> None:
-    """A branch with one hit gives that hit its full weight."""
-    fused = weighted_fusion([[scored("only")]], [0.6], top_k=1)
+def test_graph_only_top_hit_survives_a_crowded_keyword_branch() -> None:
+    """A node only the graph ranks first still makes the cut when keyword scores cluster high.
 
-    assert fused[0].get_score() == 0.6
+    With min-max score fusion every keyword hit here scored about 0.7, above the graph node's
+    0.5, so 40 keyword hits pushed it out (H01, 2026-12-07 eval). By rank it beats keyword
+    ranks past 25.
+    """
+    keyword = [scored(f"k{rank}", 10.0 - rank * 0.01) for rank in range(40)] + [scored("low", 0)]
+    graph = [scored("graph_find", 3.0)]
+
+    fused = weighted_fusion([keyword, graph], [0.7, 0.5], top_k=40, rrf_k=60)
+
+    assert "graph_find" in [match.node.node_id for match in fused]
+
+
+def test_single_hit_branch_gets_its_rank_one_share() -> None:
+    """A branch with one hit gives it weight / (rrf_k + 1)."""
+    fused = weighted_fusion([[scored("only")]], [0.6], top_k=1, rrf_k=60)
+
+    assert fused[0].get_score() == 0.6 / 61

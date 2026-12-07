@@ -170,10 +170,10 @@ def test_a_gold_query_without_the_expected_values_is_rejected(
     monkeypatch.setattr(sql_gold_eval, "run_select", lambda *args: wrong)
     tables = SimpleNamespace(names=lambda: {"t": "ds.d_x"})
     with pytest.raises(sql_gold_eval.GoldError, match="lacks expected values"):
-        sql_gold_eval._run_gold(Mock(), Mock(), tables, GOLD_ITEM, 50)
+        sql_gold_eval._run_gold(Mock(), tables, GOLD_ITEM, 50)
     right = QueryResult(columns=["product"], rows=[("Keyboard",)], truncated=False)
     monkeypatch.setattr(sql_gold_eval, "run_select", lambda *args: right)
-    assert sql_gold_eval._run_gold(Mock(), Mock(), tables, GOLD_ITEM, 50)["rows"] == [["Keyboard"]]
+    assert sql_gold_eval._run_gold(Mock(), tables, GOLD_ITEM, 50)["rows"] == [["Keyboard"]]
 
 
 def test_multistep_is_graded_on_the_numbers_in_its_final_answer() -> None:

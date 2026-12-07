@@ -55,7 +55,7 @@ The points worth asking about in an interview:
   4. Even if the guard missed something, PostgreSQL itself refuses another collection's table.
 - **Plan-and-execute.** A planner writes checked sub-questions with dependencies. The executor runs them in waves, in parallel, and blocks any step whose dependency failed, so a failure is never passed along as an answer.
 - **Hybrid retrieval and verified citations.**
-  - Retrieval: k-NN and BM25 run in parallel on OpenSearch (plus an optional Neo4j graph branch), with weighted score fusion, a Jina reranker, and neighbor-chunk expansion.
+  - Retrieval: k-NN and BM25 run in parallel on OpenSearch (plus an optional Neo4j graph branch), with weighted rank fusion (RRF), a Jina reranker, and neighbor-chunk expansion.
   - Citations: every `[n]` the model writes is checked against the passages it was given before it reaches the user.
 - **Failures are visible.** A failed table query, plan, or summary returns a clear 502 or chat error. It never silently falls back to a wrong document answer.
 - **Prompt-injection defense.** NeMo Guardrails runs three rails:

@@ -7,7 +7,6 @@ budget. The buffer rewrites that copy when it summarizes, so it never touches th
 
 from uuid import UUID
 
-import psycopg
 from llama_index.core.llms import ChatMessage, MessageRole
 from llama_index.core.memory import ChatSummaryMemoryBuffer
 from llama_index.core.storage.chat_store.base import BaseChatStore
@@ -15,6 +14,7 @@ from llama_index.core.utils import get_tokenizer
 from psycopg.types.json import Jsonb
 
 from app.config.settings import Settings
+from app.db.database import connect_db
 from app.rag.prompts.prompts import MEMORY_SUMMARY_PROMPT
 from app.rag.providers.llm import build_llm
 
@@ -34,19 +34,18 @@ class PostgresChatStore(BaseChatStore):
 
     def get_messages(self, key: str) -> list[ChatMessage]:
         """Return the stored messages for the conversation, oldest first."""
-        with psycopg.connect(self.database_url, autocommit=True) as conn, conn.cursor() as cur:
-            cur.execute(
+        with connect_db(self.database_url) as db:
+            stored = db.query_value(
                 "SELECT messages FROM conversation_memory WHERE conversation_id = %s",
                 (UUID(key),),
             )
-            row = cur.fetchone()
-        return [ChatMessage.model_validate(item) for item in row[0]] if row else []
+        return [ChatMessage.model_validate(item) for item in stored or []]
 
     def set_messages(self, key: str, messages: list[ChatMessage]) -> None:
         """Replace the conversation's stored messages with the given list."""
         payload = [message.model_dump(mode="json") for message in messages]
-        with psycopg.connect(self.database_url, autocommit=True) as conn, conn.cursor() as cur:
-            cur.execute(
+        with connect_db(self.database_url) as db:
+            db.execute(
                 """
                 INSERT INTO conversation_memory (conversation_id, messages, updated_at)
                 VALUES (%s, %s, now())
@@ -59,8 +58,8 @@ class PostgresChatStore(BaseChatStore):
     def add_message(self, key: str, message: ChatMessage) -> None:
         """Append one message to the conversation's stored messages."""
         payload = [message.model_dump(mode="json")]
-        with psycopg.connect(self.database_url, autocommit=True) as conn, conn.cursor() as cur:
-            cur.execute(
+        with connect_db(self.database_url) as db:
+            db.execute(
                 """
                 INSERT INTO conversation_memory (conversation_id, messages, updated_at)
                 VALUES (%s, %s, now())
@@ -73,8 +72,8 @@ class PostgresChatStore(BaseChatStore):
 
     def delete_messages(self, key: str) -> None:
         """Remove the conversation's working copy. The next read reseeds it from the transcript."""
-        with psycopg.connect(self.database_url, autocommit=True) as conn, conn.cursor() as cur:
-            cur.execute("DELETE FROM conversation_memory WHERE conversation_id = %s", (UUID(key),))
+        with connect_db(self.database_url) as db:
+            db.execute("DELETE FROM conversation_memory WHERE conversation_id = %s", (UUID(key),))
 
     def delete_message(self, key: str, idx: int) -> ChatMessage | None:
         """Remove one message by index and return it."""
@@ -94,9 +93,9 @@ class PostgresChatStore(BaseChatStore):
 
     def get_keys(self) -> list[str]:
         """Return the conversation IDs that have a working copy."""
-        with psycopg.connect(self.database_url, autocommit=True) as conn, conn.cursor() as cur:
-            cur.execute("SELECT conversation_id FROM conversation_memory")
-            return [str(row[0]) for row in cur.fetchall()]
+        with connect_db(self.database_url) as db:
+            rows = db.query("SELECT conversation_id FROM conversation_memory")
+        return [str(row["conversation_id"]) for row in rows]
 
 
 def build_memory(settings: Settings, conversation_id: UUID) -> ChatSummaryMemoryBuffer:

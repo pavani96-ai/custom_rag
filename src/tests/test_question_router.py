@@ -63,7 +63,7 @@ def call_router(
         or (lambda conn, emb, cid, body, include, settings: document_answer(f"docs: {body.query}")),
     )
     return question_router.answer_routed(
-        conn=None,  # type: ignore[arg-type]
+        db=None,  # type: ignore[arg-type]
         embedder=None,  # type: ignore[arg-type]
         collection_id=uuid4(),
         body=SearchIn(query="Total revenue?"),
@@ -319,7 +319,7 @@ def test_no_tables_skips_the_decision_model(monkeypatch: Any) -> None:
         lambda conn, emb, cid, body, include, settings: document_answer("from documents"),
     )
     question_router.answer_routed(
-        conn=None,  # type: ignore[arg-type]
+        db=None,  # type: ignore[arg-type]
         embedder=None,  # type: ignore[arg-type]
         collection_id=uuid4(),
         body=SearchIn(query="Q?"),

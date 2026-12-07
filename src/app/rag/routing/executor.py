@@ -17,7 +17,7 @@ from llama_index.core.llms import LLM
 from app.guardrails.untrusted import user_question
 from app.observability import get_logger
 from app.observability.langfuse_tracing import record_step
-from app.observability.llm_usage import llm_stage
+from app.observability.llm_usage import llm_stage, stream_text
 from app.observability.tracing import timed_stage
 from app.rag.prompts.prompts import INSUFFICIENT_EVIDENCE, SYNTHESIS_PROMPT
 from app.rag.routing.planner import dependencies
@@ -99,16 +99,8 @@ def synthesize_stream(llm: LLM, question: str, results: list[StepResult]) -> Ite
     prompt = SYNTHESIS_PROMPT.format(
         question=user_question(question), results=_results_text(results)
     )
-    return _stream_deltas(llm, prompt)
+    return stream_text(llm, prompt, "plan_synthesis")
 
-
-def _stream_deltas(llm: LLM, prompt: str) -> Iterator[str]:
-    """Yield the model's text as it arrives. The call starts at the first read."""
-    with llm_stage("plan_synthesis"):
-        stream = llm.stream_complete(prompt)
-    for chunk in stream:
-        if chunk.delta:
-            yield chunk.delta
 
 
 def synthesize(llm: LLM, question: str, results: list[StepResult]) -> str:

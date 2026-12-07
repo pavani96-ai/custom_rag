@@ -10,7 +10,6 @@ returns the text; stream_summary streams the last call.
 """
 
 from collections.abc import Iterator
-from contextlib import closing
 
 from llama_index.core import PromptTemplate, SummaryIndex
 from llama_index.core.base.response.schema import StreamingResponse
@@ -18,7 +17,6 @@ from llama_index.core.llms import LLM
 from llama_index.core.query_engine import BaseQueryEngine
 from llama_index.core.response_synthesizers import ResponseMode
 from llama_index.core.schema import TextNode
-from opensearchpy import OpenSearch
 
 from app.config.settings import Settings
 from app.guardrails.untrusted import user_question
@@ -26,7 +24,7 @@ from app.observability.llm_usage import llm_stage
 from app.observability.tracing import timed_stage
 from app.rag.prompts.prompts import SUMMARY_INSTRUCTIONS
 from app.rag.providers.llm import build_llm
-from app.rag.storage.vectorstore import load_all_chunks
+from app.rag.storage.vectorstore import load_all_chunks, search_client
 
 # Owner (2026-12-07): a summary is a short overview of the whole document, not a section-by-section
 # dump; the old "cover every section" wording produced 17-22k character answers. No quoted
@@ -44,7 +42,7 @@ SUMMARY_TEMPLATE = PromptTemplate(
 
 def load_document_texts(settings: Settings, document_id: str) -> list[str]:
     """Return the text of every chunk of one document, in document order (no cap)."""
-    with closing(OpenSearch(hosts=[settings.opensearch_url], timeout=30)) as client:
+    with search_client(settings) as client:
         chunks = load_all_chunks(client, document_id, settings)
     return [text for _, text in chunks if text.strip()]
 
@@ -60,7 +58,7 @@ def summary_engine(llm: LLM, texts: list[str], streaming: bool) -> BaseQueryEngi
 
 def answer_summary(settings: Settings, question: str, texts: list[str]) -> str:
     """Answer a summary question over all of the document's chunk texts."""
-    engine = summary_engine(_summary_llm(settings), texts, streaming=False)
+    engine = summary_engine(summary_llm(settings), texts, streaming=False)
     with timed_stage("summary_answer"), llm_stage("summary"):
         return str(engine.query(user_question(question)))
 
@@ -72,7 +70,7 @@ def stream_summary(settings: Settings, question: str, texts: list[str]) -> Itera
     while the query runs: a generator resumed across yields can run in another context, where
     resetting the context variable raises ValueError.
     """
-    engine = summary_engine(_summary_llm(settings), texts, streaming=True)
+    engine = summary_engine(summary_llm(settings), texts, streaming=True)
     with llm_stage("summary"):
         response = engine.query(user_question(question))
     return _stream_text(response)
@@ -93,7 +91,7 @@ def summary_model(settings: Settings) -> str:
     return settings.summary_answer_model or settings.gemini_model
 
 
-def _summary_llm(settings: Settings) -> LLM:
+def summary_llm(settings: Settings) -> LLM:
     """Return the summary model with its own, longer timeout."""
     return build_llm(
         settings, model=summary_model(settings),
@@ -101,15 +99,3 @@ def _summary_llm(settings: Settings) -> LLM:
         timeout_ms=settings.summary_answer_timeout_ms,
     )
 
-
-def _stream_deltas(llm: LLM, prompt: str) -> Iterator[str]:
-    """Yield the answer's text pieces as the model streams one prompt (graph global search).
-
-    The stage is set only while the stream is created: a generator resumed across yields can
-    run in another context, where resetting the context variable raises ValueError.
-    """
-    with llm_stage("summary"):
-        stream = llm.stream_complete(prompt)
-    for response in stream:
-        if response.delta:
-            yield response.delta

@@ -7,18 +7,16 @@ adding at ANSWER_CONTEXT_MAX_CHARS of text. Neighbors are real chunks, so citati
 validated like any other passage.
 """
 
-from contextlib import closing
 from typing import Any
 
 from llama_index.core.postprocessor.types import BaseNodePostprocessor
 from llama_index.core.schema import NodeWithScore, QueryBundle, TextNode
-from opensearchpy import OpenSearch
 from pydantic import ConfigDict
 
 from app.config.settings import Settings
 from app.observability.langfuse_tracing import record_step
 from app.observability.tracing import timed_stage
-from app.rag.storage.vectorstore import load_neighbors
+from app.rag.storage.vectorstore import load_neighbors, search_client
 
 DOCUMENT_KEY = "source_document_id"
 
@@ -55,7 +53,7 @@ class NeighborPostprocessor(BaseNodePostprocessor):
         found: dict[tuple[str, int], NodeWithScore] = {}
         if not wanted:
             return found
-        with closing(OpenSearch(hosts=[self.settings.opensearch_url], timeout=30)) as client:
+        with search_client(self.settings) as client:
             for document_id, positions in wanted.items():
                 sources = load_neighbors(client, document_id, sorted(positions), self.settings)
                 for source in sources:

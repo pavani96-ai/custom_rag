@@ -18,6 +18,7 @@ import psycopg
 from llama_index.core import PromptTemplate
 
 from app.config.settings import Settings
+from app.db.database import Db, TableRows
 from app.db.dataset_access import collection_session
 from app.exception_handling.exceptions import UnsafeQueryError
 from app.guardrails.untrusted import user_question
@@ -52,13 +53,8 @@ class DatasetAnswer:
     value: Any = None
 
 
-@dataclass(frozen=True)
-class QueryResult:
-    """Column names and rows of a finished SELECT, and whether the row cap cut it short."""
-
-    columns: list[str]
-    rows: list[tuple[Any, ...]]
-    truncated: bool
+# Column names and rows of a finished SELECT, and whether the row cap cut it short.
+QueryResult = TableRows
 
 
 def bind_params(params: dict[str, Any]) -> dict[str, Any]:
@@ -182,21 +178,22 @@ def table_answer(value: str) -> str:
 
 
 def ask_dataset_sql(
-    *, settings: Settings, llm: Any, conn: psycopg.Connection, collection_id: UUID,
-    tables: TableSet, question: str, params: dict[str, Any] | None = None,
+    *, settings: Settings, llm: Any, db: Db, collection_id: UUID, tables: TableSet,
+    question: str, params: dict[str, Any] | None = None,
 ) -> DatasetAnswer | None:
     """Answer from the tables with one model-written SELECT, retrying failed SQL with its error.
 
-    conn is a rag_readonly connection. Everything runs in one collection session, so the SQL
+    db is a rag_readonly connection. Everything runs in one collection session, so the SQL
     can read only this collection's tables. Return None when the model says the tables lack the
     data, when the query returns no rows, or when every attempt fails. One model call per
     attempt; no call writes a sentence.
     """
     params = params or {}
     bound = bind_params(params)
-    with collection_session(conn, collection_id, settings.table_sql_timeout_ms) as cur:
+    timeout, work_mem = settings.table_sql_timeout_ms, settings.table_sql_work_mem
+    with collection_session(db, collection_id, timeout, work_mem) as session:
         with timed_stage("table_describe"):
-            schema = describe_tables(cur, tables.tables, settings.table_sample_rows)
+            schema = describe_tables(session, tables.tables, settings.table_sample_rows)
         note = ""
         for attempt in range(settings.table_query_retries + 1):
             code = _write_sql(llm, schema, question, params, note, tables.row_count, attempt)
@@ -205,7 +202,7 @@ def ask_dataset_sql(
                 return None
             try:
                 result = run_select(
-                    conn, cur, code, tables.names(), bound, settings.table_max_result_rows
+                    session, code, tables.names(), bound, settings.table_max_result_rows
                 )
             except (psycopg.Error, UnsafeQueryError) as error:
                 _log_failure(question, code, error, attempt, params, tables.row_count)
@@ -217,8 +214,7 @@ def ask_dataset_sql(
 
 
 def run_select(
-    conn: psycopg.Connection, cur: psycopg.Cursor, code: str, names: dict[str, str],
-    bound: dict[str, Any], max_rows: int,
+    db: Db, code: str, names: dict[str, str], bound: dict[str, Any], max_rows: int,
 ) -> QueryResult:
     """Guard the SQL, then run it in a savepoint so a failure leaves the session usable.
 
@@ -226,15 +222,12 @@ def run_select(
     """
     guarded = guard(code, names, bound)
     values = {name: bound[name] for name in guarded.params}
-    with timed_stage("table_sql_run"), conn.transaction():
+    with timed_stage("table_sql_run"), db.transaction():
         parameters = {name: json_value(value) for name, value in values.items()}
         record_step(input=code, metadata={"parameters": parameters})
-        cur.execute(guarded.sql, values)
-        rows = cur.fetchmany(max_rows + 1)
-        columns = [column.name for column in cur.description or []]
-        truncated = len(rows) > max_rows
-        record_step(output=_result_view(columns, rows[:max_rows], truncated))
-    return QueryResult(columns=columns, rows=rows[:max_rows], truncated=truncated)
+        result = db.query_table(guarded.sql, values, max_rows)
+        record_step(output=_result_view(result.columns, result.rows, result.truncated))
+    return result
 
 
 def _result_view(columns: list[str], rows: list[tuple], truncated: bool) -> dict[str, Any]:

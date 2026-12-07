@@ -1,6 +1,5 @@
 """Pure ingest steps: read document pages, split them into chunks, and derive stable chunk IDs."""
 
-import hashlib
 import json
 import tempfile
 from dataclasses import dataclass
@@ -29,6 +28,7 @@ from llama_index.readers.docling import DoclingReader
 
 from app.config.settings import Settings
 from app.rag.structured.table_schema import TableCard
+from app.utils.fingerprint import fingerprint
 
 # File types that Docling converts with layout and tables. Other types use SimpleDirectoryReader.
 DOCLING_SUFFIXES = frozenset(
@@ -75,7 +75,7 @@ def _read_documents(path: Path) -> list[Document]:
 
 def chunk_id_for(document_id: str, page: int, index: int, text: str) -> str:
     """Derive a stable ID from the document, its locator, and the normalized text hash."""
-    text_hash = hashlib.sha256(normalize(text).encode("utf-8")).hexdigest()
+    text_hash = fingerprint(normalize(text))
     locator = f"{document_id}|page:{page}|chunk:{index}|{text_hash}"
     return str(uuid5(NAMESPACE_URL, locator))
 

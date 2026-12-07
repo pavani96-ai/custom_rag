@@ -60,7 +60,7 @@ Paths marked *planned* do not exist yet.
 
 ## 3. Add production retrieval and document formats
 
-- [ ] Add an OpenSearch BM25 keyword branch alongside the OpenSearch vector branch with shared access filters. Fuse with weighted score fusion (`weighted_fusion`; scores rescaled to 0..1) and rerank with Jina. Record candidate IDs before and after reranking.
+- [ ] Add an OpenSearch BM25 keyword branch alongside the OpenSearch vector branch with shared access filters. Fuse with weighted reciprocal rank fusion (`weighted_fusion`; weight / (`RETRIEVAL_RRF_K` + rank), 2026-12-07) and rerank with Jina. Record candidate IDs before and after reranking.
   - Status: built. The two branches run in parallel under the same filters, and candidate IDs are logged before and after rerank. `reciprocal_rank_fusion` is kept in `rag/retrieval/retrieval.py` only for comparison.
 - [ ] Add DOCX, TXT, and Markdown extraction. Add Docling with RapidOCR for printed scans and mixed PDFs, with a bounded full-page retry. Preserve page and table provenance from structured output.
   - Status: Docling (OCR off since 2026-12-07; RapidOCR removed, owner's decision) runs on PDFs, DOCX, Markdown, and images. TXT uses the plain reader. Page and table provenance is recorded on chunks. Document AI is the only OCR: scanned PDFs and images with no text layer go to it whole. Not done: OCR for scanned pages inside a PDF that also has text pages.

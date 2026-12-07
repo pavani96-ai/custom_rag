@@ -16,8 +16,6 @@ from app.observability.metrics import (
 )
 
 JINA_PROVIDER = "jina"
-RATE_LIMIT_RETRIES = 3
-RATE_LIMIT_WAIT_SECONDS = 62
 
 
 class Embedder(Protocol):
@@ -39,6 +37,8 @@ class JinaEmbedder:
         """Build the LlamaIndex client for this task from the configured model and size."""
         self._api_key = settings.jina_api_key
         self.dimension = settings.jina_embedding_dimension
+        self._attempts = settings.embed_rate_limit_attempts
+        self._wait_s = settings.embed_rate_limit_wait_s
         self._model = JinaEmbedding(
             api_key=self._api_key.get_secret_value().strip(), model=settings.jina_embedding_model,
             task=task, dimensions=self.dimension,
@@ -58,17 +58,17 @@ class JinaEmbedder:
 
     def _embed_with_retry(self, texts: list[str]) -> list[list[float]]:
         """Call Jina, waiting out its per-minute token limit before retrying."""
-        for attempt in range(RATE_LIMIT_RETRIES):
+        for attempt in range(self._attempts):
             try:
                 return self._model.get_text_embedding_batch(texts)
             except RuntimeError as error:
                 if "rate limit" not in str(error).lower():
                     raise
                 record_rate_limited(JINA_PROVIDER)
-                if attempt == RATE_LIMIT_RETRIES - 1:
+                if attempt == self._attempts - 1:
                     raise
                 record_provider_retry(JINA_PROVIDER)
-                time.sleep(RATE_LIMIT_WAIT_SECONDS)
+                time.sleep(self._wait_s)
         raise RuntimeError("Jina retry loop ended without a result.")
 
 

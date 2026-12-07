@@ -4,32 +4,29 @@ from collections import Counter
 from pathlib import PurePath
 from uuid import UUID
 
-import psycopg
-
+from app.db.database import Db
 from app.rag.structured.flatten import MAIN_TABLE, safe_name
 from app.schema.models import DatasetSummary
 
 
-def list_datasets(conn: psycopg.Connection, collection_id: UUID) -> list[DatasetSummary]:
+def list_datasets(db: Db, collection_id: UUID) -> list[DatasetSummary]:
     """Return every stored sheet in the collection, ordered by file and sheet name."""
-    with conn.cursor() as cur:
-        cur.execute(
-            """
-            SELECT dt.table_name, dt.sheet_name, d.filename, dt.columns
-            FROM dataset_tables dt
-            JOIN documents d ON d.id = dt.document_id
-            WHERE dt.collection_id = %s AND d.status = 'ready'
-            ORDER BY d.filename, dt.sheet_name
-            """,
-            (collection_id,),
-        )
-        rows = cur.fetchall()
+    rows = db.query(
+        """
+        SELECT dt.table_name, dt.sheet_name, d.filename, dt.columns
+        FROM dataset_tables dt
+        JOIN documents d ON d.id = dt.document_id
+        WHERE dt.collection_id = %s AND d.status = 'ready'
+        ORDER BY d.filename, dt.sheet_name
+        """,
+        (collection_id,),
+    )
     return [
         DatasetSummary(
-            table_name=table_name, sheet_name=sheet_name, filename=filename,
-            columns=[column["label"] for column in columns],
+            table_name=row["table_name"], sheet_name=row["sheet_name"], filename=row["filename"],
+            columns=[column["label"] for column in row["columns"]],
         )
-        for table_name, sheet_name, filename, columns in rows
+        for row in rows
     ]
 
 
