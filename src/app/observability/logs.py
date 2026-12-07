@@ -37,9 +37,7 @@ def make_gcp_fields(project: str) -> Processor:
         event_dict["severity"] = str(event_dict.get("level", "info")).upper()
         trace_id = event_dict.get("trace_id")
         if trace_id and project:
-            event_dict["logging.googleapis.com/trace"] = (
-                f"projects/{project}/traces/{trace_id}"
-            )
+            event_dict["logging.googleapis.com/trace"] = f"projects/{project}/traces/{trace_id}"
         return event_dict
 
     return add_gcp_fields
@@ -50,12 +48,9 @@ def configure_logging(level: str, gcp_project: str = "") -> None:
     logging.basicConfig(format="%(message)s", stream=sys.stdout, level=level.upper(), force=True)
     structlog.configure(
         processors=[
-            structlog.contextvars.merge_contextvars,
-            structlog.stdlib.add_log_level,
-            structlog.processors.TimeStamper(fmt="iso", utc=True),
-            add_trace_context,
-            make_gcp_fields(gcp_project),
-            structlog.processors.format_exc_info,
+            structlog.contextvars.merge_contextvars, structlog.stdlib.add_log_level,
+            structlog.processors.TimeStamper(fmt="iso", utc=True), add_trace_context,
+            make_gcp_fields(gcp_project), structlog.processors.format_exc_info,
             structlog.processors.JSONRenderer(),
         ],
         logger_factory=structlog.stdlib.LoggerFactory(),

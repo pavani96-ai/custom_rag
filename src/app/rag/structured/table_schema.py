@@ -18,8 +18,7 @@ from app.rag.structured.flatten import ROW_KEY, child_name
 TYPE_NAMES = {"numeric": "NUMERIC", "date": "DATE", "text": "TEXT"}
 MAX_VALUE_CHARS = 40
 SHAPE_NOTES = {
-    "dict": "record with fields {fields}",
-    "dict_list": "list of records with fields {fields}",
+    "dict": "record with fields {fields}", "dict_list": "list of records with fields {fields}",
     "value_list": "list of values",
 }
 

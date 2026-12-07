@@ -2,7 +2,8 @@
 
 import pytest
 
-from app.rag.structured.sql_guard import UnsafeQueryError, guard
+from app.exception_handling.exceptions import UnsafeQueryError
+from app.rag.structured.sql_guard import guard
 
 TABLES = {"t": "d_main", "items": "d_items"}
 PARAMS = {"sku": "A1", "ids": [1, 2]}
@@ -41,8 +42,7 @@ def test_parameters_become_psycopg_placeholders() -> None:
     """$name becomes %(name)s, each used name is reported once, and % signs are doubled."""
     guarded = guard(
         "SELECT * FROM t WHERE sku = $sku AND id = ANY($ids) AND note ILIKE '%x%' OR sku = $sku",
-        TABLES,
-        PARAMS,
+        TABLES, PARAMS,
     )
     assert "sku = %(sku)s" in guarded.sql and "ANY(%(ids)s)" in guarded.sql
     assert "'%%x%%'" in guarded.sql
@@ -63,10 +63,8 @@ def test_parameters_become_psycopg_placeholders() -> None:
         ("SELECT current_setting('role')", "current_setting"),
         ("SELECT pg_read_file('/etc/passwd')", "pg_read_file"),
         ("SELECT * FROM dblink('host=x', 'select 1') AS r(a int)", "dblink"),
-        ("SET ROLE rag_c_other", "SELECT statement only"),
-        ("RESET ROLE", "SELECT statement only"),
-        ("DELETE FROM t", "SELECT statement only"),
-        ("SELECT * FROM t FOR UPDATE", "Row locks"),
+        ("SET ROLE rag_c_other", "SELECT statement only"), ("RESET ROLE", "SELECT statement only"),
+        ("DELETE FROM t", "SELECT statement only"), ("SELECT * FROM t FOR UPDATE", "Row locks"),
         ("SELECT * INTO copy FROM t", "INTO is not allowed"),
         ("WITH x AS (DELETE FROM t RETURNING *) SELECT * FROM x", "DELETE is not allowed"),
         ("SELECT 1 FROM t; DROP TABLE t", "exactly one statement"),

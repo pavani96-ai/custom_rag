@@ -116,10 +116,7 @@ def _log_provider_failure(stage: str, exc: BaseException) -> None:
 
 
 def search_passages(
-    conn: psycopg.Connection,
-    collection_id: UUID,
-    body: SearchIn,
-    embedder: Embedder,
+    conn: psycopg.Connection, collection_id: UUID, body: SearchIn, embedder: Embedder,
     settings: Settings,
 ) -> list[Passage]:
     """Rank passages from ready documents in the collection. 503 when search is unavailable."""
@@ -138,10 +135,7 @@ def search_passages(
 
 
 def search_reranked(
-    conn: psycopg.Connection,
-    collection_id: UUID,
-    body: SearchIn,
-    embedder: Embedder,
+    conn: psycopg.Connection, collection_id: UUID, body: SearchIn, embedder: Embedder,
     settings: Settings,
 ) -> list[Passage]:
     """Return the top body.top_k passages: fused candidates, reranked against the question."""
@@ -152,10 +146,7 @@ def search_reranked(
 
 
 def _run_search(
-    collection_id: str,
-    document_ids: list[str],
-    body: SearchIn,
-    embedder: Embedder,
+    collection_id: str, document_ids: list[str], body: SearchIn, embedder: Embedder,
     settings: Settings,
 ) -> list[Passage]:
     """Open the search client, run the vector and BM25 branches, and return fused passages."""
@@ -166,13 +157,7 @@ def _run_search(
             embed_model=JinaLlamaEmbedding(embedder, embedder, settings.embed_batch_size),
         )
         matches = fused_search(
-            index,
-            client,
-            collection_id,
-            document_ids,
-            body.top_k,
-            body.query,
-            settings,
+            index, client, collection_id, document_ids, body.top_k, body.query, settings,
             multihop=body.multihop,
         )
     return drop_excluded([to_passage(match) for match in matches], settings)
@@ -192,18 +177,14 @@ def rerank_sources(
         record_provider_error("jina", exc.__cause__ or exc)
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     logger.info(
-        "rerank_candidates",
-        candidate_chunk_ids=candidate_ids,
+        "rerank_candidates", candidate_chunk_ids=candidate_ids,
         reranked_chunk_ids=[str(source.passage.chunk_id) for source in ranked],
     )
     return ranked
 
 
 def generate_answer(
-    conn: psycopg.Connection,
-    collection_id: UUID,
-    question: str,
-    sources: list[CitedPassage],
+    conn: psycopg.Connection, collection_id: UUID, question: str, sources: list[CitedPassage],
     settings: Settings,
 ) -> GeneratedAnswer:
     """Ask Gemini for a structured, cited answer. 502 when the reply does not parse."""
@@ -221,10 +202,7 @@ def _answer_llm(settings: Settings) -> GoogleGenAI:
 
 
 def _call_structured_llm(
-    settings: Settings,
-    preferences: dict,
-    question: str,
-    sources: list[CitedPassage],
+    settings: Settings, preferences: dict, question: str, sources: list[CitedPassage],
 ) -> ChatResponse:
     """Send the question and passages to Gemini with a JSON response schema."""
     try:
@@ -278,17 +256,12 @@ def answer_from_generated(
         raise HTTPException(status_code=502, detail="Gemini returned an invalid cited answer.")
     return Answer(
         answer=strip_citation_markers(generated.answer),
-        sources=[sources[index - 1] for index in source_ids],
-        retrieved_contexts=retrieved_contexts,
+        sources=[sources[index - 1] for index in source_ids], retrieved_contexts=retrieved_contexts,
     )
 
 
 def resolve_conversation(
-    conn: psycopg.Connection,
-    body: ChatIn,
-    collection_id: UUID,
-    workspace_id: str,
-    user_id: UUID,
+    conn: psycopg.Connection, body: ChatIn, collection_id: UUID, workspace_id: str, user_id: UUID,
 ) -> UUID:
     """Return the conversation to continue, or create one for a first turn. 404 if unknown."""
     if body.conversation_id is None:
@@ -299,39 +272,25 @@ def resolve_conversation(
 
 
 def _create_conversation(
-    conn: psycopg.Connection,
-    body: ChatIn,
-    collection_id: UUID,
-    workspace_id: str,
-    user_id: UUID,
+    conn: psycopg.Connection, body: ChatIn, collection_id: UUID, workspace_id: str, user_id: UUID,
 ) -> UUID:
     """Create a conversation titled from the first question and return its ID."""
     conversation_id = uuid4()
     create_conversation(
-        conn,
-        conversation_id=conversation_id,
-        workspace_id=workspace_id,
-        collection_id=collection_id,
-        user_id=user_id,
-        title=body.query[:80],
+        conn, conversation_id=conversation_id, workspace_id=workspace_id,
+        collection_id=collection_id, user_id=user_id, title=body.query[:80],
     )
     return conversation_id
 
 
 def retrieve_for_question(
-    conn: psycopg.Connection,
-    embedder: Embedder,
-    collection_id: UUID,
-    query: str,
-    settings: Settings,
-    multihop: bool = False,
+    conn: psycopg.Connection, embedder: Embedder, collection_id: UUID, query: str,
+    settings: Settings, multihop: bool = False,
 ) -> list[CitedPassage]:
     """Return the reranked passages that may support an answer. Empty when nothing matched."""
     passages = search_passages(
-        conn,
-        collection_id,
-        SearchIn(query=query, top_k=settings.rerank_candidates, multihop=multihop),
-        embedder,
+        conn, collection_id,
+        SearchIn(query=query, top_k=settings.rerank_candidates, multihop=multihop), embedder,
         settings,
     )
     return rerank_sources(passages, query, settings.answer_top_k, settings)
@@ -353,10 +312,7 @@ def persist_turn(
     """Save one completed turn, then update conversation memory. A memory failure is logged."""
     with psycopg.connect(settings.database_url, autocommit=True) as conn:
         message_id = save_turn(
-            conn,
-            conversation_id=conversation_id,
-            question=question,
-            answer=answer,
+            conn, conversation_id=conversation_id, question=question, answer=answer,
             citations=citations,
         )
     _record_memory_safely(settings, conversation_id, question, answer)
@@ -371,22 +327,14 @@ def _record_memory_safely(
         record_turn(settings, conversation_id, question, answer)
     except (psycopg.Error, errors.APIError, GoogleAuthError, RequestError, HTTPException) as caught:
         logger.warning(
-            "conversation_memory_failed",
-            conversation_id=str(conversation_id),
+            "conversation_memory_failed", conversation_id=str(conversation_id),
             error_type=type(caught).__name__,
         )
 
 
 def turn_events(
-    *,
-    llm: GoogleGenAI | None,
-    settings: Settings,
-    conversation_id: UUID,
-    question: str,
-    contents: str,
-    sources: list[CitedPassage],
-    instruction: str,
-    clock: StageClock | None = None,
+    *, llm: GoogleGenAI | None, settings: Settings, conversation_id: UUID, question: str,
+    contents: str, sources: list[CitedPassage], instruction: str, clock: StageClock | None = None,
 ) -> Iterator[str]:
     """Stream one answer as server-sent events, then save the turn only if its citations hold."""
     clock = clock or StageClock()
@@ -409,21 +357,15 @@ def _log_chat_timing(conversation_id: UUID, clock: StageClock, route: str) -> No
     """
     first_token_ms = clock.elapsed_ms("first_token")
     logger.info(
-        "chat_timing",
-        conversation_id=str(conversation_id),
-        route=route,
-        retrieval_ms=clock.elapsed_ms("retrieval"),
-        first_token_ms=first_token_ms,
+        "chat_timing", conversation_id=str(conversation_id), route=route,
+        retrieval_ms=clock.elapsed_ms("retrieval"), first_token_ms=first_token_ms,
     )
     if first_token_ms is not None:
         record_first_token(first_token_ms, route)
 
 
 def _stream_deltas(
-    llm: GoogleGenAI | None,
-    contents: str,
-    sources: list[CitedPassage],
-    instruction: str,
+    llm: GoogleGenAI | None, contents: str, sources: list[CitedPassage], instruction: str,
     clock: StageClock,
 ) -> Generator[str, None, str]:
     """Stream text deltas as SSE frames and return the full raw answer text."""
@@ -444,10 +386,7 @@ def _stream_deltas(
 
 
 def _finish_turn(
-    settings: Settings,
-    conversation_id: UUID,
-    question: str,
-    raw_answer: str,
+    settings: Settings, conversation_id: UUID, question: str, raw_answer: str,
     sources: list[CitedPassage],
 ) -> Iterator[str]:
     """Validate the citations on the raw answer, then save the cleaned text and send it."""
@@ -469,12 +408,8 @@ def _finish_turn(
 
 
 def _open_turn(
-    conn: psycopg.Connection,
-    body: ChatIn,
-    collection_id: UUID,
-    workspace_id: str,
-    settings: Settings,
-    user_id: UUID,
+    conn: psycopg.Connection, body: ChatIn, collection_id: UUID, workspace_id: str,
+    settings: Settings, user_id: UUID,
 ) -> tuple[UUID, list[dict], str]:
     """Return the turn's conversation ID, recent history, and summary from conversation memory.
 
@@ -504,12 +439,8 @@ class ChatTurn:
 
 
 def open_chat_turn(
-    conn: psycopg.Connection,
-    body: ChatIn,
-    collection_id: UUID,
-    workspace_id: str,
-    settings: Settings,
-    user_id: UUID,
+    conn: psycopg.Connection, body: ChatIn, collection_id: UUID, workspace_id: str,
+    settings: Settings, user_id: UUID,
 ) -> ChatTurn:
     """Open the turn's conversation (creating it for a first question) and load its memory."""
     with timed_stage("open_turn"):
@@ -520,11 +451,7 @@ def open_chat_turn(
 
 
 def ask_history(
-    conn: psycopg.Connection,
-    settings: Settings,
-    body: AskIn,
-    collection_id: UUID,
-    user_id: UUID,
+    conn: psycopg.Connection, settings: Settings, body: AskIn, collection_id: UUID, user_id: UUID,
 ) -> tuple[list[dict[str, str]], str]:
     """Return the earlier messages and summary an /ask follow-up refers to. Never writes.
 
@@ -547,18 +474,9 @@ def ask_history(
 
 
 def chat_events(
-    conn: psycopg.Connection,
-    embedder: Embedder,
-    collection_id: UUID,
-    workspace_id: str,
-    body: ChatIn,
-    settings: Settings,
-    user_id: UUID,
-    *,
-    turn: ChatTurn | None = None,
-    search_query: str | None = None,
-    multihop: bool = False,
-    clock: StageClock | None = None,
+    conn: psycopg.Connection, embedder: Embedder, collection_id: UUID, workspace_id: str,
+    body: ChatIn, settings: Settings, user_id: UUID, *, turn: ChatTurn | None = None,
+    search_query: str | None = None, multihop: bool = False, clock: StageClock | None = None,
 ) -> Iterator[str]:
     """Prepare one chat turn (conversation, history, retrieval, model) and return its events.
 
@@ -571,19 +489,14 @@ def chat_events(
     turn = turn or open_chat_turn(conn, body, collection_id, workspace_id, settings, user_id)
     record_query_route("chat")
     query = search_query or body.query
-    sources = retrieve_for_question(
-        conn, embedder, collection_id, query, settings, multihop
-    )
+    sources = retrieve_for_question(conn, embedder, collection_id, query, settings, multihop)
     clock.mark("retrieval")
     question = _with_standalone(body.query, query)
     return turn_events(
         llm=_answer_llm(settings) if sources else None,
-        instruction=_turn_instruction(conn, collection_id),
-        settings=settings,
-        conversation_id=turn.conversation_id,
-        question=body.query,
-        contents=build_contents(question, turn.history, sources, turn.summary),
-        sources=sources,
+        instruction=with_style(STREAM_INSTRUCTION, collection_prompt_settings(conn, collection_id)),
+        settings=settings, conversation_id=turn.conversation_id, question=body.query,
+        contents=build_contents(question, turn.history, sources, turn.summary), sources=sources,
         clock=clock,
     )
 
@@ -596,17 +509,9 @@ def _with_standalone(question: str, standalone: str) -> str:
 
 
 def routed_chat_events(
-    conn: psycopg.Connection,
-    collection_id: UUID,
-    workspace_id: str,
-    body: ChatIn,
-    settings: Settings,
-    user_id: UUID,
-    deltas: Iterator[str | ChatStatus],
-    *,
-    turn: ChatTurn | None = None,
-    route: str = "sql",
-    clock: StageClock | None = None,
+    conn: psycopg.Connection, collection_id: UUID, workspace_id: str, body: ChatIn,
+    settings: Settings, user_id: UUID, deltas: Iterator[str | ChatStatus], *,
+    turn: ChatTurn | None = None, route: str = "sql", clock: StageClock | None = None,
 ) -> Iterator[str]:
     """Stream a routed answer (table, summary, or multistep) as one chat turn and save it.
 
@@ -623,12 +528,8 @@ def routed_chat_events(
 
 
 def _routed_turn_events(
-    settings: Settings,
-    conversation_id: UUID,
-    question: str,
-    deltas: Iterator[str | ChatStatus],
-    route: str,
-    clock: StageClock,
+    settings: Settings, conversation_id: UUID, question: str, deltas: Iterator[str | ChatStatus],
+    route: str, clock: StageClock,
 ) -> Iterator[str]:
     """Stream the routed answer's deltas, then save the turn if its text is valid."""
     yield sse_frame("conversation", {"conversation_id": str(conversation_id)})
@@ -667,8 +568,3 @@ def _stream_visible(
         visible_parts.append(tail)
         yield sse_frame("delta", {"text": tail})
     return "".join(visible_parts)
-
-
-def _turn_instruction(conn: psycopg.Connection, collection_id: UUID) -> str:
-    """Return the streaming instruction with this collection's answer style added."""
-    return with_style(STREAM_INSTRUCTION, collection_prompt_settings(conn, collection_id))

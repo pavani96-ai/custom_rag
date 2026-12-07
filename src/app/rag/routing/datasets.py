@@ -26,9 +26,7 @@ def list_datasets(conn: psycopg.Connection, collection_id: UUID) -> list[Dataset
         rows = cur.fetchall()
     return [
         DatasetSummary(
-            table_name=table_name,
-            sheet_name=sheet_name,
-            filename=filename,
+            table_name=table_name, sheet_name=sheet_name, filename=filename,
             columns=[column["label"] for column in columns],
         )
         for table_name, sheet_name, filename, columns in rows

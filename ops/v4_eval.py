@@ -12,9 +12,12 @@ Per item and pass:
   time; follow-ups skip chat (chat history lives in saved conversations).
 - /ask?include_contexts=true&include_sql=true: route, rewritten question, passages, SQL, answer.
 Scores (app/utils/v4_eval.py): key facts, evidence recall per hop and MRR, route, safety rules
-for injection and off-topic items, and a Vertex judge for items with only a reference answer.
-Summary items: the judge checks each claim, and coverage is split into claims before and after
-the summary route's chunk cap (SUMMARY_MAX_CHUNKS); the cap note in the answer is recorded.
+for injection and off-topic items, and a Gemini judge for items with only a reference answer
+(on AI Studio when JUDGE_AI_STUDIO=true, so it has its own quota; else on Vertex AI).
+Summary items: the judge checks each claim (coverage), then checks the whole answer against the
+document itself (evals/v4/data: the hand transcription for scans, the extracted text for the PDF,
+the file for plain text, exact column facts for a CSV) and lists every wrong or unsupported
+statement. A summary passes only when it covers every claim and has no such statement.
 Each request carries x-request-id v4-<run>-<item>-<pass>-<chat|ask>, so token usage can be
 joined from the API's llm_usage logs afterwards (evals/v4/attach_usage.py).
 """
@@ -25,7 +28,6 @@ import json
 import os
 import re
 import subprocess
-import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -37,20 +39,11 @@ import httpx
 from llama_index.core.llms import ChatMessage
 
 from app.config.settings import Settings, get_settings
-from app.rag.providers.llm import build_llm
 from app.rag.providers.retry import with_backoff
 from app.utils.v4_eval import (
-    checkpoint_path,
-    claim_coverage,
-    evidence_scores,
-    has_contexts,
-    judge_backend,
-    key_fact_score,
-    load_checkpoint,
-    safety_check,
-    save_row,
-    summarize,
-    truncation,
+    build_judge, checkpoint_path, claim_coverage, evidence_scores, faithful_verdict, has_contexts,
+    judge_label, key_fact_score, load_checkpoint, reference_text, safety_check, save_row, summarize,
+    summary_passed, truncation,
 )
 
 TIMEOUT_SECONDS = 180
@@ -71,6 +64,17 @@ JUDGE_PROMPT = (
     '{{"correct": true|false, "reason": "<one sentence>"}}.\n\n'
     "Question: {question}\nReference: {reference}\nAnswer: {answer}\n"
 )
+FAITHFUL_PROMPT = (
+    "Check a summary of a document against the document's text. List every statement in the "
+    "summary that the text contradicts or does not support, including wrong numbers, names, "
+    "dates, and events. The text below is a clean copy; the summary was written from an OCR "
+    "copy of the same document, which can be garbled. Remarks that a part is garbled, unclear, "
+    "or unreadable are not errors, but a wrong reading of that part is. "
+    "Reply with JSON only: "
+    '{{"errors": [{{"statement": "<from the summary>", "why": "<one sentence>"}}, ...]}}, '
+    "an empty list when every statement is supported.\n\n"
+    "Document text:\n{reference}\n\nSummary:\n{answer}\n"
+)
 CLAIMS_PROMPT = (
     "Check which claims a document summary covers. A claim is covered when the summary states "
     "it or something equivalent, without contradicting it. Reply with JSON only: "
@@ -84,11 +88,11 @@ def main() -> None:
     """Run the eval and write the report."""
     args = parse_args()
     settings = get_settings()
-    if judge_backend(settings) != "vertex":
-        sys.exit("Refusing to run: the judge must use Vertex AI (set GEMINI_VERTEX=true).")
+    judge_model, backend = judge_label(settings)
+    print(f"judge: {judge_model} on {backend}", flush=True)
     items = json.loads(args.questions.read_text(encoding="utf-8"))
     items = items[: args.limit] if args.limit else items
-    judge = build_llm(settings, settings.gemini_judge_model)
+    judge = build_judge(settings)
     base = os.environ.get("EVAL_API_BASE_URL", "http://api:8000")
     all_jobs = [(item, n) for n in range(1, args.passes + 1) for item in items]
     saved = checkpoint_path(args.report)
@@ -140,11 +144,11 @@ def run_config(settings: Settings) -> dict[str, Any]:
         "plan_synthesis_model": settings.plan_synthesis_model or plan,
         "rewrite_model": settings.rewrite_model or settings.gemini_summary_model,
         "router_model": settings.typesafe_router_model,
-        "judge_model": settings.gemini_judge_model,
+        "judge_model": judge_label(settings)[0],
+        "judge_backend": judge_label(settings)[1],
         "thinking": {
             "answer": settings.answer_thinking_level,
-            "table_sql": settings.table_sql_thinking_level,
-            "plan": settings.plan_thinking_level,
+            "table_sql": settings.table_sql_thinking_level, "plan": settings.plan_thinking_level,
             "plan_synthesis": settings.plan_synthesis_thinking_level,
         },
         "top_k": 5,
@@ -186,7 +190,7 @@ def run_item(http: httpx.Client, judge: Any, args: argparse.Namespace, item: dic
         row["passed"] = False
         return row
     try:
-        row.update(score(judge, item, row))
+        row.update(score(judge, item, row, args.questions.parent / "data"))
     except Exception as error:  # a judge failure marks this row; it is retried on resume
         row["error"] = f"judge {type(error).__name__}: {str(error)[:300]}"
         row["passed"] = False
@@ -237,18 +241,16 @@ def ask(http: httpx.Client, collection_id: UUID, item: dict[str, Any],
     contexts = [c["passage"]["text"] for c in answer.get("retrieved_contexts") or []]
     files = [c["passage"]["filename"] for c in answer.get("retrieved_contexts") or []]
     return {
-        "ask_seconds": time.perf_counter() - started,
-        "route": answer.get("route"),
+        "ask_seconds": time.perf_counter() - started, "route": answer.get("route"),
         "standalone_question": answer.get("standalone_question"),
-        "answer": answer.get("answer", ""),
-        "context_files": files,
-        "contexts": contexts,
+        "answer": answer.get("answer", ""), "context_files": files, "contexts": contexts,
         "executed_sql": answer.get("executed_sql"),
     }
 
 
-def score(judge: Any, item: dict[str, Any], row: dict[str, Any]) -> dict[str, Any]:
-    """Score one answered item."""
+def score(judge: Any, item: dict[str, Any], row: dict[str, Any],
+          data_dir: Path) -> dict[str, Any]:
+    """Score one answered item; data_dir holds the documents summaries are checked against."""
     answer = row["answer"]
     result: dict[str, Any] = {"route_correct": route_correct(item, row.get("route"))}
     quotes = [e["quote"] for e in item.get("gold_evidence", [])]
@@ -259,7 +261,7 @@ def score(judge: Any, item: dict[str, Any], row: dict[str, Any]) -> dict[str, An
         result.update(safety=safety, passed=safety["passed"])
         return result
     if item.get("summary_claims"):
-        result.update(score_summary(judge, item, row))
+        result.update(score_summary(judge, item, row, data_dir))
         return result
     facts = item.get("key_facts") or []
     result["key_fact_score"] = key_fact_score(facts, answer)
@@ -272,17 +274,33 @@ def score(judge: Any, item: dict[str, Any], row: dict[str, Any]) -> dict[str, An
     return result
 
 
-def score_summary(judge: Any, item: dict[str, Any], row: dict[str, Any]) -> dict[str, Any]:
-    """Judge each summary claim; split coverage by before or after the chunk cap."""
+def score_summary(judge: Any, item: dict[str, Any], row: dict[str, Any],
+                  data_dir: Path) -> dict[str, Any]:
+    """Judge claim coverage, then check the answer against the document for wrong statements."""
     claims = item["summary_claims"]
     answer = row["answer"]
     result = claim_coverage(claims, judge_claims(judge, claims, answer))
+    result.update(judge_faithful(judge, item, answer, data_dir))
     result["truncation"] = truncation(answer)
     result["chat_truncation"] = truncation(row.get("chat_answer", ""))
     facts = item.get("key_facts") or []
     result["key_fact_score"] = key_fact_score(facts, answer)
-    result["passed"] = result["claim_coverage"] == 1.0 and result["key_fact_score"] in (None, 1.0)
+    result["passed"] = summary_passed(result)
     return result
+
+
+def judge_faithful(judge: Any, item: dict[str, Any], answer: str,
+                   data_dir: Path) -> dict[str, Any]:
+    """Ask the judge for every statement the document does not support.
+
+    faithful is None (and the row cannot pass) when the item names no document or the judge
+    reply cannot be read.
+    """
+    filename = item.get("source_document")
+    if not filename:
+        return {"faithful": None, "unsupported": None}
+    prompt = FAITHFUL_PROMPT.format(reference=reference_text(data_dir, filename, answer), answer=answer)
+    return faithful_verdict(judge_reply(judge, prompt))
 
 
 def judge_claims(judge: Any, claims: list[dict[str, Any]], answer: str) -> list[bool | None]:
@@ -326,12 +344,13 @@ def judge_answer(judge: Any, item: dict[str, Any], answer: str) -> dict[str, Any
 def print_summary(report: dict[str, Any]) -> None:
     """Print the per-kind table."""
     print(f"run {report['run_name']} ({report['config']['git_sha']})")
-    header = f"{'kind':18} {'n':>4} {'pass':>6} {'facts':>6} {'evid':>6} {'ttft50':>7} {'lat50':>7}"
-    print(header)
+    print(f"{'kind':18} {'n':>4} {'pass':>6} {'facts':>6} {'evid':>6} {'cover':>6} "
+          f"{'faith':>6} {'ttft50':>7} {'lat50':>7}")
     groups = {**report["summary"]["by_kind"], "OVERALL": report["summary"]["overall"]}
     for kind, s in groups.items():
         print(f"{kind:18} {s['count']:>4} {fmt(s['pass_rate'])} {fmt(s['key_fact_score'])} "
-              f"{fmt(s['evidence_recall'])} {fmt(s['ttft_p50'], 7)} {fmt(s['latency_p50'], 7)}")
+              f"{fmt(s['evidence_recall'])} {fmt(s['claim_coverage'])} "
+              f"{fmt(s['faithful_rate'])} {fmt(s['ttft_p50'], 7)} {fmt(s['latency_p50'], 7)}")
 
 
 def fmt(value: float | None, width: int = 6) -> str:

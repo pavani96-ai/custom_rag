@@ -24,9 +24,7 @@ def retryable(error: Exception) -> bool:
 
 
 def with_backoff(
-    call: Callable[[], T],
-    attempts: int,
-    base_seconds: float,
+    call: Callable[[], T], attempts: int, base_seconds: float,
     sleep: Callable[[float], None] = time.sleep,
 ) -> T:
     """Run the call, retrying retryable errors with jittered exponential backoff."""

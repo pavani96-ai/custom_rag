@@ -31,21 +31,15 @@ def register_api_gauges(settings: Settings) -> None:
     """Register the scrape-time gauges. Call once per process, after the meter provider is set."""
     meter = otel_metrics.get_meter(METER_NAME)
     meter.create_observable_gauge(
-        "rag_ingest_queue_depth",
-        callbacks=[_queue_depth_callback(settings)],
-        unit="{job}",
+        "rag_ingest_queue_depth", callbacks=[_queue_depth_callback(settings)], unit="{job}",
         description="Ingestion jobs waiting in the Celery queue.",
     )
     meter.create_observable_gauge(
-        "rag_documents",
-        callbacks=[_documents_callback(settings)],
-        unit="{document}",
+        "rag_documents", callbacks=[_documents_callback(settings)], unit="{document}",
         description="Documents by status.",
     )
     meter.create_observable_gauge(
-        "rag_index_freshness",
-        callbacks=[_freshness_callback(settings)],
-        unit="s",
+        "rag_index_freshness", callbacks=[_freshness_callback(settings)], unit="s",
         description="Seconds since the most recent document became ready.",
     )
 

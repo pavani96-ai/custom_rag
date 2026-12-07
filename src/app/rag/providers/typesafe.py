@@ -15,7 +15,6 @@ def build_decision_client(settings: Settings) -> TypeSafeClient | None:
     if not key:
         return None
     return TypeSafeClient(
-        api_key=key,
-        model=settings.typesafe_router_model,
+        api_key=key, model=settings.typesafe_router_model,
         timeout=settings.generation_timeout_ms / 1000,
     )

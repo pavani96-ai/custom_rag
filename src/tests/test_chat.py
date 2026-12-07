@@ -16,7 +16,12 @@ from pydantic import ValidationError
 
 from app.api import answer_pipeline, auth, routes
 from app.api.main import app
-from app.rag.prompts.prompts import STREAM_INSTRUCTION, SYSTEM_INSTRUCTION, with_style
+from app.rag.prompts.prompts import (
+    FORMAT_RULE,
+    STREAM_INSTRUCTION,
+    SYSTEM_INSTRUCTION,
+    with_style,
+)
 from app.rag.storage.document_storage import LocalStorage
 from app.schema.models import CitedPassage, CollectionIn, Passage
 from app.utils.chat import (
@@ -35,11 +40,7 @@ def passage(source_id: int, text: str) -> CitedPassage:
         source_id=source_id,
         rerank_score=0.9,
         passage=Passage(
-            chunk_id=uuid4(),
-            document_id=uuid4(),
-            filename="guide.pdf",
-            page=3,
-            text=text,
+            chunk_id=uuid4(), document_id=uuid4(), filename="guide.pdf", page=3, text=text,
             score=0.5,
         ),
     )
@@ -125,13 +126,8 @@ def test_turn_streams_deltas_then_saves_cited_turn(monkeypatch) -> None:  # type
     conversation_id = uuid4()
     body = "".join(
         answer_pipeline.turn_events(
-            llm=client,
-            settings=Mock(),
-            conversation_id=conversation_id,
-            question="Are memos sensitive?",
-            contents="{}",
-            instruction="rules",
-            sources=sources,
+            llm=client, settings=Mock(), conversation_id=conversation_id,
+            question="Are memos sensitive?", contents="{}", instruction="rules", sources=sources,
         )
     )
     events = parse_events(body)
@@ -153,13 +149,8 @@ def test_turn_with_invalid_citation_reports_error_and_saves_nothing(monkeypatch)
     monkeypatch.setattr(answer_pipeline, "persist_turn", persist)
     body = "".join(
         answer_pipeline.turn_events(
-            llm=client,
-            settings=Mock(),
-            conversation_id=uuid4(),
-            question="q",
-            contents="{}",
-            instruction="rules",
-            sources=[passage(1, "text")],
+            llm=client, settings=Mock(), conversation_id=uuid4(), question="q", contents="{}",
+            instruction="rules", sources=[passage(1, "text")],
         )
     )
     assert parse_events(body)[-1][0] == "error"
@@ -172,13 +163,8 @@ def test_turn_without_passages_abstains_without_calling_gemini(monkeypatch) -> N
     monkeypatch.setattr(answer_pipeline, "persist_turn", persist)
     body = "".join(
         answer_pipeline.turn_events(
-            llm=None,
-            settings=Mock(),
-            conversation_id=uuid4(),
-            question="q",
-            contents="{}",
-            instruction="rules",
-            sources=[],
+            llm=None, settings=Mock(), conversation_id=uuid4(), question="q", contents="{}",
+            instruction="rules", sources=[],
         )
     )
     done = parse_events(body)[-1]
@@ -196,13 +182,8 @@ def test_gemini_failure_reports_error_without_saving(monkeypatch) -> None:  # ty
     monkeypatch.setattr(answer_pipeline, "persist_turn", persist)
     body = "".join(
         answer_pipeline.turn_events(
-            llm=client,
-            settings=Mock(),
-            conversation_id=uuid4(),
-            question="q",
-            contents="{}",
-            instruction="rules",
-            sources=[passage(1, "text")],
+            llm=client, settings=Mock(), conversation_id=uuid4(), question="q", contents="{}",
+            instruction="rules", sources=[passage(1, "text")],
         )
     )
     assert parse_events(body)[-1] == ("error", {"detail": answer_pipeline.GENERATION_UNAVAILABLE})
@@ -282,10 +263,7 @@ def test_conversation_detail_returns_messages_with_citations(
         lambda conn, cid: [
             {"id": uuid4(), "role": "user", "content": "q", "citations": [], "created_at": now},
             {
-                "id": uuid4(),
-                "role": "assistant",
-                "content": "a [1]",
-                "citations": [cited],
+                "id": uuid4(), "role": "assistant", "content": "a [1]", "citations": [cited],
                 "created_at": now,
             },
         ],
@@ -334,9 +312,7 @@ def test_job_status_returns_the_worker_state(client: TestClient, monkeypatch) ->
         routes,
         "job_status",
         lambda conn, cid, jid: {
-            "job_id": job_id,
-            "document_id": document_id,
-            "status": "running",
+            "job_id": job_id, "document_id": document_id, "status": "running",
             "error_message": None,
         },
     )
@@ -352,13 +328,22 @@ def test_unknown_job_is_404(client: TestClient, monkeypatch) -> None:  # type: i
     assert response.status_code == 404
 
 
-def test_answer_instructions_ask_for_plain_text() -> None:
-    """Both answer instructions forbid markdown and LaTeX, since the chat shows plain text."""
+def test_answer_instructions_ask_for_light_markdown() -> None:
+    """Both answer instructions allow the Markdown the web renders, and keep formulas."""
     for instruction in (STREAM_INSTRUCTION, SYSTEM_INSTRUCTION):
-        assert "plain text only" in instruction
-        assert "asterisks" in instruction
-        assert "LaTeX" in instruction
+        assert FORMAT_RULE in instruction
+        assert "'- '" in instruction and "**bold**" in instruction
+        assert "no tables" in instruction and "LaTeX" in instruction
         assert "Never drop a formula" in instruction
+        assert "end of the sentence or list line" in instruction
+
+
+def test_every_answer_prompt_carries_the_format_rule() -> None:
+    """Summary, multistep synthesis and broad answers format the same way as document answers."""
+    from app.rag.prompts.prompts import REDUCE_PROMPT, SUMMARY_INSTRUCTIONS, SYNTHESIS_PROMPT
+
+    for prompt in (SUMMARY_INSTRUCTIONS, SYNTHESIS_PROMPT, REDUCE_PROMPT):
+        assert FORMAT_RULE in prompt
 
 
 def test_strip_citation_markers_removes_markers_and_spaces_before_them() -> None:
@@ -387,3 +372,31 @@ def test_marker_filter_matches_strip_for_every_character_split() -> None:
     marker_filter = CitationMarkerFilter()
     streamed = "".join(marker_filter.feed(char) for char in text) + marker_filter.flush()
     assert streamed == strip_citation_markers(text) == "A fact. Next item [x]. End."
+
+
+def test_delete_conversation_returns_204_and_scopes_to_user(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Deleting passes the collection and user to the query and returns no content."""
+    calls: list[tuple] = []
+
+    def fake_delete(
+        conn: object, conversation_id: object, collection_id: object, user_id: object
+    ) -> bool:
+        calls.append((conversation_id, collection_id))
+        return True
+
+    monkeypatch.setattr(routes, "delete_conversation", fake_delete)
+    collection_id, conversation_id = uuid4(), uuid4()
+    response = client.delete(f"/collections/{collection_id}/conversations/{conversation_id}")
+    assert response.status_code == 204
+    assert calls == [(conversation_id, collection_id)]
+
+
+def test_delete_unknown_conversation_returns_404(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A conversation that is not the user's in this collection is reported as unknown."""
+    monkeypatch.setattr(routes, "delete_conversation", lambda *args: False)
+    response = client.delete(f"/collections/{uuid4()}/conversations/{uuid4()}")
+    assert response.status_code == 404

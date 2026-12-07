@@ -33,12 +33,13 @@ def _fake_model(monkeypatch, reply: str) -> list[str]:
     return sent
 
 
+SETTINGS = Settings()
+
 CATALOG = rewriter.catalog_text(
+    SETTINGS,
     [
         DatasetSummary(
-            table_name="d_secret",
-            sheet_name="Sheet1",
-            filename="retail.csv",
+            table_name="d_secret", sheet_name="Sheet1", filename="retail.csv",
             columns=["region", "revenue"],
         )
     ],
@@ -46,17 +47,20 @@ CATALOG = rewriter.catalog_text(
 )
 
 
-def test_nothing_to_rewrite_from_makes_no_call(monkeypatch) -> None:
-    """With no earlier messages, no summary, and no catalog, the model is not called."""
+def test_first_question_goes_as_is_with_no_call(monkeypatch) -> None:
+    """A first question is searched as it is: no model call, even with a catalog."""
     sent = _fake_model(monkeypatch, "anything")
     assert rewriter.rewrite_question(Settings(), "And tents?", []) == "And tents?"
+    assert rewriter.rewrite_question(Settings(), "Which region is best?", [], "", CATALOG) == (
+        "Which region is best?"
+    )
     assert sent == []
 
 
-def test_first_question_is_rewritten_with_the_catalog(monkeypatch) -> None:
-    """A vague first question is rewritten in one call that sees the tables and documents."""
+def test_follow_up_rewrite_sees_the_catalog(monkeypatch) -> None:
+    """A vague follow-up is rewritten in one call that sees the tables and documents."""
     sent = _fake_model(monkeypatch, "Which region has the highest total revenue?")
-    question = rewriter.rewrite_question(Settings(), "Which region is best?", [], "", CATALOG)
+    question = rewriter.rewrite_question(Settings(), "Which is best?", HISTORY, "", CATALOG)
     assert question == "Which region has the highest total revenue?"
     assert len(sent) == 1
     contents = json.loads(sent[0])["collection_contents"]
@@ -75,19 +79,14 @@ def test_catalog_cuts_long_column_lists() -> None:
     wide = DatasetSummary(
         table_name="d_w", sheet_name="S", filename="w.csv", columns=[f"col{n}" for n in range(500)]
     )
-    line = rewriter.catalog_text([wide], [])
-    assert len(line) <= len("table: w.csv (S): ") + rewriter.MAX_CATALOG_COLUMN_CHARS
-
-
-def test_old_name_still_rewrites(monkeypatch) -> None:
-    """rewrite_follow_up is the same function under its earlier name."""
-    assert rewriter.rewrite_follow_up is rewriter.rewrite_question
+    line = rewriter.catalog_text(SETTINGS, [wide], [])
+    assert len(line) <= len("table: w.csv (S): ") + SETTINGS.catalog_column_chars
 
 
 def test_follow_up_is_rewritten_from_the_history(monkeypatch) -> None:
     """A follow-up gets the model's standalone question, and the model sees the history."""
     sent = _fake_model(monkeypatch, ' "What is the average hourly rate of staff at S03?"\n')
-    question = rewriter.rewrite_follow_up(Settings(), "What is their average rate?", HISTORY)
+    question = rewriter.rewrite_question(Settings(), "What is their average rate?", HISTORY)
     assert question == "What is the average hourly rate of staff at S03?"
     payload = json.loads(sent[0])
     assert payload["question"] == "What is their average rate?"
@@ -97,7 +96,7 @@ def test_follow_up_is_rewritten_from_the_history(monkeypatch) -> None:
 def test_a_summary_alone_is_enough_to_rewrite(monkeypatch) -> None:
     """Older turns kept only as a summary still count as earlier messages."""
     _fake_model(monkeypatch, "What is the return window for tents?")
-    question = rewriter.rewrite_follow_up(Settings(), "And tents?", [], "Asked about footwear.")
+    question = rewriter.rewrite_question(Settings(), "And tents?", [], "Asked about footwear.")
     assert question == "What is the return window for tents?"
 
 
@@ -109,23 +108,23 @@ def test_a_failed_rewrite_keeps_the_question(monkeypatch) -> None:
         raise RuntimeError("model down")
 
     monkeypatch.setattr(rewriter, "_ask_model", broken)
-    assert rewriter.rewrite_follow_up(Settings(), "And tents?", HISTORY) == "And tents?"
+    assert rewriter.rewrite_question(Settings(), "And tents?", HISTORY) == "And tents?"
 
 
 @pytest.mark.parametrize("reply", ["", "   ", "x" * 3000])
 def test_unusable_replies_keep_the_question(reply: str) -> None:
     """An empty reply or one far longer than the question is not used."""
-    assert rewriter.clean_rewrite(reply, "And tents?") == "And tents?"
+    assert rewriter.clean_rewrite(SETTINGS, reply, "And tents?") == "And tents?"
 
 
 def test_rewrite_input_keeps_recent_messages_only() -> None:
     """Only the most recent messages are sent, each cut to the character limit."""
     history = [{"role": "user", "content": str(n) * 5000} for n in range(10)]
-    payload = json.loads(rewriter.rewrite_input("Q?", history, ""))
+    payload = json.loads(rewriter.rewrite_input(SETTINGS, "Q?", history, ""))
     messages = payload["earlier_messages"]
-    assert len(messages) == rewriter.MAX_HISTORY_MESSAGES
+    assert len(messages) == SETTINGS.rewrite_history_messages
     assert messages[0]["content"].startswith("4")
-    assert all(len(item["content"]) == rewriter.MAX_MESSAGE_CHARS for item in messages)
+    assert all(len(item["content"]) == SETTINGS.rewrite_message_chars for item in messages)
 
 
 def test_rewrite_uses_the_small_model_by_default(monkeypatch) -> None:
@@ -217,8 +216,7 @@ def test_document_chat_searches_the_rewritten_question(monkeypatch) -> None:
     searched: list[str] = []
     captured: dict = {}
     monkeypatch.setattr(
-        answer_pipeline,
-        "retrieve_for_question",
+        answer_pipeline, "retrieve_for_question",
         lambda conn, emb, cid, query, settings, multihop=False: searched.append(query) or [],
     )
     monkeypatch.setattr(answer_pipeline, "collection_prompt_settings", lambda conn, cid: {})
@@ -228,8 +226,8 @@ def test_document_chat_searches_the_rewritten_question(monkeypatch) -> None:
     turn = answer_pipeline.ChatTurn(uuid4(), HISTORY, "")
     body = SimpleNamespace(query="And tents?", conversation_id=uuid4())
     answer_pipeline.chat_events(
-        Mock(), Mock(), uuid4(), "ws", body, Settings(), uuid4(),
-        turn=turn, search_query="What is the return window for tents?",
+        Mock(), Mock(), uuid4(), "ws", body, Settings(), uuid4(), turn=turn,
+        search_query="What is the return window for tents?",
     )
     assert searched == ["What is the return window for tents?"]
     assert captured["question"] == "And tents?"

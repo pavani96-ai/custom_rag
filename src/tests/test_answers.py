@@ -36,12 +36,8 @@ class FakeResponse:
 
 def test_answer_resolves_citation_to_passage(monkeypatch) -> None:
     passage = Passage(
-        chunk_id=uuid4(),
-        document_id=uuid4(),
-        filename="guide.pdf",
-        page=2,
-        text="Internal company memos are generally sensitive.",
-        score=0.9,
+        chunk_id=uuid4(), document_id=uuid4(), filename="guide.pdf", page=2,
+        text="Internal company memos are generally sensitive.", score=0.9,
     )
     duplicate = passage.model_copy(update={"chunk_id": uuid4(), "document_id": uuid4()})
     other = passage.model_copy(
@@ -85,12 +81,8 @@ def test_answer_resolves_citation_to_passage(monkeypatch) -> None:
     )
 
     result = answers.ask_collection(
-        uuid4(),
-        AskIn(query="Are internal memos sensitive?"),
-        Mock(),
-        Mock(),
-        include_contexts=True,
-        settings=Settings(jina_api_key="test"),
+        uuid4(), AskIn(query="Are internal memos sensitive?"), Mock(), Mock(),
+        include_contexts=True, settings=Settings(jina_api_key="test"),
     )
 
     assert result.answer == "Internal memos are generally sensitive."

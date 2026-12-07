@@ -30,20 +30,60 @@ export function splitCitations(text: string): AnswerSegment[] {
   return segments;
 }
 
-/** One line of an answer. Bullet lines start with "*" or "-" and the marker is removed. */
+/**
+ * One line of an answer. Bullet lines start with "*" or "-" and the marker is removed.
+ * Markdown heading lines ("## Title") carry their level in `heading` and lose the hashes;
+ * a line that is entirely bold ("**Summary**") is treated as a level-3 heading.
+ */
 export interface AnswerLine {
   bullet: boolean;
   text: string;
+  heading?: number;
 }
 
-/** Split an answer into lines, marking the ones that start as bullet points. */
+/** Classify one trimmed line as a heading, a bullet, or plain text. */
+function toAnswerLine(line: string): AnswerLine {
+  const heading = /^(#{1,6})\s+(.*)$/.exec(line);
+  if (heading) {
+    return { bullet: false, text: heading[2], heading: heading[1].length };
+  }
+  const boldLine = /^\*\*([^*]+?):?\*\*:?$/.exec(line);
+  if (boldLine) {
+    return { bullet: false, text: boldLine[1], heading: 3 };
+  }
+  const bullet = /^[*-]\s+(.*)$/.exec(line);
+  return bullet ? { bullet: true, text: bullet[1] } : { bullet: false, text: line };
+}
+
+/** Split an answer into lines, marking headings and the lines that start as bullet points. */
 export function answerLines(text: string): AnswerLine[] {
   return text
     .split("\n")
     .map((line) => line.trim())
     .filter((line) => line.length > 0)
-    .map((line) => {
-      const match = /^[*-]\s+(.*)$/.exec(line);
-      return match ? { bullet: true, text: match[1] } : { bullet: false, text: line };
-    });
+    .map(toAnswerLine);
+}
+
+/** A run of answer text, bold when the model wrapped it in **double asterisks**. */
+export interface EmphasisPart {
+  strong: boolean;
+  text: string;
+}
+
+/** Split text at **bold** spans so they can render as <strong> without raw asterisks. */
+export function splitEmphasis(text: string): EmphasisPart[] {
+  const parts: EmphasisPart[] = [];
+  let last = 0;
+  for (const match of text.matchAll(/\*\*(.+?)\*\*/g)) {
+    const index = match.index ?? 0;
+    if (index > last) {
+      parts.push({ strong: false, text: text.slice(last, index) });
+    }
+    parts.push({ strong: true, text: match[1] });
+    last = index + match[0].length;
+  }
+  if (last < text.length || parts.length === 0) {
+    parts.push({ strong: false, text: text.slice(last) });
+  }
+  return parts;
 }

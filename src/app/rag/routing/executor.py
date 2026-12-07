@@ -10,31 +10,20 @@ import time
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any
 
 from llama_index.core.llms import LLM
 
-from app.guardrails.untrusted import QUESTION_RULE, user_question
+from app.guardrails.untrusted import user_question
 from app.observability import get_logger
 from app.observability.langfuse_tracing import record_step
 from app.observability.llm_usage import llm_stage
 from app.observability.tracing import timed_stage
-from app.rag.prompts.prompts import INSUFFICIENT_EVIDENCE
-from app.rag.routing.planner import PLACEHOLDER, dependencies
-from app.schema.models import CitedPassage, PlanStep, QueryPlan
+from app.rag.prompts.prompts import INSUFFICIENT_EVIDENCE, SYNTHESIS_PROMPT
+from app.rag.routing.planner import dependencies
+from app.schema.models import CitedPassage, PlanStep, QueryPlan, StepStatus
 
 logger = get_logger(__name__)
-
-StepStatus = Literal["ok", "not_found", "failed", "blocked"]
-MAX_PARALLEL_STEPS = 4
-SYNTHESIS_PROMPT = (
-    "Answer the user question using only the step results below. Use only results whose "
-    "status is ok. For any step whose status is not_found, failed, or blocked, say plainly "
-    "which part could not be answered from the data, and never guess it. When a result lists "
-    "several matching records, mention only those that answer the question. Do not include "
-    f"bracketed citation numbers. {QUESTION_RULE}"
-    "\n\nUser question: {question}\n\nStep results:\n{results}\n\nAnswer:"
-)
 
 
 @dataclass(frozen=True)
@@ -54,13 +43,16 @@ class StepResult:
 StepRunner = Callable[[PlanStep, dict[str, Any]], StepResult]
 
 
-def run_plan(plan: QueryPlan, run_step: StepRunner) -> list[StepResult]:
-    """Run every step once in dependency order and return the results in plan order."""
-    results = {result.step.id: result for result in iter_plan(plan, run_step)}
+def run_plan(plan: QueryPlan, run_step: StepRunner, max_parallel: int) -> list[StepResult]:
+    """Run every step once in dependency order and return the results in plan order.
+
+    max_parallel caps how many independent steps run at the same time (PLAN_MAX_PARALLEL_STEPS).
+    """
+    results = {result.step.id: result for result in iter_plan(plan, run_step, max_parallel)}
     return [results[step.id] for step in plan.steps]
 
 
-def iter_plan(plan: QueryPlan, run_step: StepRunner) -> Iterator[StepResult]:
+def iter_plan(plan: QueryPlan, run_step: StepRunner, max_parallel: int) -> Iterator[StepResult]:
     """Run every step once in dependency order, yielding each result as soon as it is known.
 
     Steps of one wave run at the same time; their results arrive in the order they finish.
@@ -73,7 +65,7 @@ def iter_plan(plan: QueryPlan, run_step: StepRunner) -> Iterator[StepResult]:
         if not wave:
             break
         pending = [step for step in pending if step not in wave]
-        for result in _run_wave(wave, run_step, results):
+        for result in _run_wave(wave, run_step, results, max_parallel):
             results[result.step.id] = result
             yield result
     for step in pending:
@@ -83,11 +75,6 @@ def iter_plan(plan: QueryPlan, run_step: StepRunner) -> Iterator[StepResult]:
 def used_as_input(plan: QueryPlan) -> set[int]:
     """Return the IDs of steps whose value a later step takes as an input."""
     return {item.step for step in plan.steps for item in step.inputs}
-
-
-def fill_question(question: str, values: dict[str, str]) -> str:
-    """Replace each {name} placeholder with its text."""
-    return PLACEHOLDER.sub(lambda match: values.get(match.group(1), match.group(0)), question)
 
 
 def value_text(value: Any) -> str:
@@ -142,7 +129,7 @@ def synthesize(llm: LLM, question: str, results: list[StepResult]) -> str:
 
 
 def _run_wave(
-    wave: list[PlanStep], run_step: StepRunner, results: dict[int, StepResult]
+    wave: list[PlanStep], run_step: StepRunner, results: dict[int, StepResult], max_parallel: int,
 ) -> Iterator[StepResult]:
     """Block steps whose dependencies failed, run the rest at the same time, yield each result."""
     runnable = []
@@ -155,7 +142,7 @@ def _run_wave(
             yield blocked
     if not runnable:
         return
-    workers = max(1, min(MAX_PARALLEL_STEPS, len(runnable)))
+    workers = max(1, min(max_parallel, len(runnable)))
     with ThreadPoolExecutor(max_workers=workers) as pool:
         futures = [
             pool.submit(contextvars.copy_context().run, _run_step, step, run_step, results)
@@ -184,11 +171,8 @@ def _run_step(step: PlanStep, run_step: StepRunner, results: dict[int, StepResul
 def _log_step(result: StepResult, seconds: float) -> None:
     """Log one step's source, dependencies, status, and duration."""
     logger.info(
-        "plan_step",
-        step=result.step.id,
-        source=result.step.source,
-        depends_on=sorted(dependencies(result.step)),
-        status=result.status,
+        "plan_step", step=result.step.id, source=result.step.source,
+        depends_on=sorted(dependencies(result.step)), status=result.status,
         duration_ms=round(seconds * 1000, 2),
     )
 

@@ -16,42 +16,30 @@ import sqlglot
 from sqlglot import exp
 from sqlglot.errors import ParseError
 
+from app.exception_handling.exceptions import UnsafeQueryError
+
 DIALECT = "postgres"
 SCHEMA = "ds"
 TOP_LEVEL = (exp.Select, exp.Union, exp.Intersect, exp.Except)
 WRITES = (
-    exp.Insert,
-    exp.Update,
-    exp.Delete,
-    exp.Merge,
-    exp.Drop,
-    exp.Create,
-    exp.Alter,
-    exp.TruncateTable,
-    exp.Grant,
-    exp.Command,
-    exp.Into,
-    exp.Set,
+    exp.Insert, exp.Update, exp.Delete, exp.Merge, exp.Drop, exp.Create, exp.Alter,
+    exp.TruncateTable, exp.Grant, exp.Command, exp.Into, exp.Set,
 )
 # Functions a table question needs, by sqlglot's name for them. Anything else is refused,
 # including query_to_xml, set_config, pg_sleep, pg_read_file, dblink, and current_setting.
 ALLOWED_FUNCTIONS = frozenset(
     {
         "ABS", "AGE", "ARRAY_AGG", "AVG", "CASE", "CAST", "CEIL", "COALESCE", "CONCAT", "CORR",
-        "COUNT", "CUME_DIST", "CURRENT_DATE", "CURRENT_TIMESTAMP", "DATE_FROM_PARTS",
-        "DENSE_RANK", "EXISTS", "EXP", "EXTRACT", "FIRST_VALUE", "FLOOR", "GREATEST",
-        "GROUP_CONCAT", "IF", "LAG", "LAST_VALUE", "LEAD", "LEAST", "LEFT", "LENGTH", "LN",
-        "LOGICAL_AND", "LOGICAL_OR", "LOWER", "MAX", "MEDIAN", "MIN", "MODE", "NTILE",
-        "NULLIF", "PERCENTILE_CONT", "PERCENTILE_DISC", "PERCENT_RANK", "POWER", "RANK",
-        "REPLACE", "RIGHT", "ROUND", "ROW_NUMBER", "SIGN", "SPLIT_PART", "SQRT", "STARTS_WITH",
-        "STDDEV", "STDDEV_POP", "STDDEV_SAMP", "STR_POSITION", "SUBSTRING", "SUM",
-        "TIMESTAMP_TRUNC", "TIME_TO_STR", "TRIM", "TRUNC", "UPPER", "VARIANCE", "VARIANCE_POP",
+        "COUNT", "CUME_DIST", "CURRENT_DATE", "CURRENT_TIMESTAMP", "DATE_FROM_PARTS", "DENSE_RANK",
+        "EXISTS", "EXP", "EXTRACT", "FIRST_VALUE", "FLOOR", "GREATEST", "GROUP_CONCAT", "IF", "LAG",
+        "LAST_VALUE", "LEAD", "LEAST", "LEFT", "LENGTH", "LN", "LOGICAL_AND", "LOGICAL_OR", "LOWER",
+        "MAX", "MEDIAN", "MIN", "MODE", "NTILE", "NULLIF", "PERCENTILE_CONT", "PERCENTILE_DISC",
+        "PERCENT_RANK", "POWER", "RANK", "REPLACE", "RIGHT", "ROUND", "ROW_NUMBER", "SIGN",
+        "SPLIT_PART", "SQRT", "STARTS_WITH", "STDDEV", "STDDEV_POP", "STDDEV_SAMP", "STR_POSITION",
+        "SUBSTRING", "SUM", "TIMESTAMP_TRUNC", "TIME_TO_STR", "TRIM", "TRUNC", "UPPER", "VARIANCE",
+        "VARIANCE_POP",
     }
 )
-
-
-class UnsafeQueryError(ValueError):
-    """The model's SQL is not allowed. The message is sent back to the model for a retry."""
 
 
 @dataclass(frozen=True)
@@ -144,8 +132,7 @@ def _stored_table(node: exp.Expression, tables: Mapping[str, str]) -> exp.Expres
     alias = node.args.get("alias") or exp.TableAlias(this=exp.to_identifier(node.name))
     return exp.Table(
         this=exp.to_identifier(tables[node.name.lower()], quoted=True),
-        db=exp.to_identifier(SCHEMA),
-        alias=alias,
+        db=exp.to_identifier(SCHEMA), alias=alias,
     )
 
 

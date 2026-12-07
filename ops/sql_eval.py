@@ -21,14 +21,7 @@ import httpx
 
 from app.config.settings import Settings, get_settings
 from app.utils.sql_gold_eval import (
-    dataset_item,
-    evaluate,
-    gold_results,
-    load_gold,
-    report_row,
-    run_local,
-    safe_output,
-    summary,
+    dataset_item, evaluate, gold_results, load_gold, report_row, run_local, safe_output, summary,
     summary_lines,
 )
 
@@ -74,8 +67,7 @@ def asker(http: httpx.Client, collection_id: UUID) -> Any:
     def ask(question: str) -> dict[str, Any]:
         """POST /ask with include_sql and return the JSON answer."""
         response = http.post(
-            f"/collections/{collection_id}/ask",
-            params={"include_sql": "true"},
+            f"/collections/{collection_id}/ask", params={"include_sql": "true"},
             json={"query": question},
         )
         response.raise_for_status()
@@ -85,11 +77,8 @@ def asker(http: httpx.Client, collection_id: UUID) -> Any:
 
 
 def run_langfuse(
-    settings: Settings,
-    args: argparse.Namespace,
-    gold: dict[str, Any],
-    results: dict[str, dict[str, Any]],
-    ask: Any,
+    settings: Settings, args: argparse.Namespace, gold: dict[str, Any],
+    results: dict[str, dict[str, Any]], ask: Any,
 ) -> tuple[list[dict[str, Any]], str | None]:
     """Upsert the dataset, run the experiment in Langfuse, and return report rows and URL."""
     from langfuse import Langfuse
@@ -103,8 +92,7 @@ def run_langfuse(
         upsert_dataset(client, args.dataset_name, gold, results)
         dataset = client.get_dataset(args.dataset_name)
         result = dataset.run_experiment(
-            name="golden-sql",
-            run_name=args.run_name or default_run_name(),
+            name="golden-sql", run_name=args.run_name or default_run_name(),
             description="Results of the SQL the workflow ran vs golden SQL results.",
             task=lambda *, item, **_: safe_output(ask, item.input["question"]),
             evaluators=[lambda *, output, expected_output, **_: evaluate(output, expected_output)],
@@ -158,11 +146,8 @@ def write_report(
 ) -> None:
     """Write the local report: run details, the summary, and one row per question."""
     report = {
-        "collection_id": str(args.collection_id),
-        "gold_file": str(args.gold),
-        "langfuse_url": url,
-        "summary": summary(rows),
-        "rows": rows,
+        "collection_id": str(args.collection_id), "gold_file": str(args.gold), "langfuse_url": url,
+        "summary": summary(rows), "rows": rows,
     }
     path.write_text(json.dumps(report, indent=2, default=str) + "\n")
 

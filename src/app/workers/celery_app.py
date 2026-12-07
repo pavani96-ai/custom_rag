@@ -31,10 +31,7 @@ def create_celery() -> Celery:
     """Build the Celery app using Redis as broker and result backend."""
     settings = get_settings()
     app = Celery(
-        "rag",
-        broker=settings.redis_url,
-        backend=settings.redis_url,
-        include=["app.workers.tasks"],
+        "rag", broker=settings.redis_url, backend=settings.redis_url, include=["app.workers.tasks"],
     )
     app.conf.worker_hijack_root_logger = False
     app.conf.task_track_started = True

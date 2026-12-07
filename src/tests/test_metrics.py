@@ -48,8 +48,7 @@ def test_request_is_labelled_by_route_template_and_status_class(monkeypatch) -> 
     [point] = data_points(reader, "rag_request_duration")
     assert point.count == 1
     assert point.attributes == {
-        "http.request.method": "POST",
-        "http.route": "/collections/{collection_id}/ask",
+        "http.request.method": "POST", "http.route": "/collections/{collection_id}/ask",
         "http.response.status_class": "2xx",
     }
     assert data_points(reader, "rag_request_errors") == []

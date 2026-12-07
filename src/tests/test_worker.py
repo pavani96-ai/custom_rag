@@ -19,20 +19,10 @@ def test_worker_keeps_json_logging() -> None:
     assert celery_app.conf.worker_hijack_root_logger is False
 
 
-def test_summary_tree_task_is_registered() -> None:
-    """The summary tree build runs as its own worker task."""
+def test_no_summary_task_runs_after_indexing() -> None:
+    """Summaries are written at question time (SummaryIndex), so no summary build is queued."""
     from app.workers import tasks
     from app.workers.celery_app import celery_app
 
-    assert tasks.SUMMARY_TREE_TASK_NAME in celery_app.tasks
-
-
-def test_tree_queue_failure_does_not_fail_indexing(monkeypatch) -> None:
-    """A broker error while queueing the tree build is logged, not raised."""
-    from app.workers import tasks
-
-    def broken(*args) -> None:
-        raise ConnectionError("broker down")
-
-    monkeypatch.setattr(tasks.build_summary_tree_task, "delay", broken)
-    tasks._queue_summary_tree("d1", "c1")
+    assert "ingestion.build_summary_tree" not in celery_app.tasks
+    assert not hasattr(tasks, "_queue_summary_tree")

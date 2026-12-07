@@ -56,8 +56,10 @@ def test_request_log_is_json_with_request_id(capsys) -> None:  # type: ignore[no
 def test_replaces_request_id_with_unsafe_characters() -> None:
     """A request ID with spaces, quotes, or newlines is not echoed into logs or headers."""
     response = client.get("/health", headers={"x-request-id": 'bad "id" <x>'})
-    assert len(response.headers["x-request-id"]) == 32
-    assert "bad" not in response.headers["x-request-id"]
+    replaced = response.headers["x-request-id"]
+    # a fresh random hex ID; checking for "bad" was flaky, since b, a, and d are hex digits
+    assert len(replaced) == 32
+    assert all(char in "0123456789abcdef" for char in replaced)
 
 
 def test_accepts_request_id_with_dashes_and_underscores() -> None:

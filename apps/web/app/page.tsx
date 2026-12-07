@@ -171,114 +171,166 @@ export default function Home() {
   }
 
   return (
-    <main>
-      <section aria-label="Your collections">
-        <h2>Your collections</h2>
-        {listError ? <p role="alert">{listError}</p> : null}
-        {collections.length === 0 && !listError ? <p>No collections yet.</p> : null}
-        {collections.length > 0 ? (
-          <ul>
-            {collections.map((item) => (
-              <li key={item.id}>
-                <a href={`/chat?collection=${item.id}`}>{item.title}</a>
-              </li>
-            ))}
-          </ul>
-        ) : null}
-      </section>
+    <div className="home">
+      <header className="masthead">
+        <a className="brand" href="/">
+          Evidence desk
+        </a>
+        <p className="masthead-note">Answers from your documents, each one traced to its page.</p>
+      </header>
 
-      <h1>New collection</h1>
-      <form onSubmit={handleSubmit}>
-        <label>
-          Title
-          <input
-            required
-            maxLength={200}
-            value={form.title}
-            onChange={(event) => setForm({ ...form, title: event.target.value })}
-          />
-        </label>
-        <label>
-          Description
-          <textarea
-            maxLength={2000}
-            value={form.description}
-            onChange={(event) => setForm({ ...form, description: event.target.value })}
-          />
-        </label>
-        <label>
-          Instructions
-          <textarea
-            maxLength={8000}
-            value={form.instructions}
-            onChange={(event) => setForm({ ...form, instructions: event.target.value })}
-          />
-        </label>
-        <label>
-          Answer format
-          <select
-            value={form.format}
-            onChange={(event) =>
-              setForm({ ...form, format: event.target.value as CollectionForm["format"] })
-            }
-          >
-            <option value="auto">Let the model choose</option>
-            <option value="prose">Short paragraphs</option>
-            <option value="bullets">Bulleted list</option>
-          </select>
-        </label>
-        <label>
-          Answer length
-          <select
-            value={form.length}
-            onChange={(event) =>
-              setForm({ ...form, length: event.target.value as CollectionForm["length"] })
-            }
-          >
-            <option value="brief">Brief (2-3 sentences)</option>
-            <option value="standard">Standard</option>
-            <option value="detailed">Detailed</option>
-          </select>
-        </label>
-        <label>
-          Files
-          <input name="files" type="file" multiple onChange={handlePick} />
-        </label>
-        {picked.length > 0 ? (
-          <ul aria-label="Selected files">
-            {picked.map((file, index) => (
-              <li key={`${file.name}:${file.size}:${file.lastModified}`}>
-                {file.name}{" "}
-                <button type="button" onClick={() => removePicked(index)}>
-                  Remove
-                </button>
-              </li>
-            ))}
-          </ul>
-        ) : null}
-        <button type="submit" disabled={busy}>
-          {busy ? "Working..." : "Create and index"}
-        </button>
-      </form>
+      <div className="home-grid">
+        <section className="collections" aria-label="Your collections">
+          <h2>Your collections</h2>
+          {listError ? <p role="alert">{listError}</p> : null}
+          {collections.length === 0 && !listError ? (
+            <p className="empty">No collections yet. Create one to start asking questions.</p>
+          ) : null}
+          {collections.length > 0 ? (
+            <ul className="collection-list">
+              {collections.map((item) => (
+                <li key={item.id}>
+                  <a href={`/chat?collection=${item.id}`}>
+                    <span className="collection-title">{item.title}</span>
+                    <span className="collection-action">Open chat</span>
+                  </a>
+                </li>
+              ))}
+            </ul>
+          ) : null}
+        </section>
 
-      {error ? <p role="alert">{error}</p> : null}
+        <section className="panel new-collection" aria-labelledby="new-collection-heading">
+          <h1 id="new-collection-heading">New collection</h1>
+          <p className="lead">
+            Group related files, tell the assistant how to answer, and index them for search.
+          </p>
+          <form onSubmit={handleSubmit}>
+            <fieldset>
+              <legend>About</legend>
+              <label>
+                Title
+                <input
+                  required
+                  maxLength={200}
+                  placeholder="Quarterly reports 2026"
+                  value={form.title}
+                  onChange={(event) => setForm({ ...form, title: event.target.value })}
+                />
+              </label>
+              <label>
+                Description
+                <textarea
+                  maxLength={2000}
+                  placeholder="What these documents are and who they are for"
+                  value={form.description}
+                  onChange={(event) => setForm({ ...form, description: event.target.value })}
+                />
+              </label>
+            </fieldset>
 
-      {chatCollectionId ? (
-        <p>
-          <a href={`/chat?collection=${chatCollectionId}`}>Open chat for this collection</a>
-        </p>
-      ) : null}
+            <fieldset>
+              <legend>How answers read</legend>
+              <label>
+                Instructions
+                <textarea
+                  maxLength={8000}
+                  placeholder="For example: quote figures in euros and name the report year"
+                  value={form.instructions}
+                  onChange={(event) => setForm({ ...form, instructions: event.target.value })}
+                />
+              </label>
+              <div className="field-row">
+                <label>
+                  Answer format
+                  <select
+                    value={form.format}
+                    onChange={(event) =>
+                      setForm({ ...form, format: event.target.value as CollectionForm["format"] })
+                    }
+                  >
+                    <option value="auto">Let the model choose</option>
+                    <option value="prose">Short paragraphs</option>
+                    <option value="bullets">Bulleted list</option>
+                  </select>
+                </label>
+                <label>
+                  Answer length
+                  <select
+                    value={form.length}
+                    onChange={(event) =>
+                      setForm({ ...form, length: event.target.value as CollectionForm["length"] })
+                    }
+                  >
+                    <option value="brief">Brief (2-3 sentences)</option>
+                    <option value="standard">Standard</option>
+                    <option value="detailed">Detailed</option>
+                  </select>
+                </label>
+              </div>
+            </fieldset>
 
-      {rows.length > 0 ? (
-        <ul aria-label="Upload status">
-          {rows.map((row, index) => (
-            <li key={index}>
-              <strong>{row.name}</strong>: {row.state}. {row.message}
-            </li>
-          ))}
-        </ul>
-      ) : null}
-    </main>
+            <fieldset>
+              <legend>Files</legend>
+              <label className="file-picker">
+                <input
+                  name="files"
+                  type="file"
+                  multiple
+                  onChange={handlePick}
+                  className="visually-hidden"
+                />
+                <span className="file-picker-title">Choose files</span>
+                <span className="file-picker-hint">
+                  PDF, scans, text, or tables. Pick more than once to add more.
+                </span>
+              </label>
+              {picked.length > 0 ? (
+                <ul className="picked-list" aria-label="Selected files">
+                  {picked.map((file, index) => (
+                    <li key={`${file.name}:${file.size}:${file.lastModified}`}>
+                      <span className="file-name">{file.name}</span>
+                      <button
+                        type="button"
+                        className="button-quiet"
+                        onClick={() => removePicked(index)}
+                        aria-label={`Remove ${file.name}`}
+                      >
+                        Remove
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              ) : null}
+            </fieldset>
+
+            <button type="submit" className="button-primary" disabled={busy}>
+              {busy ? "Creating and indexing…" : "Create and index"}
+            </button>
+          </form>
+
+          {error ? <p role="alert">{error}</p> : null}
+
+          {rows.length > 0 ? (
+            <ul className="status-list" aria-label="Upload status">
+              {rows.map((row, index) => (
+                <li key={index} className={`status-row state-${row.state}`}>
+                  <span className="status-dot" aria-hidden="true" />
+                  <span className="file-name">{row.name}</span>
+                  <span className="status-message">{row.message}</span>
+                  <span className="status-pill">{row.state}</span>
+                </li>
+              ))}
+            </ul>
+          ) : null}
+
+          {chatCollectionId ? (
+            <a className="button-secondary open-chat" href={`/chat?collection=${chatCollectionId}`}>
+              Open chat for this collection
+            </a>
+          ) : null}
+        </section>
+      </div>
+    </div>
   );
 }
-

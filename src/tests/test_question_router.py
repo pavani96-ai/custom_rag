@@ -36,28 +36,21 @@ def document_answer(text: str) -> Answer:
 
 
 def call_router(
-    monkeypatch: Any,
-    decision: RouteDecision,
-    *,
-    datasets: list[DatasetSummary] | None = None,
-    table: Any = None,
-    documents: Any = None,
-    client: Any = "configured",
+    monkeypatch: Any, decision: RouteDecision, *, datasets: list[DatasetSummary] | None = None,
+    table: Any = None, documents: Any = None, client: Any = "configured",
     include_contexts: bool = False,
 ) -> Answer:
     """Call answer_routed with the decision and each pipeline replaced by a fake."""
     monkeypatch.setattr(question_router, "list_datasets", lambda conn, cid: datasets or DATASETS)
     monkeypatch.setattr(
-        question_router,
-        "build_decision_client",
+        question_router, "build_decision_client",
         lambda settings: object() if client == "configured" else None,
     )
-    monkeypatch.setattr(question_router, "classify_question", lambda *args: decision)
+    monkeypatch.setattr(question_router, "classify_question", lambda *args, **kwargs: decision)
     monkeypatch.setattr(question_router, "ready_documents", lambda conn, cid: [])
     monkeypatch.setattr(question_router, "build_plan_llm", _PlanLLM.build)
     monkeypatch.setattr(
-        question_router,
-        "answer_from_dataset",
+        question_router, "answer_from_dataset",
         table or (lambda **kwargs: _Table("12 from the table")),
     )
     monkeypatch.setattr(
@@ -130,8 +123,7 @@ def test_multistep_route_uses_the_multistep_pipeline(monkeypatch: Any) -> None:
     """A multistep decision goes to plan-and-execute, not to plain document search."""
     seen: list[str] = []
     monkeypatch.setattr(
-        question_router,
-        "_answer_multistep",
+        question_router, "_answer_multistep",
         lambda *args: seen.append("multistep") or document_answer("combined"),
     )
     answer = call_router(monkeypatch, RouteDecision(route="multistep"))
@@ -155,10 +147,7 @@ def bridge_plan() -> QueryPlan:
         steps=[
             PlanStep(id=1, question="Top patient?", source="table", table_number=1),
             PlanStep(
-                id=2,
-                question="Category for {patient}?",
-                source="documents",
-                depends_on=[1],
+                id=2, question="Category for {patient}?", source="documents", depends_on=[1],
                 inputs=[StepInput(name="patient", step=1)],
             ),
         ]
@@ -172,15 +161,11 @@ def run_plan_route(
     seen: list[Any] = []
     monkeypatch.setattr(question_router, "plan_question", lambda *args: plan)
     monkeypatch.setattr(
-        question_router,
-        "synthesize",
+        question_router, "synthesize",
         lambda llm, question, results: seen.extend(results) or "final",
     )
     answer = call_router(
-        monkeypatch,
-        RouteDecision(route="multistep"),
-        table=table,
-        documents=documents,
+        monkeypatch, RouteDecision(route="multistep"), table=table, documents=documents,
     )
     return answer, seen
 
@@ -207,10 +192,7 @@ def test_table_step_gets_earlier_values_as_params(monkeypatch: Any) -> None:
         steps=[
             PlanStep(id=1, question="Top patient?", source="table", table_number=1),
             PlanStep(
-                id=2,
-                question="Medications of {patient}?",
-                source="table",
-                table_number=1,
+                id=2, question="Medications of {patient}?", source="table", table_number=1,
                 inputs=[StepInput(name="patient", step=1)],
             ),
         ]
@@ -245,9 +227,7 @@ def test_document_step_without_evidence_is_not_found(monkeypatch: Any) -> None:
     """A document step with no cited passages is not_found, not an answer passed along."""
     plan = QueryPlan(steps=[PlanStep(id=1, question="Insurer?", source="documents")])
     _, results = run_plan_route(
-        monkeypatch,
-        plan,
-        table=None,
+        monkeypatch, plan, table=None,
         documents=lambda conn, emb, cid, body, include, settings: document_answer("no evidence"),
     )
     assert [result.status for result in results] == ["not_found"]
@@ -266,10 +246,8 @@ def test_multistep_returns_each_document_step_passage_once(monkeypatch: Any) -> 
     monkeypatch.setattr(question_router, "synthesize", lambda llm, question, results: "final")
     documents = shared.model_copy(update={"retrieved_contexts": shared.sources})
     answer = call_router(
-        monkeypatch,
-        RouteDecision(route="multistep"),
-        documents=lambda conn, emb, cid, body, include, settings: documents,
-        include_contexts=True,
+        monkeypatch, RouteDecision(route="multistep"),
+        documents=lambda conn, emb, cid, body, include, settings: documents, include_contexts=True,
     )
     assert answer.retrieved_contexts == shared.sources
 
@@ -297,13 +275,11 @@ def test_no_tables_skips_the_decision_model(monkeypatch: Any) -> None:
     monkeypatch.setattr(question_router, "list_datasets", lambda conn, cid: [])
     monkeypatch.setattr(question_router, "ready_documents", lambda conn, cid: [])
     monkeypatch.setattr(
-        question_router,
-        "classify_question",
+        question_router, "classify_question",
         lambda *args: calls.append("called") or RouteDecision(route="sql"),
     )
     monkeypatch.setattr(
-        question_router,
-        "answer_documents",
+        question_router, "answer_documents",
         lambda conn, emb, cid, body, include, settings: document_answer("from documents"),
     )
     question_router.answer_routed(
@@ -323,10 +299,7 @@ def test_each_plan_call_uses_its_thinking_level(monkeypatch: Any) -> None:
         steps=[
             PlanStep(id=1, question="Top patient?", source="documents", output="patient"),
             PlanStep(
-                id=2,
-                question="Medications of {patient}?",
-                source="table",
-                table_number=1,
+                id=2, question="Medications of {patient}?", source="table", table_number=1,
                 inputs=[StepInput(name="patient", step=1)],
             ),
         ]
@@ -334,8 +307,7 @@ def test_each_plan_call_uses_its_thinking_level(monkeypatch: Any) -> None:
     monkeypatch.setattr(question_router, "plan_question", lambda *args: plan)
     monkeypatch.setattr(_PlanLLM, "levels", [])
     call_router(
-        monkeypatch,
-        RouteDecision(route="multistep"),
+        monkeypatch, RouteDecision(route="multistep"),
         documents=lambda conn, emb, cid, body, include, settings: cited_answer("SYN-1 [1]"),
     )
     settings = get_settings()
@@ -351,10 +323,8 @@ def test_table_aliases_use_file_and_sheet_names() -> None:
         return DatasetSummary(table_name="x", sheet_name=sheet, filename=filename, columns=[])
 
     datasets = [
-        dataset("orders.json", "data"),
-        dataset("staff.xlsx", "staff"),
-        dataset("staff.xlsx", "stores"),
-        dataset("t.csv", "data"),
+        dataset("orders.json", "data"), dataset("staff.xlsx", "staff"),
+        dataset("staff.xlsx", "stores"), dataset("t.csv", "data"),
     ]
     assert table_aliases(datasets) == ["orders", "staff_staff", "staff_stores", "t_table"]
 
@@ -363,23 +333,18 @@ def test_planner_sees_the_fields_inside_list_columns(monkeypatch) -> None:
     """Column labels get their nested-field notes, matched by the stored column name."""
     datasets = [
         DatasetSummary(
-            table_name="d_1",
-            sheet_name="data",
-            filename="orders.json",
+            table_name="d_1", sheet_name="data", filename="orders.json",
             columns=["order_id", "items", "customer.city"],
         )
     ]
 
     monkeypatch.setattr(
-        question_router,
-        "nested_column_notes",
+        question_router, "nested_column_notes",
         lambda conn, table: {"items": "list of records with fields sku, qty"},
     )
     described = question_router._planning_datasets(Mock(), datasets)
     assert described[0].columns == [
-        "order_id",
-        "items (list of records with fields sku, qty)",
-        "customer.city",
+        "order_id", "items (list of records with fields sku, qty)", "customer.city",
     ]
 
 
@@ -398,9 +363,7 @@ def test_joined_table_step_loads_every_table(monkeypatch) -> None:
 
     monkeypatch.setattr(question_router, "answer_from_datasets", fake)
     monkeypatch.setattr(question_router, "build_plan_llm", lambda settings, level, model="": Mock())
-    step = PlanStep(
-        id=1, question="Top category?", source="table", table_number=1, join_tables=[2]
-    )
+    step = PlanStep(id=1, question="Top category?", source="table", table_number=1, join_tables=[2])
     result = question_router._table_step(Mock(), Mock(), uuid4(), step, {}, datasets)
     assert result.status == "ok"
     assert seen["tables"] == [("orders", "d_1"), ("inventory", "d_2")]

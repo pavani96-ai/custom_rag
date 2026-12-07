@@ -5,9 +5,11 @@ from typing import Any, Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, model_validator
+from typesafe_sdk import ChoiceAnswer, SystemOneResponse
 
 ResponseFormat = Literal["auto", "prose", "bullets"]
 ResponseLength = Literal["brief", "standard", "detailed"]
+StepStatus = Literal["ok", "not_found", "failed", "blocked"]
 
 
 class ResponsePreferences(BaseModel):
@@ -149,7 +151,7 @@ class Answer(BaseModel):
     answer: str
     sources: list[CitedPassage]
     retrieved_contexts: list[CitedPassage] | None = None
-    route: Literal["hybrid", "sql", "summary", "multistep"] | None = None
+    route: Literal["hybrid", "sql", "summary", "multistep", "broad"] | None = None
     standalone_question: str | None = None
     executed_sql: list[ExecutedQuery] | None = None
 
@@ -159,17 +161,9 @@ class EmbeddingItem(BaseModel):
     embedding: list[float]
 
 
-class EmbeddingResponse(BaseModel):
-    data: list[EmbeddingItem]
-
-
 class RerankedResult(BaseModel):
     index: int
     relevance_score: FiniteFloat
-
-
-class RerankResponse(BaseModel):
-    results: list[RerankedResult]
 
 
 class JobOut(BaseModel):
@@ -226,7 +220,7 @@ class ConversationDetail(BaseModel):
     messages: list[MessageOut]
 
 
-RouteKind = Literal["hybrid", "sql", "summary", "multistep"]
+RouteKind = Literal["hybrid", "sql", "summary", "multistep", "broad"]
 
 
 class DatasetSummary(BaseModel):
@@ -287,6 +281,18 @@ class QueryPlan(BaseModel):
     steps: list[PlanStep]
 
 
+class RouteAnswers(SystemOneResponse):
+    """The router's TypeSafe response: the route choice, and the table or document choice.
+
+    Passed to system_one as response_model, so a missing or malformed route answer fails
+    validation (and the router falls back to document search).
+    """
+
+    query_type: ChoiceAnswer
+    dataset: ChoiceAnswer | None = None
+    document: ChoiceAnswer | None = None
+
+
 class RouteDecision(BaseModel):
     """The router's choice for one question. The router writes no query text.
 
@@ -295,6 +301,8 @@ class RouteDecision(BaseModel):
     summary: summarizes one document; document_number is 1-based in the router's list.
     multistep: several parts, or one part needs another's answer, from tables, documents, or
     both. Answered by plan-and-execute.
+    broad: a broad or thematic question over the collection, answered from collection-wide
+    graph community reports (offered only when GRAPH_BROAD_ROUTE is on).
     """
 
     route: RouteKind

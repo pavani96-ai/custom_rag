@@ -108,8 +108,9 @@ def test_second_hop_runs_only_for_multihop_and_stays_below_direct_hits() -> None
     multi = FakeStore()
     ranked = ranked_chunk_ids(multi, ["e"], "col", ["d"], 10, True)
     assert [chunk_id for chunk_id, _ in ranked] == ["c1", "c2", "c3"]
-    assert all(call["collection_id"] == "col" and call["document_ids"] == ["d"]
-               for call in multi.calls)
+    assert all(
+        call["collection_id"] == "col" and call["document_ids"] == ["d"] for call in multi.calls
+    )
 
 
 class FakeClient:
@@ -122,7 +123,9 @@ class FakeClient:
         """Return hits out of score order."""
         self.body = body
         hit = lambda chunk_id: {  # noqa: E731
-            "_id": chunk_id, "_score": 1.0, "_source": {"text": chunk_id, "metadata": {}}
+            "_id": chunk_id,
+            "_score": 1.0,
+            "_source": {"text": chunk_id, "metadata": {}},
         }
         return {"hits": {"hits": [hit("c2"), hit("c1")]}}
 
@@ -153,7 +156,7 @@ def test_mention_recorder_records_every_chunk_entity_pair() -> None:
         ]
     recorder([first, second])
     assert recorder.pairs == [
-        ("c1", "Holmes"), ("c1", "Watson"), ("c2", "Holmes"), ("c2", "Watson")
+        ("c1", "Holmes"), ("c1", "Watson"), ("c2", "Holmes"), ("c2", "Watson"),
     ]
 
 
@@ -218,13 +221,8 @@ def test_unchanged_document_is_not_rebuilt(monkeypatch: pytest.MonkeyPatch) -> N
     monkeypatch.setattr(build, "load_all_chunks", lambda *args: chunks)
     monkeypatch.setattr(build, "get_graph_store", lambda s: object())
     monkeypatch.setattr(build, "stored_identity", lambda store, document_id: identity)
-    built: list[str] = []
-    monkeypatch.setattr(build, "build_communities", lambda *args: built.append(args[1]) or 0)
-    monkeypatch.setattr(
-        build, "delete_document_graph", lambda *a: pytest.fail("graph was rebuilt")
-    )
+    monkeypatch.setattr(build, "delete_document_graph", lambda *a: pytest.fail("graph was rebuilt"))
     assert build.build_document_graph(None, settings, "d", "c") == "unchanged"  # type: ignore[arg-type]
-    assert built == ["d"]  # missing community summaries are still filled in
 
 
 def test_only_entity_names_are_embedded_and_written() -> None:

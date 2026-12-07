@@ -45,11 +45,8 @@ def counting_llm(reply: str) -> CountingLLM:
 def small_buffer(llm: CountingLLM) -> ChatSummaryMemoryBuffer:
     """Return a buffer with a token budget small enough that a few messages overflow it."""
     return ChatSummaryMemoryBuffer(
-        token_limit=30,
-        llm=llm,
-        tokenizer_fn=memory_module.get_tokenizer(),
-        summarize_prompt=memory_module.SUMMARY_PROMPT,
-        chat_store=SimpleChatStore(),
+        token_limit=30, llm=llm, tokenizer_fn=memory_module.get_tokenizer(),
+        summarize_prompt=memory_module.MEMORY_SUMMARY_PROMPT, chat_store=SimpleChatStore(),
         chat_store_key="conversation",
     )
 
@@ -115,11 +112,8 @@ def test_buffer_makes_no_model_call_when_nothing_overflows() -> None:
     """Short history stays verbatim, so reading it costs no provider call."""
     llm = counting_llm("unused")
     buffer = ChatSummaryMemoryBuffer(
-        token_limit=500,
-        llm=llm,
-        tokenizer_fn=memory_module.get_tokenizer(),
-        chat_store=SimpleChatStore(),
-        chat_store_key="conversation",
+        token_limit=500, llm=llm, tokenizer_fn=memory_module.get_tokenizer(),
+        chat_store=SimpleChatStore(), chat_store_key="conversation",
     )
     buffer.put(ChatMessage(role=MessageRole.USER, content="short question"))
 

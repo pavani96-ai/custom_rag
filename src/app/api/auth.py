@@ -32,8 +32,7 @@ def bearer_token(authorization: str | None) -> str | None:
 
 
 def current_user_id(
-    authorization: str | None = Header(default=None),
-    settings: Settings = Depends(get_settings),
+    authorization: str | None = Header(default=None), settings: Settings = Depends(get_settings),
     conn: psycopg.Connection = Depends(get_db),
 ) -> UUID:
     """Return the signed-in user's ID from a verified Google token, or the dev user locally."""

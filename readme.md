@@ -57,6 +57,7 @@ Wait until the containers are healthy (`docker compose -f ops/compose.yaml ps`).
 | Flower (task dashboard) | http://127.0.0.1:5555 |
 | Grafana (RAG overview dashboard) | http://127.0.0.1:3001 (login `admin`, password `GRAFANA_ADMIN_PASSWORD` from `.env`) |
 | Prometheus (metrics and targets) | http://127.0.0.1:9090 |
+| Langfuse (traces, LLM usage, eval runs; hosted, not part of the stack) | https://cloud.langfuse.com (or `LANGFUSE_BASE_URL` from `.env`); traces need `LANGFUSE_TRACING_ENABLED=true` and the project keys |
 
 Postgres and Redis have no web page. Open them with a GUI tool or client:
 

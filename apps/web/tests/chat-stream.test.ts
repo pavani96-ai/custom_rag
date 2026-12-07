@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { dispatchEvent, parseFrames, withMessage } from "../lib/chat-stream";
-import { answerLines, splitCitations } from "../lib/citations";
+import { answerLines, splitCitations, splitEmphasis } from "../lib/citations";
 
 test("complete frames become events and an unfinished tail is kept", () => {
   const buffer =
@@ -103,4 +103,21 @@ test("answerLines marks bullet lines and drops the markers", () => {
     { bullet: true, text: "Two [2]" },
     { bullet: false, text: "Plain line." },
   ]);
+});
+
+test("answerLines marks markdown headings with their level and drops the hashes", () => {
+  assert.deepEqual(answerLines("## Report\n### Main points\n**Summary:**\nBody **bold** end."), [
+    { bullet: false, text: "Report", heading: 2 },
+    { bullet: false, text: "Main points", heading: 3 },
+    { bullet: false, text: "Summary", heading: 3 },
+    { bullet: false, text: "Body **bold** end." },
+  ]);
+});
+
+test("splitEmphasis turns **bold** spans into strong parts and keeps the rest", () => {
+  assert.deepEqual(splitEmphasis("**Rates:** 6.2% each"), [
+    { strong: true, text: "Rates:" },
+    { strong: false, text: " 6.2% each" },
+  ]);
+  assert.deepEqual(splitEmphasis("No bold."), [{ strong: false, text: "No bold." }]);
 });

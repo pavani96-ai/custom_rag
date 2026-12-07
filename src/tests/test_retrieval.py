@@ -32,15 +32,12 @@ def wrapper_hit(chunk_id: str, text: str, document_id: str, score: float) -> dic
         id_=chunk_id,
         text=text,
         metadata={
-            "chunk_id": chunk_id,
-            "source_document_id": document_id,
-            "filename": "report.pdf",
+            "chunk_id": chunk_id, "source_document_id": document_id, "filename": "report.pdf",
             "page": 2,
         },
     )
     return {
-        "_id": chunk_id,
-        "_score": score,
+        "_id": chunk_id, "_score": score,
         "_source": {"text": text, "metadata": node_to_metadata_dict(node, remove_text=True)},
     }
 
@@ -76,10 +73,7 @@ def test_search_returns_ranked_passages(monkeypatch) -> None:
     assert "post" in app.openapi()["paths"]["/collections/{collection_id}/search"]
 
     response = retrieval.search_collection(
-        UUID(collection_id),
-        retrieval.SearchIn(query=" A question? ", top_k=3),
-        Mock(),
-        embedder,
+        UUID(collection_id), retrieval.SearchIn(query=" A question? ", top_k=3), Mock(), embedder,
         get_settings(),
     )
 
@@ -155,14 +149,9 @@ def test_search_with_no_passages_returns_nothing(monkeypatch: pytest.MonkeyPatch
 def passage_at(n: int) -> Passage:
     """Build a passage whose chunk ID and score depend on n."""
     return Passage(
-        chunk_id=uuid4(),
-        document_id=uuid4(),
-        filename="report.pdf",
-        page=1,
-        text=f"passage {n}",
+        chunk_id=uuid4(), document_id=uuid4(), filename="report.pdf", page=1, text=f"passage {n}",
         score=float(n),
     )
-
 
 
 def test_chat_retrieval_request_accepts_rerank_candidates(monkeypatch: pytest.MonkeyPatch) -> None:

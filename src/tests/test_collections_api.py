@@ -41,8 +41,7 @@ def test_create_collection_returns_201(client: TestClient, monkeypatch) -> None:
     workspace_id = str(uuid4())
     monkeypatch.setattr(auth, "workspace_role", lambda conn, ws, uid: "editor")
     monkeypatch.setattr(
-        routes,
-        "insert_collection",
+        routes, "insert_collection",
         lambda conn, ws, body: {"id": uuid4(), "workspace_id": ws, "title": body.title},
     )
     response = client.post(f"/workspaces/{workspace_id}/collections", json={"title": "Contracts"})
@@ -160,8 +159,7 @@ def test_list_collections_returns_workspace_collections(client: TestClient, monk
     collection_id = uuid4()
     monkeypatch.setattr(auth, "workspace_role", lambda conn, ws, uid: "reader")
     monkeypatch.setattr(
-        routes,
-        "list_collections",
+        routes, "list_collections",
         lambda conn, ws: [{"id": collection_id, "workspace_id": ws, "title": "Contracts"}],
     )
     response = client.get(f"/workspaces/{workspace_id}/collections")

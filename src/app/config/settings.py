@@ -59,6 +59,22 @@ class Settings(BaseSettings):
     google_oauth_client_id: str = Field("", validation_alias="GOOGLE_OAUTH_CLIENT_ID")
 
     # ---------------------------------------------------------------------------------------
+    # MCP server (app/mcp): a local stdio client of this API for Claude Code and Desktop
+    # ---------------------------------------------------------------------------------------
+    mcp_api_url: str = Field("http://127.0.0.1:8000", validation_alias="MCP_API_URL")
+    # Google ID token sent as a bearer token. Empty: requests act as the local dev user.
+    mcp_api_token: SecretStr = Field(SecretStr(""), validation_alias="MCP_API_TOKEN")
+    # Workspace whose collections list_collections returns (default: the dev fixture, 0002).
+    mcp_workspace_id: UUID = Field(
+        UUID("00000000-0000-4000-8000-000000000002"), validation_alias="MCP_WORKSPACE_ID"
+    )
+    # Folder ingest_file may read from. Empty disables ingest_file, so the model cannot upload
+    # arbitrary local files such as .env or SSH keys.
+    mcp_upload_dir: str = Field("", validation_alias="MCP_UPLOAD_DIR")
+    # /ask can run several model calls (multistep), so the HTTP timeout is generous.
+    mcp_timeout_seconds: float = Field(300.0, gt=0, validation_alias="MCP_TIMEOUT_SECONDS")
+
+    # ---------------------------------------------------------------------------------------
     # Storage: local folder for originals, and Google Cloud project settings
     # ---------------------------------------------------------------------------------------
     local_storage_path: str = Field("data/storage", validation_alias="LOCAL_STORAGE_PATH")
@@ -83,9 +99,6 @@ class Settings(BaseSettings):
     # Structured sheets over these limits fail the import instead of being cut short.
     max_dataset_rows: int = Field(200_000, validation_alias="MAX_DATASET_ROWS")
     max_dataset_columns: int = Field(200, validation_alias="MAX_DATASET_COLUMNS")
-    # Spreadsheets with more rows than this skip Docling text chunking (minutes per thousand
-    # rows, gigabytes of memory) and get a short overview chunk per sheet; SQL answers them.
-    table_text_max_rows: int = Field(1000, ge=1, validation_alias="TABLE_TEXT_MAX_ROWS")
 
     # ---------------------------------------------------------------------------------------
     # Request IDs: longest accepted length and the characters a client ID may use
@@ -99,6 +112,8 @@ class Settings(BaseSettings):
     chunk_chars: int = Field(800, validation_alias="CHUNK_CHARS")
     chunk_overlap_chars: int = Field(100, validation_alias="CHUNK_OVERLAP_CHARS")
     embed_batch_size: int = Field(32, validation_alias="EMBED_BATCH_SIZE")
+    # Table files (CSV, XLSX, XLS, JSON): characters per search chunk of compact row lines
+    table_chunk_chars: int = Field(1500, ge=200, le=8000, validation_alias="TABLE_CHUNK_CHARS")
     # Docling HybridChunker: token budget per chunk and the tokenizer model that counts tokens
     docling_max_tokens: int = Field(512, validation_alias="DOCLING_MAX_TOKENS")
     docling_tokenizer: str = Field(
@@ -157,15 +172,9 @@ class Settings(BaseSettings):
     # Call Gemini through Vertex AI in GOOGLE_CLOUD_PROJECT even when GEMINI_API_KEY is set.
     # Credentials come from GOOGLE_APPLICATION_CREDENTIALS (or Workload Identity in GKE).
     gemini_vertex: bool = Field(False, validation_alias="GEMINI_VERTEX")
-    # OpenRouter serves non-Gemini models (model names starting with "openrouter/").
-    openrouter_api_key: SecretStr = Field(SecretStr(""), validation_alias="OPENROUTER_API_KEY")
-    openrouter_base_url: str = Field(
-        "https://openrouter.ai/api/v1", validation_alias="OPENROUTER_BASE_URL"
-    )
-    # Longest reply of one OpenRouter call; the client's default (256) cuts off SQL and plans.
-    openrouter_max_tokens: int = Field(
-        4096, ge=256, le=32_768, validation_alias="OPENROUTER_MAX_TOKENS"
-    )
+    # true: the offline eval judge calls Google AI Studio with GEMINI_API_KEY, so its quota is
+    # separate from the app's Vertex calls. false: the judge follows the app's rule.
+    judge_ai_studio: bool = Field(False, validation_alias="JUDGE_AI_STUDIO")
     # RAG query engine: the model that writes answers in /collections/{id}/ask.
     gemini_model: str = Field("gemini-3.5-flash", validation_alias="GEMINI_MODEL")
     # Small, cheap model for conversation summaries. Summaries never need the answer model.
@@ -174,6 +183,10 @@ class Settings(BaseSettings):
     )
     # Offline eval judge: writes eval questions and grades answers. Differs from gemini_model.
     gemini_judge_model: str = Field("gemini-4-hydrogen", validation_alias="GEMINI_JUDGE_MODEL")
+    # Set: the offline eval judge is this OpenAI model (OPENAI_API_KEY), a different model family
+    # from the app's Gemini answers. Empty: the Gemini judge above. The app never calls OpenAI.
+    judge_openai_model: str = Field("", validation_alias="JUDGE_OPENAI_MODEL")
+    openai_api_key: SecretStr = Field(SecretStr(""), validation_alias="OPENAI_API_KEY")
     # Langfuse: eval datasets, runs, and scores (make eval-sql), and API traces when
     # LANGFUSE_TRACING_ENABLED is true. Traces carry questions, passages, and table rows.
     langfuse_tracing_enabled: bool = Field(False, validation_alias="LANGFUSE_TRACING_ENABLED")
@@ -223,48 +236,70 @@ class Settings(BaseSettings):
     graph_max_paths_per_chunk: int = Field(10, ge=1, validation_alias="GRAPH_MAX_PATHS_PER_CHUNK")
     # Model that reads each chunk for entities. Empty means GEMINI_SUMMARY_MODEL (small, cheap).
     graph_extract_model: str = Field("", validation_alias="GRAPH_EXTRACT_MODEL")
-    # Community summaries (global search): smallest community kept, most communities per
-    # document, and parallel model calls for building them and for the map step.
-    # Summary questions use GraphRAG global search over community summaries when the document
-    # has them; otherwise the summary tree answers.
-    graph_global_search: bool = Field(False, validation_alias="GRAPH_GLOBAL_SEARCH")
+    # Collection communities (broad route): smallest community kept, and parallel model calls
+    # for building reports and for the map step.
     graph_community_min_size: int = Field(3, ge=2, validation_alias="GRAPH_COMMUNITY_MIN_SIZE")
-    graph_community_max: int = Field(40, ge=1, validation_alias="GRAPH_COMMUNITY_MAX")
+    # What one community report reads and writes: passages, characters per passage, and words.
+    graph_community_chunks: int = Field(12, ge=1, validation_alias="GRAPH_COMMUNITY_CHUNKS")
+    graph_community_chunk_chars: int = Field(
+        1200, ge=100, validation_alias="GRAPH_COMMUNITY_CHUNK_CHARS"
+    )
+    graph_community_report_words: int = Field(
+        250, ge=50, validation_alias="GRAPH_COMMUNITY_REPORT_WORDS"
+    )
     graph_global_workers: int = Field(8, ge=1, le=32, validation_alias="GRAPH_GLOBAL_WORKERS")
+    # Broad route (GraphRAG v2 cookbook, on trial 2026-12-07): the router may send broad and
+    # thematic questions to collection-wide community reports. Off: the route is not offered.
+    graph_broad_route: bool = Field(False, validation_alias="GRAPH_BROAD_ROUTE")
+    # Entities matched to a broad question (the cookbook's similarity_top_k) and community
+    # reports read for it.
+    graph_broad_entities: int = Field(20, ge=1, validation_alias="GRAPH_BROAD_ENTITIES")
+    graph_broad_communities: int = Field(12, ge=1, validation_alias="GRAPH_BROAD_COMMUNITIES")
+    # Most communities kept for a whole collection.
+    graph_collection_community_max: int = Field(
+        200, ge=1, validation_alias="GRAPH_COLLECTION_COMMUNITY_MAX"
+    )
     # Seconds one graph build may run before the worker stops it and logs the failure.
     graph_build_timeout_s: int = Field(1200, validation_alias="GRAPH_BUILD_TIMEOUT_S")
-    # Most chunks the summary route loads for a document that has no summary tree (short ones).
-    summary_max_chunks: int = Field(200, validation_alias="SUMMARY_MAX_CHUNKS")
-    # Summary tree, built once per document after indexing (rag/summary_tree/build.py): one
-    # LlamaIndex TreeIndex summary per SUMMARY_TREE_FANOUT consecutive nodes, level by level.
-    # Summary questions read the most detailed level that has at most
-    # SUMMARY_CONTEXT_NODES nodes. Empty SUMMARY_TREE_MODEL means GEMINI_SUMMARY_MODEL.
-    summary_tree_fanout: int = Field(10, ge=2, validation_alias="SUMMARY_TREE_FANOUT")
-    summary_context_nodes: int = Field(60, ge=1, validation_alias="SUMMARY_CONTEXT_NODES")
-    summary_tree_model: str = Field("", validation_alias="SUMMARY_TREE_MODEL")
-    # Per-call timeout for tree builds; dense parts (tax tables) take longer than an answer.
-    summary_tree_timeout_ms: int = Field(
-        180_000, ge=1000, validation_alias="SUMMARY_TREE_TIMEOUT_MS"
-    )
     # Per-call timeout for a summary answer; a long summary (thousands of tokens) outlasts the
     # 30 s generation default, times out three times, and falls back to hybrid.
     summary_answer_timeout_ms: int = Field(
         120_000, ge=1000, validation_alias="SUMMARY_ANSWER_TIMEOUT_MS"
     )
+    # Model for summary answers; empty means GEMINI_MODEL.
+    summary_answer_model: str = Field("", validation_alias="SUMMARY_ANSWER_MODEL")
     # Extra attempts when model-written table code fails: the error goes back to the model.
     table_query_retries: int = Field(2, ge=0, le=3, validation_alias="TABLE_QUERY_RETRIES")
-    # Time limit for one model-written SQL query on the in-memory DuckDB copy of a table.
+    # Sample rows per table shown to the model that writes table SQL.
+    table_sample_rows: int = Field(3, ge=0, le=20, validation_alias="TABLE_SAMPLE_ROWS")
+    # Most result rows kept from one table query, for the answer and for later steps.
+    table_max_result_rows: int = Field(
+        50, ge=1, le=1000, validation_alias="TABLE_MAX_RESULT_ROWS"
+    )
+    # Time limit for one model-written SQL query on PostgreSQL.
     table_sql_timeout_ms: int = Field(
         15_000, ge=1000, le=120_000, validation_alias="TABLE_SQL_TIMEOUT_MS"
     )
+    # Question rewrite: earlier messages it reads, characters kept per message, and the
+    # longest usable rewrite (in characters, and as a multiple of the question's length).
+    rewrite_history_messages: int = Field(
+        6, ge=0, le=40, validation_alias="REWRITE_HISTORY_MESSAGES"
+    )
+    rewrite_message_chars: int = Field(
+        1500, ge=100, le=20_000, validation_alias="REWRITE_MESSAGE_CHARS"
+    )
+    rewrite_max_chars: int = Field(2000, ge=100, le=20_000, validation_alias="REWRITE_MAX_CHARS")
+    rewrite_max_growth: int = Field(6, ge=1, le=50, validation_alias="REWRITE_MAX_GROWTH")
+    # Characters of columns per table shown in the rewrite's catalog of the collection.
+    catalog_column_chars: int = Field(300, ge=50, le=5000, validation_alias="CATALOG_COLUMN_CHARS")
     # Most sub-questions the plan-and-execute pipeline runs for one question.
     plan_max_steps: int = Field(4, ge=1, le=6, validation_alias="PLAN_MAX_STEPS")
+    # Most independent plan steps that run at the same time.
+    plan_max_parallel_steps: int = Field(4, ge=1, le=8, validation_alias="PLAN_MAX_PARALLEL_STEPS")
     # Model for the plan, value-extraction, and final-answer calls. Empty means GEMINI_MODEL.
     plan_model: str = Field("", validation_alias="PLAN_MODEL")
-    # Model per stage, overriding PLAN_MODEL; empty means PLAN_MODEL. A plain name is a Gemini
-    # model; "openrouter/<model>" (e.g. openrouter/qwen/qwen3-next-80b-a3b-instruct) is served
-    # by OpenRouter, where thinking levels do not apply. table_sql covers single-table answers
-    # and table steps; plan_synthesis is the multistep final answer.
+    # Gemini model per stage, overriding PLAN_MODEL; empty means PLAN_MODEL. table_sql covers
+    # single-table answers and table steps; plan_synthesis is the multistep final answer.
     table_sql_model: str = Field("", validation_alias="TABLE_SQL_MODEL")
     planner_model: str = Field("", validation_alias="PLANNER_MODEL")
     plan_synthesis_model: str = Field("", validation_alias="PLAN_SYNTHESIS_MODEL")
@@ -281,18 +316,12 @@ class Settings(BaseSettings):
     # Gemini thinking level per call: low everywhere (owner's decision, 2026-12-06). Measured
     # 2026-12-04 on one answer prompt: flash with the default thinking took 1.85 s to its first
     # token, with minimal 0.76 s.
-    answer_thinking_level: ThinkingLevel = Field(
-        "low", validation_alias="ANSWER_THINKING_LEVEL"
-    )
+    answer_thinking_level: ThinkingLevel = Field("low", validation_alias="ANSWER_THINKING_LEVEL")
     table_sql_thinking_level: ThinkingLevel = Field(
         "low", validation_alias="TABLE_SQL_THINKING_LEVEL"
     )
-    summary_thinking_level: ThinkingLevel = Field(
-        "low", validation_alias="SUMMARY_THINKING_LEVEL"
-    )
-    rewrite_thinking_level: ThinkingLevel = Field(
-        "low", validation_alias="REWRITE_THINKING_LEVEL"
-    )
+    summary_thinking_level: ThinkingLevel = Field("low", validation_alias="SUMMARY_THINKING_LEVEL")
+    rewrite_thinking_level: ThinkingLevel = Field("low", validation_alias="REWRITE_THINKING_LEVEL")
     # NeMo Guardrails (app/guardrails/): a rail on each question, one on each /ask answer, and
     # a scan of each chunk at ingest. Empty GUARDRAILS_MODEL means GEMINI_SUMMARY_MODEL.
     # GUARDRAILS_DOC_SCAN: "flagged" sends only chunks that match an instruction-like pattern

@@ -49,18 +49,12 @@ def check_batch_size(files: list[UploadFile], settings: Settings) -> None:
 def accepted_response(document_id: str, job_id: str, filename: str, status: str) -> IngestOut:
     """Build the response that tells the browser which job tracks the document."""
     return IngestOut(
-        document_id=UUID(document_id),
-        job_id=UUID(job_id),
-        filename=filename,
-        status=status,
+        document_id=UUID(document_id), job_id=UUID(job_id), filename=filename, status=status,
     )
 
 
 def queue_one(
-    conn: psycopg.Connection,
-    storage: ObjectStorage,
-    collection_id: UUID,
-    workspace_id: str,
+    conn: psycopg.Connection, storage: ObjectStorage, collection_id: UUID, workspace_id: str,
     item: IngestItem,
 ) -> IngestOut:
     """Queue indexing for one stored original and return its job IDs. 409 if not stored."""
@@ -73,10 +67,7 @@ def queue_one(
 
 
 def retry_one(
-    conn: psycopg.Connection,
-    settings: Settings,
-    collection_id: UUID,
-    document_id: UUID,
+    conn: psycopg.Connection, settings: Settings, collection_id: UUID, document_id: UUID,
     reingest: bool = False,
 ) -> IngestOut:
     """Queue a document for indexing again. 404 if unknown, 409 if it cannot be queued.

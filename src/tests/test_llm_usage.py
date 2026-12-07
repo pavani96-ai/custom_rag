@@ -16,17 +16,20 @@ from llama_index.core.instrumentation.events.llm import (
     LLMCompletionEndEvent,
     LLMCompletionStartEvent,
 )
+from typesafe_sdk import ChoiceAnswer, Usage
 
 from app.config.settings import Settings
 from app.observability import llm_usage
 from app.rag.routing import classifier
+from app.schema.models import RouteAnswers
 
-USAGE = {"usage_metadata": {"prompt_token_count": 1000, "candidates_token_count": 100,
-                            "thoughts_token_count": 50}}
+USAGE = {
+    "usage_metadata": {
+        "prompt_token_count": 1000, "candidates_token_count": 100, "thoughts_token_count": 50,
+    }
+}
 PRICES = Settings(
-    gemini_model="gemini-main",
-    gemini_input_price_per_mtok=1.0,
-    gemini_output_price_per_mtok=2.0,
+    gemini_model="gemini-main", gemini_input_price_per_mtok=1.0, gemini_output_price_per_mtok=2.0,
     llm_prices_per_mtok={"gemini-small": (1.5, 9.0)},
 )
 
@@ -45,9 +48,11 @@ def capture(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
 def chat_call(handler: llm_usage.UsageEventHandler, span: str, model: str, raw: Any) -> None:
     """Send the start and end events of one chat call."""
     message = ChatMessage(role=MessageRole.USER, content="q")
-    handler.handle(LLMChatStartEvent(
-        span_id=span, messages=[message], additional_kwargs={}, model_dict={"model": model}
-    ))
+    handler.handle(
+        LLMChatStartEvent(
+            span_id=span, messages=[message], additional_kwargs={}, model_dict={"model": model}
+        )
+    )
     response = ChatResponse(message=ChatMessage(role=MessageRole.ASSISTANT, content="a"), raw=raw)
     handler.handle(LLMChatEndEvent(span_id=span, messages=[message], response=response))
 
@@ -70,12 +75,16 @@ def test_completion_call_is_logged_once(monkeypatch: pytest.MonkeyPatch) -> None
     lines = capture(monkeypatch)
     handler = llm_usage.UsageEventHandler()
     with llm_usage.llm_stage("table_sql"):
-        handler.handle(LLMCompletionStartEvent(
-            span_id="s2", prompt="p", additional_kwargs={}, model_dict={"model": "gemini-main"}
-        ))
-    handler.handle(LLMCompletionEndEvent(
-        span_id="s2", prompt="p", response=CompletionResponse(text="SELECT 1", raw=USAGE)
-    ))
+        handler.handle(
+            LLMCompletionStartEvent(
+                span_id="s2", prompt="p", additional_kwargs={}, model_dict={"model": "gemini-main"}
+            )
+        )
+    handler.handle(
+        LLMCompletionEndEvent(
+            span_id="s2", prompt="p", response=CompletionResponse(text="SELECT 1", raw=USAGE)
+        )
+    )
     assert [(line["stage"], line["model"]) for line in lines] == [("table_sql", "gemini-main")]
     assert lines[0]["cost_usd"] == pytest.approx((1000 * 1.0 + 150 * 2.0) / 1_000_000)
 
@@ -106,8 +115,10 @@ def test_router_call_logs_its_usage(monkeypatch: pytest.MonkeyPatch) -> None:
     """The TypeSafe router reports usage on its response; it is logged under the route stage."""
     calls: list[tuple] = []
     monkeypatch.setattr(classifier, "record_call", lambda *args: calls.append(args))
-    usage = SimpleNamespace(input_tokens=300, output_tokens=12)
-    response = SimpleNamespace(model="jev-latest", usage=usage, answers={})
+    response = RouteAnswers(
+        model="jev-latest", usage=Usage(input_tokens=300, output_tokens=12),
+        query_type=ChoiceAnswer(choice="hybrid", confidence=0.9, probabilities={"hybrid": 0.9}),
+    )
     client = SimpleNamespace(system_one=lambda **kwargs: response)
     classifier.classify_question(client, "jev-latest", "Q?", [], [SimpleNamespace(filename="a")])
     assert calls[0][:4] == ("route", "jev-latest", 300, 12)

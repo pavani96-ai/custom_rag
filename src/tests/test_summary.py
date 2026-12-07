@@ -1,16 +1,27 @@
-"""Tests for the summary route: chunk loading, the single-call answer, and per-document routing.
+"""Tests for the summary route: every chunk is read, SummaryIndex tree_summarize answers, and the
+router summarizes the named document.
 
-The chunk index is a fake client. No provider or OpenSearch
-calls are made.
+A fake LLM records every prompt, so the tests count model calls. The chunk index is a fake
+client. No provider or OpenSearch calls are made.
 """
 
+from collections.abc import Iterator
 from typing import Any
 from uuid import uuid4
 
 import pytest
+from fastapi import HTTPException
+from llama_index.core.llms import (
+    CompletionResponse,
+    CompletionResponseGen,
+    CustomLLM,
+    LLMMetadata,
+)
 
 from app.api import question_router
 from app.config.settings import get_settings
+from app.observability.llm_usage import current_stage
+from app.rag.prompts import prompts
 from app.rag.routing import summary
 from app.rag.storage import vectorstore
 from app.schema.models import Answer, DatasetSummary, DocumentSummary, RouteDecision, SearchIn
@@ -25,88 +36,144 @@ DOCUMENTS = [
     DocumentSummary(document_id="doc-2", filename="report.pdf"),
 ]
 TEXTS = ["Alpha report text.", "Beta report text.", "Gamma report text."]
-PROFILE = "Table facts (computed from the stored table, exact):"
 
 
-class FakeSearchClient:
-    """Records the search body and returns scripted hits."""
+class RecordingLLM(CustomLLM):
+    """A fake model with a set context window that records every prompt it gets."""
 
-    def __init__(self, texts: list[str], total: int | None = None) -> None:
-        """Keep the hit texts and the reported total."""
-        self.texts = texts
-        self.total = len(texts) if total is None else total
-        self.bodies: list[dict[str, Any]] = []
+    window: int = 100_000
+    prompts: list[str] = []
+    stages: list[str] = []
+
+    @property
+    def metadata(self) -> LLMMetadata:
+        """Report the context window tree_summarize packs the chunks by."""
+        return LLMMetadata(context_window=self.window, num_output=64, model_name="fake")
+
+    def complete(self, prompt: str, formatted: bool = False, **kwargs: Any) -> CompletionResponse:
+        """Record the prompt and stage, and answer with its call number."""
+        self.prompts.append(prompt)
+        self.stages.append(current_stage())
+        return CompletionResponse(text=f"answer {len(self.prompts)}")
+
+    def stream_complete(
+        self, prompt: str, formatted: bool = False, **kwargs: Any
+    ) -> CompletionResponseGen:
+        """Record the prompt and stream a two-piece answer."""
+        self.prompts.append(prompt)
+
+        def pieces() -> Iterator[CompletionResponse]:
+            """Yield the answer in two deltas."""
+            yield CompletionResponse(text="Final ", delta="Final ")
+            yield CompletionResponse(text="Final answer.", delta="answer.")
+
+        return pieces()
+
+
+def use_llm(monkeypatch: Any, window: int = 100_000) -> RecordingLLM:
+    """Make the summary route use a fresh recording model."""
+    llm = RecordingLLM(window=window, prompts=[], stages=[])
+    monkeypatch.setattr(summary, "_summary_llm", lambda settings: llm)
+    return llm
+
+
+def test_whole_document_that_fits_is_one_call(monkeypatch: Any) -> None:
+    """All chunks, in order, with the question, go into a single call."""
+    llm = use_llm(monkeypatch)
+    text = summary.answer_summary(get_settings(), "Summarize it", TEXTS)
+    assert text == "answer 1"
+    assert len(llm.prompts) == 1
+    prompt = llm.prompts[0]
+    positions = [prompt.index(chunk) for chunk in TEXTS]
+    assert positions == sorted(positions)
+    assert "<question>Summarize it</question>" in prompt
+    assert prompts.SUMMARY_INSTRUCTIONS in prompt
+
+
+def test_long_document_is_read_in_several_calls_then_merged(monkeypatch: Any) -> None:
+    """When the chunks do not fit one prompt, every chunk is still read and the parts merged."""
+    llm = use_llm(monkeypatch, window=700)
+    chunks = [f"Chunk {number} " + "word " * 120 for number in range(12)]
+    text = summary.answer_summary(get_settings(), "Summarize it", chunks)
+    assert len(llm.prompts) > 2
+    first_level = [p for p in llm.prompts if "Chunk " in p]
+    for number in range(12):
+        assert any(f"Chunk {number} " in prompt for prompt in first_level)
+    assert "answer 1" in llm.prompts[-1]
+    assert text == f"answer {len(llm.prompts)}"
+
+
+def test_summary_calls_are_labeled_with_the_summary_stage(monkeypatch: Any) -> None:
+    """Every summary call runs inside llm_stage("summary"), so llm_usage is labeled."""
+    llm = use_llm(monkeypatch, window=700)
+    chunks = [f"Chunk {number} " + "word " * 120 for number in range(12)]
+    summary.answer_summary(get_settings(), "Summarize it", chunks)
+    assert len(llm.stages) > 2
+    assert set(llm.stages) == {"summary"}
+
+
+def test_stream_summary_yields_the_final_call(monkeypatch: Any) -> None:
+    """Chat streams the last call's deltas after one call over all the chunks."""
+    llm = use_llm(monkeypatch)
+    deltas = list(summary.stream_summary(get_settings(), "Summarize it", TEXTS))
+    assert deltas == ["Final ", "answer."]
+    assert len(llm.prompts) == 1
+
+
+class PagedSearchClient:
+    """Returns one document's chunks a page at a time, as search_after paging expects."""
+
+    def __init__(self, count: int) -> None:
+        """Keep how many chunks the document has."""
+        self.count = count
+        self.calls = 0
+
+    def close(self) -> None:
+        """Nothing to close."""
 
     def search(self, index: str, body: dict[str, Any]) -> dict[str, Any]:
-        """Return the scripted hits and record the request body."""
-        self.bodies.append(body)
-        hits = [{"_source": {"text": text}} for text in self.texts]
-        return {"hits": {"hits": hits, "total": {"value": self.total}}}
+        """Return the next page of chunk hits."""
+        self.calls += 1
+        start = body["search_after"][0] + 1 if "search_after" in body else 0
+        end = min(start + body["size"], self.count)
+        hits = [
+            {
+                "_source": {"text": f"chunk {n}", "metadata": {"chunk_id": f"c{n}"}},
+                "sort": [n],
+            }
+            for n in range(start, end)
+        ]
+        return {"hits": {"hits": hits}}
 
 
-def test_load_chunk_texts_filters_by_document_and_reads_text() -> None:
-    """Only the given documents are searched, and only the text field is returned."""
-    settings = get_settings()
-    client = FakeSearchClient(TEXTS)
-    texts, total = vectorstore.load_chunk_texts(client, ["doc-1"], settings)  # type: ignore
-    assert texts == TEXTS
-    assert total == len(TEXTS)
-    body = client.bodies[0]
-    terms = {"metadata.source_document_id.keyword": ["doc-1"]}
-    assert body["query"] == {"terms": terms}
-    assert body["size"] == settings.summary_max_chunks
-    assert body["_source"] == [settings.opensearch_text_field]
-    assert [list(item)[0] for item in body["sort"]] == [
-        "metadata.page",
-        "metadata.chunk_index",
-    ]
-
-
-def test_load_chunk_texts_warns_when_more_chunks_exist(monkeypatch: Any) -> None:
-    """Chunks beyond the cap are not loaded, and the truncation is logged."""
-    logged: list[tuple[str, dict[str, Any]]] = []
-    monkeypatch.setattr(
-        vectorstore.logger, "warning", lambda event, **kw: logged.append((event, kw))
-    )
-    client = FakeSearchClient(TEXTS, total=500)
-    vectorstore.load_chunk_texts(client, ["doc-1"], get_settings())  # type: ignore
-    assert logged == [("summary_chunks_truncated", {"total": 500, "loaded": 3})]
-
-
-def test_fetch_summary_texts_skips_opensearch_without_documents(monkeypatch: Any) -> None:
-    """No document IDs means no chunk search at all."""
-
-    def fail(**kwargs: Any) -> None:
-        raise AssertionError("OpenSearch must not be opened")
-
-    monkeypatch.setattr(summary, "OpenSearch", fail)
-    assert summary.fetch_summary_texts(get_settings(), []) == ([], 0)
+def test_every_chunk_is_loaded_with_no_cap(monkeypatch: Any) -> None:
+    """A document with more chunks than one page is read in full, in order."""
+    client = PagedSearchClient(1_234)
+    monkeypatch.setattr(summary, "OpenSearch", lambda **kwargs: client)
+    texts = summary.load_document_texts(get_settings(), "doc-1")
+    assert len(texts) == 1_234
+    assert texts[0] == "chunk 0" and texts[-1] == "chunk 1233"
+    assert client.calls == 1_234 // vectorstore.ALL_CHUNKS_PAGE + 1
 
 
 def call_router(
-    monkeypatch: Any,
-    decision: RouteDecision,
-    texts: list[str],
-    summarize: Any,
-    fetched: list[list[str]] | None = None,
-    total: int | None = None,
+    monkeypatch: Any, decision: RouteDecision, texts: list[str], summarize: Any,
+    fetched: list[str] | None = None,
 ) -> Answer:
     """Route a question through answer_routed with the summary pieces replaced by fakes."""
 
-    def fetch(settings: Any, document_ids: list[str]) -> tuple[list[str], int]:
-        """Record the document IDs asked for, and return the scripted chunks."""
+    def load(settings: Any, document_id: str) -> list[str]:
+        """Record the document asked for, and return the scripted chunks."""
         if fetched is not None:
-            fetched.append(document_ids)
-        return texts, len(texts) if total is None else total
+            fetched.append(document_id)
+        return texts
 
     monkeypatch.setattr(question_router, "list_datasets", lambda conn, cid: DATASETS)
     monkeypatch.setattr(question_router, "build_decision_client", lambda settings: object())
-    monkeypatch.setattr(question_router, "classify_question", lambda *args: decision)
+    monkeypatch.setattr(question_router, "classify_question", lambda *args, **kwargs: decision)
     monkeypatch.setattr(question_router, "ready_documents", lambda conn, cid: DOCUMENTS)
-    monkeypatch.setattr(question_router, "fetch_summary_texts", fetch)
-    monkeypatch.setattr(question_router, "context_nodes", lambda conn, doc, n: [])
-    monkeypatch.setattr(question_router, "answer_from_tree", summarize)
-    monkeypatch.setattr(question_router, "profile_document", lambda *args: PROFILE)
+    monkeypatch.setattr(question_router, "load_document_texts", load)
+    monkeypatch.setattr(question_router, "answer_summary", summarize)
     monkeypatch.setattr(
         question_router,
         "answer_documents",
@@ -125,25 +192,22 @@ def call_router(
 
 
 def test_summary_route_summarizes_the_named_document(monkeypatch: Any) -> None:
-    """A summary decision summarizes only the document the router named, with no sources."""
-    fetched: list[list[str]] = []
+    """A summary decision reads all chunks of only the named document, with no sources."""
+    fetched: list[str] = []
     answer = call_router(
-        monkeypatch,
-        RouteDecision(route="summary", document_number=2),
-        TEXTS,
-        lambda settings, question, texts, profile="": f"summary of {len(texts)} chunks",
-        fetched=fetched,
+        monkeypatch, RouteDecision(route="summary", document_number=2), TEXTS,
+        lambda settings, question, texts: f"summary of {len(texts)} chunks", fetched=fetched,
     )
-    assert fetched == [["doc-2"]]
+    assert fetched == ["doc-2"]
     assert answer.answer == "## report.pdf\n\nsummary of 3 chunks"
     assert answer.sources == []
 
 
 def test_summary_without_a_named_document_asks_for_one(monkeypatch: Any) -> None:
     """No named document means no chunks are loaded, and the user is asked to name one."""
-    fetched: list[list[str]] = []
+    fetched: list[str] = []
 
-    def unused(settings: Any, question: str, texts: Any, profile: str = "") -> str:
+    def unused(settings: Any, question: str, texts: Any) -> str:
         raise AssertionError("summary must not run without a document")
 
     answer = call_router(
@@ -154,40 +218,33 @@ def test_summary_without_a_named_document_asks_for_one(monkeypatch: Any) -> None
     assert "report.pdf" in answer.answer
 
 
-def test_long_document_without_a_tree_says_the_summary_is_being_prepared(
-    monkeypatch: Any,
-) -> None:
-    """No tree and too many chunks to answer directly: say so, never a partial summary."""
+def test_document_with_no_text_says_so(monkeypatch: Any) -> None:
+    """No chunks: say there is no text, and make no model call."""
 
-    def unused(settings: Any, question: str, texts: Any, profile: str = "") -> str:
-        raise AssertionError("no summary call without a tree")
+    def unused(settings: Any, question: str, texts: Any) -> str:
+        raise AssertionError("no summary call without text")
 
-    answer = call_router(
-        monkeypatch,
-        RouteDecision(route="summary", document_number=1),
-        TEXTS,
-        unused,
-        total=224,
-    )
-    assert "summary of policy.pdf is still being prepared" in answer.answer
+    answer = call_router(monkeypatch, RouteDecision(route="summary", document_number=1), [], unused)
+    assert answer.answer == "No text was found in policy.pdf to summarize."
 
 
-def test_summary_failure_falls_back_to_documents(monkeypatch: Any) -> None:
-    """If the summary pipeline raises, the question is answered from the documents."""
+def test_summary_failure_is_a_502_not_a_document_answer(monkeypatch: Any) -> None:
+    """If the summary pipeline raises, /ask gets a 502 naming the file; no hybrid fallback."""
 
-    def broken(settings: Any, question: str, texts: Any, profile: str = "") -> str:
-        raise RuntimeError("tree failed")
+    def broken(settings: Any, question: str, texts: Any) -> str:
+        raise RuntimeError("summary failed")
 
-    answer = call_router(
-        monkeypatch, RouteDecision(route="summary", document_number=1), TEXTS, broken
-    )
-    assert answer.answer == "docs"
+    with pytest.raises(HTTPException) as raised:
+        call_router(monkeypatch, RouteDecision(route="summary", document_number=1), TEXTS, broken)
+    assert raised.value.status_code == 502
+    assert "policy.pdf" in str(raised.value.detail)
+    assert "RuntimeError" in str(raised.value.detail)
 
 
 def test_other_routes_do_not_use_the_summary_pipeline(monkeypatch: Any) -> None:
     """Only the summary route loads chunks for tree_summarize."""
 
-    def unused(settings: Any, question: str, texts: Any, profile: str = "") -> str:
+    def unused(settings: Any, question: str, texts: Any) -> str:
         raise AssertionError("summary must not run for this route")
 
     for route in ("hybrid", "sql"):
@@ -195,72 +252,38 @@ def test_other_routes_do_not_use_the_summary_pipeline(monkeypatch: Any) -> None:
         assert answer.answer == "docs"
 
 
-def test_profile_is_added_to_the_summary_question() -> None:
-    """The exact table facts go into the question the single summary call receives."""
-    prompt = summary._tree_prompt("Summarize", ["part"], PROFILE)
-    assert f"<question>Summarize\n\n{PROFILE}</question>" in prompt
-    assert "Part 1:\npart" in prompt
+def test_summary_llm_uses_the_summary_answer_model_when_set(monkeypatch: Any) -> None:
+    """The summary answer model overrides GEMINI_MODEL; empty falls back to it."""
+    seen: list[str] = []
 
+    def fake_build_llm(settings: Any, model: str | None = None, **_: Any) -> str:
+        """Record the model the summary route asks for."""
+        seen.append(model or "")
+        return "llm"
 
-def test_summary_without_profile_keeps_the_question(monkeypatch: Any) -> None:
-    """With no table facts the question is sent unchanged."""
-    assert summary._with_profile("Summarize", "") == "Summarize"
-
-
-def test_profile_failure_still_gives_the_summary(monkeypatch: Any) -> None:
-    """If the table profile cannot be read, the summary runs without it."""
-
-    def broken(*args: Any) -> str:
-        raise RuntimeError("no table")
-
-    monkeypatch.setattr(question_router, "profile_document", broken)
-    fetched_profile: list[str] = []
-
-    def summarize(settings: Any, question: str, texts: Any, profile: str = "") -> str:
-        """Record the profile the summary received."""
-        fetched_profile.append(profile)
-        return "summary"
-
-    monkeypatch.setattr(question_router, "list_datasets", lambda conn, cid: DATASETS)
-    monkeypatch.setattr(question_router, "build_decision_client", lambda settings: object())
-    monkeypatch.setattr(
-        question_router,
-        "classify_question",
-        lambda *args: RouteDecision(route="summary", document_number=1),
+    monkeypatch.setattr(summary, "build_llm", fake_build_llm)
+    settings = get_settings().model_copy(
+        update={"summary_answer_model": "flash-lite-x", "gemini_model": "flash-y"}
     )
-    monkeypatch.setattr(question_router, "ready_documents", lambda conn, cid: DOCUMENTS)
-    monkeypatch.setattr(question_router, "fetch_summary_texts", lambda s, ids: (TEXTS, 3))
-    monkeypatch.setattr(question_router, "context_nodes", lambda conn, doc, n: [])
-    monkeypatch.setattr(question_router, "answer_from_tree", summarize)
-    answer = question_router.answer_routed(
-        conn=None,  # type: ignore[arg-type]
-        embedder=None,  # type: ignore[arg-type]
-        collection_id=uuid4(),
-        body=SearchIn(query="Summarize the policy"),
-        include_contexts=False,
-        settings=get_settings(),
-    )
-    assert answer.answer == "## policy.pdf\n\nsummary"
-    assert fetched_profile == [""]
+    summary._summary_llm(settings)
+    summary._summary_llm(settings.model_copy(update={"summary_answer_model": ""}))
+    assert seen == ["flash-lite-x", "flash-y"]
 
 
-def test_summary_uses_global_search_when_the_document_has_communities(monkeypatch: Any) -> None:
-    """With GRAPH_GLOBAL_SEARCH on and communities stored, global search answers, not the tree."""
-    monkeypatch.setenv("GRAPH_GLOBAL_SEARCH", "true")
-    get_settings.cache_clear()
-    monkeypatch.setattr(question_router, "load_communities", lambda settings, doc: ["c1", "c2"])
-    monkeypatch.setattr(
-        question_router,
-        "answer_global",
-        lambda settings, question, reports, profile="": f"global over {len(reports)}",
-    )
-    try:
-        answer = call_router(
-            monkeypatch,
-            RouteDecision(route="summary", document_number=2),
-            TEXTS,
-            lambda *args, **kwargs: pytest.fail("the tree must not answer"),
-        )
-    finally:
-        get_settings.cache_clear()
-    assert answer.answer == "## report.pdf\n\nglobal over 2"
+def test_summary_prompt_asks_for_an_overview_not_a_section_dump() -> None:
+    """Owner (2026-12-07): a short whole-document overview with the ending, no section dump."""
+    rules = prompts.SUMMARY_INSTRUCTIONS
+    assert "Do not go section by section" in rules
+    assert "how it is resolved and ends" in rules
+    assert "Cover every section" not in rules
+    assert "completed only" not in rules, "example phrases get copied into answers"
+    assert "main results with the numbers it reports" in rules
+    assert "describe each one as the document does" in rules
+    assert "nothing from your own knowledge" in rules
+
+
+def test_summary_prompt_keeps_the_documents_hedging() -> None:
+    """The summary may not strengthen claims or move a figure to another rule."""
+    assert prompts.HEDGING_RULE in prompts.SUMMARY_INSTRUCTIONS
+    assert "never write solves" in prompts.HEDGING_RULE
+    assert "outcome or conclusion" not in prompts.SUMMARY_INSTRUCTIONS

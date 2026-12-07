@@ -16,7 +16,7 @@ import psycopg
 from opensearchpy import OpenSearch
 
 from app.config.settings import get_settings
-from app.db.summary_trees import ready_document_ids
+from app.db.collections import ready_document_ids
 from app.guardrails.scan import REASON_KEY, RISK_KEY, scan_chunks
 from app.rag.storage.vectorstore import load_all_chunks
 

@@ -7,9 +7,9 @@ from decimal import Decimal
 import pandas as pd
 import pytest
 
+from app.exception_handling.exceptions import DatasetLimitError
 from app.rag.structured.load import dataset_id_for, table_name_for
 from app.rag.structured.parse import (
-    DatasetLimitError,
     is_tabular_suffix,
     parse_tabular,
 )
@@ -30,6 +30,22 @@ def test_csv_types_and_blank_numeric_cells_become_null() -> None:
     assert kinds == {"amount": "numeric", "date": "date", "note": "text"}
     assert [row[0] for row in sheet.rows] == [Decimal("1234.50"), None, Decimal("0")]
     assert sheet.warnings == ["column 'Amount': 1 blank cells stored as NULL."]
+
+
+def test_text_na_is_kept_as_a_value() -> None:
+    """A text cell 'NA' (the ticker of National Instruments) stays text, not a missing value."""
+    sheet = parse_csv("Ticker,Note\nNA,null\nAAPL,ok\n")[0]
+    assert [row[0] for row in sheet.rows] == ["NA", "AAPL"]
+    assert [row[1] for row in sheet.rows] == ["null", "ok"]
+    assert sheet.columns[0].nulls == 0
+
+
+def test_missing_markers_in_a_numeric_column_become_null() -> None:
+    """'NA', 'N/A' and 'NaN' in an otherwise numeric column are stored as NULL."""
+    sheet = parse_csv("Amount\n1\nNA\nN/A\nNaN\n2\n")[0]
+    assert sheet.columns[0].kind == "numeric"
+    assert [row[0] for row in sheet.rows] == [Decimal("1"), None, None, None, Decimal("2")]
+    assert sheet.columns[0].nulls == 3
 
 
 def test_thousands_separators_parse_as_numbers() -> None:

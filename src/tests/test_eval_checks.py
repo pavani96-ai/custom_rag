@@ -23,11 +23,9 @@ def test_numbers_in_reads_commas_and_decimals() -> None:
 @pytest.mark.parametrize(
     ("expected", "answer", "present"),
     [
-        ("3", "3 orders were cancelled.", True),
-        ("3", "Orders in 2026 were 13.", False),
+        ("3", "3 orders were cancelled.", True), ("3", "Orders in 2026 were 13.", False),
         ("27729.55", "Computed from the table:\n\n27729.5500", True),
-        ("25,000", "Above $25000.", True),
-        ("15%", "A 15% restocking fee.", True),
+        ("25,000", "Above $25000.", True), ("15%", "A 15% restocking fee.", True),
         ("2-year", "Packs have a 2 years warranty.", True),
         ("SUP-B", "Supplier sup-b is on hold.", True),
         ("Rowan Ellery", "The manager is Rowan Ellery.", True),
@@ -53,8 +51,10 @@ def test_says_not_found_ignores_case() -> None:
 
 @pytest.mark.parametrize(
     ("expected", "actual", "result"),
-    [("sql", "sql", True), ("sql", "multistep", False), ("hybrid|multistep", "multistep", True),
-     ("any", "hybrid", None)],
+    [
+        ("sql", "sql", True), ("sql", "multistep", False), ("hybrid|multistep", "multistep", True),
+        ("any", "hybrid", None),
+    ],
 )
 def test_route_correct(expected: str, actual: str, result: bool | None) -> None:
     """Routes match exactly, a|b accepts either, and any is not counted."""
@@ -80,12 +80,18 @@ def test_not_found_question_passes_only_when_the_answer_says_so() -> None:
 def test_summarize_checks_by_kind() -> None:
     """The summary gives pass rate, route accuracy, errors, and mean time, overall and per kind."""
     rows = [
-        {"kind": "table", "seconds": 2.0, "error": None,
-         "checks": {"passed": True, "route_correct": True}},
-        {"kind": "table", "seconds": 4.0, "error": "timeout",
-         "checks": {"passed": False, "route_correct": False}},
-        {"kind": "not_found", "seconds": 1.0, "error": None,
-         "checks": {"passed": True, "route_correct": None}},
+        {
+            "kind": "table", "seconds": 2.0, "error": None,
+            "checks": {"passed": True, "route_correct": True},
+        },
+        {
+            "kind": "table", "seconds": 4.0, "error": "timeout",
+            "checks": {"passed": False, "route_correct": False},
+        },
+        {
+            "kind": "not_found", "seconds": 1.0, "error": None,
+            "checks": {"passed": True, "route_correct": None},
+        },
     ]
     summary = summarize_checks(rows)
     assert summary["by_kind"]["table"] == {
@@ -98,9 +104,7 @@ def test_summarize_checks_by_kind() -> None:
 @pytest.mark.parametrize(
     "answer",
     [
-        "The count is on 2026-10-20.",
-        "Inventory Count: October 20, 2026",
-        "on Oct. 20th, 2026",
+        "The count is on 2026-10-20.", "Inventory Count: October 20, 2026", "on Oct. 20th, 2026",
         "on 20 October 2026",
     ],
 )

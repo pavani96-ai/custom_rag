@@ -48,8 +48,7 @@ class RagMetrics:
             "rag_stage_duration", unit="s", description="Duration of one pipeline stage."
         )
         self.first_token: Histogram = meter.create_histogram(
-            "rag_chat_first_token",
-            unit="s",
+            "rag_chat_first_token", unit="s",
             description="Time from chat request arrival to the first visible token, by route.",
         )
         self.job_outcomes: Counter = meter.create_counter(
@@ -159,8 +158,7 @@ def _cloud_reader(project_id: str) -> MetricReader:
 def record_request(method: str, route: str, status_code: int, duration_ms: float) -> None:
     """Record one HTTP response. The route is the template, such as /collections/{id}/ask."""
     attributes: dict[str, Any] = {
-        "http.request.method": method,
-        "http.route": route,
+        "http.request.method": method, "http.route": route,
         "http.response.status_class": f"{status_code // 100}xx",
     }
     _instruments.request_duration.record(_seconds(duration_ms), attributes)
@@ -202,7 +200,7 @@ def record_rate_limited(provider: str) -> None:
 
 
 def record_query_route(route: str) -> None:
-    """Count one question by the route it took: hybrid, sql, summary, multistep, or chat."""
+    """Count one question by the route it took: hybrid, sql, summary, multistep, broad, or chat."""
     _instruments.query_routes.add(1, {"route": route})
 
 
@@ -218,9 +216,7 @@ def record_llm_usage(
 
 
 def llm_cost_usd(
-    input_tokens: float,
-    output_tokens: float,
-    input_price_per_mtok: float,
+    input_tokens: float, output_tokens: float, input_price_per_mtok: float,
     output_price_per_mtok: float,
 ) -> float:
     """Return the cost of one call from prices per million tokens. Zero prices give zero cost."""

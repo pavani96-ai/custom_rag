@@ -15,10 +15,10 @@ from opensearchpy import OpenSearch
 
 from app.config.settings import Settings
 from app.observability import get_logger
-from app.rag.graph.store import ENTITY_LABEL, get_graph_store
 from app.rag.ingestion.keyword import hit_to_node
 from app.rag.providers.embedder import JinaEmbedder
 from app.rag.providers.llm import JinaLlamaEmbedding
+from app.rag.storage.graph_store import ENTITY_LABEL, get_graph_store
 
 logger = get_logger(__name__)
 # Entities named by more chunks than this are too common to link chunks (hop two skips them).
@@ -42,16 +42,12 @@ ORDER BY score DESC LIMIT $limit
 """
 
 
-def graph_search(
-    client: OpenSearch,
-    query: str,
-    collection_id: str,
-    document_ids: list[str],
-    top_k: int,
-    multihop: bool,
-    settings: Settings,
+def graph_search(client: OpenSearch,query: str,collection_id: str,
+    document_ids: list[str],top_k: int,multihop: bool,settings: Settings,
 ) -> list[NodeWithScore]:
+
     """Return up to top_k chunks found through the graph, best first. [] when no entity matches."""
+
     store = get_graph_store(settings)
     seeds = seed_entities(store, query, settings)
     if not seeds:
@@ -60,22 +56,22 @@ def graph_search(
     return load_chunk_nodes(client, scored, collection_id, document_ids, settings)
 
 
-def seed_entities(store: PropertyGraphStore, query: str, settings: Settings) -> list[str]:
-    """Return the IDs of the entities closest in meaning to the question."""
+def seed_entities(
+    store: PropertyGraphStore, query: str, settings: Settings, limit: int | None = None
+) -> list[str]:
+    """Return the IDs of the entities closest in meaning to the question (GRAPH_SEED_ENTITIES,
+    or `limit`)."""
     embedding = _query_embedder(settings).get_query_embedding(query)
+    top_k = limit or settings.graph_seed_entities
     nodes, _ = store.vector_query(
-        VectorStoreQuery(query_embedding=embedding, similarity_top_k=settings.graph_seed_entities)
+        VectorStoreQuery(query_embedding=embedding, similarity_top_k=top_k)
     )
     return [node.id for node in nodes]
 
 
 def ranked_chunk_ids(
-    store: PropertyGraphStore,
-    seeds: list[str],
-    collection_id: str,
-    document_ids: list[str],
-    limit: int,
-    multihop: bool,
+    store: PropertyGraphStore, seeds: list[str], collection_id: str, document_ids: list[str],
+    limit: int, multihop: bool,
 ) -> list[tuple[str, float]]:
     """Return (chunk id, score): chunks naming seeds first, then (multihop) one more hop."""
     scope = {"collection_id": collection_id, "document_ids": document_ids, "limit": limit}
@@ -89,11 +85,8 @@ def ranked_chunk_ids(
 
 
 def load_chunk_nodes(
-    client: OpenSearch,
-    scored: list[tuple[str, float]],
-    collection_id: str,
-    document_ids: list[str],
-    settings: Settings,
+    client: OpenSearch, scored: list[tuple[str, float]], collection_id: str,
+    document_ids: list[str], settings: Settings,
 ) -> list[NodeWithScore]:
     """Load the chunks from OpenSearch (same scope filter as the other branches), in score order."""
     if not scored:

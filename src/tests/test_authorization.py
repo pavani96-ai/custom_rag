@@ -111,8 +111,7 @@ def test_valid_token_maps_to_user(monkeypatch) -> None:  # type: ignore[no-untyp
     """A verified Google token is mapped to the user row for its email."""
     user = uuid4()
     monkeypatch.setattr(
-        auth,
-        "verify_google_token",
+        auth, "verify_google_token",
         lambda token, client_id: {"email": "a@gmail.com", "name": "Ada"},
     )
     monkeypatch.setattr(auth, "upsert_user", lambda conn, email, name: user)
@@ -138,8 +137,7 @@ def test_unverified_email_is_401(monkeypatch) -> None:  # type: ignore[no-untype
     from google.oauth2 import id_token
 
     monkeypatch.setattr(
-        id_token,
-        "verify_oauth2_token",
+        id_token, "verify_oauth2_token",
         lambda token, request, audience: {"email": "a@gmail.com", "email_verified": False},
     )
     with pytest.raises(HTTPException) as caught:

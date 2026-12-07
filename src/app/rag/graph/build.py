@@ -26,8 +26,9 @@ from app.config.settings import Settings
 from app.observability import get_logger
 from app.observability.llm_usage import llm_stage
 from app.observability.tracing import timed_stage
-from app.rag.graph.communities import build_communities
-from app.rag.graph.store import (
+from app.rag.providers.embedder import JinaEmbedder
+from app.rag.providers.llm import JinaLlamaEmbedding, build_llm
+from app.rag.storage.graph_store import (
     ENTITY_LABEL,
     NODE_LABEL,
     delete_document_graph,
@@ -35,8 +36,6 @@ from app.rag.graph.store import (
     save_identity,
     stored_identity,
 )
-from app.rag.providers.embedder import JinaEmbedder
-from app.rag.providers.llm import JinaLlamaEmbedding, build_llm
 from app.rag.storage.vectorstore import load_all_chunks
 
 logger = get_logger(__name__)
@@ -108,11 +107,8 @@ def chunk_nodes(
     metadata = {"collection_id": collection_id, "source_document_id": document_id}
     return [
         TextNode(
-            id_=chunk_id,
-            text=text,
-            metadata=dict(metadata),
-            excluded_embed_metadata_keys=list(metadata),
-            excluded_llm_metadata_keys=list(metadata),
+            id_=chunk_id, text=text, metadata=dict(metadata),
+            excluded_embed_metadata_keys=list(metadata), excluded_llm_metadata_keys=list(metadata),
         )
         for chunk_id, text in chunks
     ]
@@ -164,7 +160,6 @@ def build_document_graph(
     store = get_graph_store(settings)
     identity = graph_identity(chunks, graph_model(settings), settings.graph_max_paths_per_chunk)
     if stored_identity(store, document_id) == identity:
-        build_communities(settings, document_id, collection_id, chunks)
         return "unchanged"
     delete_document_graph(store, document_id)
     recorder = MentionRecorder()
@@ -187,7 +182,6 @@ def build_document_graph(
         )
     link_mentions(settings, recorder.pairs)
     embed_entities(store, passage, [name for _, name in recorder.pairs], settings.embed_batch_size)
-    build_communities(settings, document_id, collection_id, chunks)
     save_identity(store, document_id, identity)
     logger.info("graph_built", document_id=document_id, chunks=len(chunks))
     return "built"

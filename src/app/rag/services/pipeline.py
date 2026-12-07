@@ -10,9 +10,16 @@ from typing import Any
 from uuid import NAMESPACE_URL, uuid5
 
 from docling.datamodel.base_models import InputFormat
-from docling.datamodel.pipeline_options import PdfPipelineOptions, RapidOcrOptions
+from docling.datamodel.pipeline_options import PdfPipelineOptions
 from docling.document_converter import DocumentConverter, ImageFormatOption, PdfFormatOption
+from docling_core.transforms.chunker.hierarchical_chunker import (
+    ChunkingDocSerializer,
+    ChunkingSerializerProvider,
+)
 from docling_core.transforms.chunker.hybrid_chunker import HybridChunker
+from docling_core.transforms.serializer.base import BaseDocSerializer
+from docling_core.transforms.serializer.markdown import MarkdownTableSerializer
+from docling_core.types.doc import DoclingDocument
 from llama_index.core import Document, SimpleDirectoryReader
 from llama_index.core.ingestion import IngestionPipeline
 from llama_index.core.node_parser import SentenceSplitter
@@ -21,21 +28,12 @@ from llama_index.node_parser.docling import DoclingNodeParser
 from llama_index.readers.docling import DoclingReader
 
 from app.config.settings import Settings
+from app.rag.structured.parse import Sheet
 
 # File types that Docling converts with layout and tables. Other types use SimpleDirectoryReader.
 DOCLING_SUFFIXES = frozenset(
     {
-        ".pdf",
-        ".docx",
-        ".pptx",
-        ".xlsx",
-        ".xls",
-        ".html",
-        ".md",
-        ".csv",
-        ".png",
-        ".jpg",
-        ".jpeg",
+        ".pdf", ".docx", ".pptx", ".xlsx", ".xls", ".html", ".md", ".csv", ".png", ".jpg", ".jpeg",
     }
 )
 
@@ -91,13 +89,58 @@ def build_chunks(document_id: str, pages: list[str], settings: Settings) -> list
     return _to_chunks(document_id, nodes)
 
 
+def build_table_chunks(document_id: str, sheets: list[Sheet], max_chars: int) -> list[Chunk]:
+    """Write a table file's rows as compact lines packed into chunks, one page per sheet.
+
+    Each row is one line of "header value" pairs for its filled cells, so a sparse wide row stays
+    short and no header row is repeated (2026-12-07, owner's decision). A row longer than
+    max_chars is a chunk of its own. These chunks feed search only, never summaries or the graph.
+    """
+    chunks: list[Chunk] = []
+    for page, sheet in enumerate(sheets, start=1):
+        labels = [column.label for column in sheet.columns]
+        lines = [line for row in sheet.rows if (line := _row_line(labels, row))]
+        for index, text in enumerate(_packed(lines, max_chars)):
+            chunk_id = chunk_id_for(document_id, page, index, text)
+            chunks.append(Chunk(chunk_id, page, text, headings=sheet.name, position=len(chunks)))
+    return chunks
+
+
+def _row_line(labels: list[str], row: tuple[Any, ...]) -> str:
+    """Write one row as "header value; header value" over its filled cells."""
+    cells = [f"{label} {_cell_text(value)}" for label, value in zip(labels, row, strict=False)]
+    filled = zip(cells, row, strict=False)
+    return "; ".join(cell for cell, value in filled if value not in (None, ""))
+
+
+def _cell_text(value: Any) -> str:
+    """Write a cell: whole floats without ".0", everything else as text."""
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    return str(value)
+
+
+def _packed(lines: list[str], max_chars: int) -> list[str]:
+    """Join lines into texts of at most max_chars, never splitting a line."""
+    texts: list[str] = []
+    current: list[str] = []
+    size = 0
+    for line in lines:
+        if current and size + len(line) + 1 > max_chars:
+            texts.append("\n".join(current))
+            current, size = [], 0
+        current.append(line)
+        size += len(line) + 1
+    if current:
+        texts.append("\n".join(current))
+    return texts
+
+
 def _page_documents(document_id: str, pages: list[str]) -> list[Document]:
     """Wrap each non-empty page as a LlamaIndex document that keeps its page number."""
     return [
         Document(
-            id_=f"{document_id}:{page_number}",
-            text=cleaned,
-            metadata={"page": page_number},
+            id_=f"{document_id}:{page_number}", text=cleaned, metadata={"page": page_number},
             excluded_embed_metadata_keys=["page"],
         )
         for page_number, page_text in enumerate(pages, start=1)
@@ -108,9 +151,7 @@ def _page_documents(document_id: str, pages: list[str]) -> list[Document]:
 def _split_documents(documents: list[Document], settings: Settings) -> list[BaseNode]:
     """Split page documents by character budget, using raw text for the chunk size."""
     splitter = SentenceSplitter(
-        chunk_size=settings.chunk_chars,
-        chunk_overlap=settings.chunk_overlap_chars,
-        tokenizer=list,
+        chunk_size=settings.chunk_chars, chunk_overlap=settings.chunk_overlap_chars, tokenizer=list,
         include_prev_next_rel=False,
     )
     pipeline = IngestionPipeline(transformations=[splitter], disable_cache=True)
@@ -162,8 +203,12 @@ def _load_docling_documents(path: Path) -> list[Document]:
 
 @lru_cache(maxsize=1)
 def _docling_converter() -> DocumentConverter:
-    """Return a Docling converter with RapidOCR on for PDFs and images, so scans are read."""
-    options = PdfPipelineOptions(do_ocr=True, ocr_options=RapidOcrOptions())
+    """Return a Docling converter with OCR off: it reads only a file's own text layer.
+
+    Scanned pages and images give no text here, so indexing sends them to Document AI, the
+    one OCR engine (2026-12-07, owner's decision; RapidOCR was removed).
+    """
+    options = PdfPipelineOptions(do_ocr=False)
     return DocumentConverter(
         format_options={
             InputFormat.PDF: PdfFormatOption(pipeline_options=options),
@@ -179,10 +224,29 @@ def _parse_docling_nodes(documents: list[Document], settings: Settings) -> list[
     return parser.get_nodes_from_documents(documents)
 
 
+class MarkdownTableProvider(ChunkingSerializerProvider):
+    """Chunk serializer that writes tables as Markdown, with a header row over every column.
+
+    Docling's default writes each cell as "row, column = value", which loses which value
+    belongs to which column when header cells are merged. A Markdown table keeps every value
+    under its column heading.
+    """
+
+    def get_serializer(self, doc: DoclingDocument) -> BaseDocSerializer:
+        """Return the chunking serializer with the Markdown table serializer."""
+        return ChunkingDocSerializer(doc=doc, table_serializer=MarkdownTableSerializer())
+
+
 @lru_cache(maxsize=4)
 def _hybrid_chunker(tokenizer: str, max_tokens: int) -> HybridChunker:
-    """Build the token-aware chunker once per tokenizer, since loading a tokenizer is slow."""
-    return HybridChunker(tokenizer=tokenizer, max_tokens=max_tokens)
+    """Build the token-aware chunker once per tokenizer, since loading a tokenizer is slow.
+
+    Tables are written as Markdown, and a table split across chunks repeats its header row.
+    """
+    return HybridChunker(
+        tokenizer=tokenizer, max_tokens=max_tokens, serializer_provider=MarkdownTableProvider(),
+        repeat_table_header=True,
+    )
 
 
 def _docling_chunks(document_id: str, nodes: list[BaseNode]) -> list[Chunk]:
@@ -195,7 +259,7 @@ def _docling_chunks(document_id: str, nodes: list[BaseNode]) -> list[Chunk]:
             continue
         page = _first_page(node.metadata)
         index = next_index.get(page, 0)
-        headings = _heading_path(node.metadata)
+        headings = " > ".join(str(heading) for heading in node.metadata.get("headings") or [])
         chunk_id = chunk_id_for(document_id, page, index, text)
         chunks.append(Chunk(chunk_id, page, text, headings, position=len(chunks)))
         next_index[page] = index + 1
@@ -211,11 +275,6 @@ def _first_page(metadata: dict[str, Any]) -> int:
     ]
     numbers = [page for page in pages if isinstance(page, int)]
     return min(numbers) if numbers else 1
-
-
-def _heading_path(metadata: dict[str, Any]) -> str:
-    """Join a chunk's heading path, outermost first, as ' > ' separated text."""
-    return " > ".join(str(heading) for heading in metadata.get("headings") or [])
 
 
 def _docling_page_count(documents: list[Document]) -> int:

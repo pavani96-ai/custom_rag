@@ -151,7 +151,7 @@ def compare(base: dict[str, Any], new: dict[str, Any]) -> None:
     print(f"BASE {base['run_name']}: {models(base)}")
     print(f"NEW  {new['run_name']}: {models(new)}\n")
     metrics = ["pass_rate", "key_fact_score", "evidence_recall", "route_accuracy",
-               "claim_coverage", "after_cap_coverage", "ttft_p50", "ttft_p95", "latency_p50",
+               "claim_coverage", "faithful_rate", "ttft_p50", "ttft_p95", "latency_p50",
                "latency_p95", "cost_per_question"]
     kinds = sorted(set(base["summary"]["by_kind"]) | set(new["summary"]["by_kind"]))
     for kind in ["OVERALL", *kinds]:

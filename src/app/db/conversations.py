@@ -37,13 +37,8 @@ def collection_prompt_settings(conn: psycopg.Connection, collection_id: UUID) ->
 
 
 def create_conversation(
-    conn: psycopg.Connection,
-    *,
-    conversation_id: UUID,
-    workspace_id: str,
-    collection_id: UUID,
-    user_id: UUID,
-    title: str,
+    conn: psycopg.Connection, *, conversation_id: UUID, workspace_id: str, collection_id: UUID,
+    user_id: UUID, title: str,
 ) -> None:
     """Insert a conversation row. Messages are added when a turn completes."""
     with conn.cursor() as cur:
@@ -67,11 +62,7 @@ def all_messages(conn: psycopg.Connection, conversation_id: UUID) -> list[dict[s
 
 
 def save_turn(
-    conn: psycopg.Connection,
-    *,
-    conversation_id: UUID,
-    question: str,
-    answer: str,
+    conn: psycopg.Connection, *, conversation_id: UUID, question: str, answer: str,
     citations: list[dict],
 ) -> str:
     """Store the question and answer as the next two messages. Return the answer's ID."""
@@ -104,11 +95,7 @@ def _insert_user_message(
 
 
 def _insert_assistant_message(
-    cur: psycopg.Cursor,
-    conversation_id: UUID,
-    seq: int,
-    answer: str,
-    citations: list[dict],
+    cur: psycopg.Cursor, conversation_id: UUID, seq: int, answer: str, citations: list[dict],
 ) -> str:
     """Insert the assistant's answer with its citations and return the new message ID."""
     cur.execute(
@@ -135,6 +122,24 @@ def list_conversations(conn: psycopg.Connection, collection_id: UUID, user_id: U
             (collection_id, user_id),
         )
         return [{"id": r[0], "title": r[1], "created_at": r[2]} for r in cur.fetchall()]
+
+
+def delete_conversation(
+    conn: psycopg.Connection, conversation_id: UUID, collection_id: UUID, user_id: UUID
+) -> bool:
+    """Delete the user's conversation in this collection; messages and memory cascade.
+
+    Returns False when no such conversation belongs to this user and collection.
+    """
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            DELETE FROM conversations
+            WHERE id = %s AND collection_id = %s AND user_id = %s
+            """,
+            (conversation_id, collection_id, user_id),
+        )
+        return cur.rowcount > 0
 
 
 def conversation_messages(conn: psycopg.Connection, conversation_id: UUID) -> list[dict]:

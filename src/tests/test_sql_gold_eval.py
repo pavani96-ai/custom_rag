@@ -19,8 +19,10 @@ from app.schema.models import Answer, AskIn
 from app.utils import sql_gold_eval
 from app.utils.sql_result_match import compare_results
 
-GOLD_ITEM = {"id": "R04", "kind": "ranking", "question": "Top product in South?",
-             "gold_sql": "SELECT product, sum(quantity) FROM t", "expected_values": ["Keyboard"]}
+GOLD_ITEM = {
+    "id": "R04", "kind": "ranking", "question": "Top product in South?",
+    "gold_sql": "SELECT product, sum(quantity) FROM t", "expected_values": ["Keyboard"],
+}
 
 
 def test_same_rows_in_another_order_and_type_match() -> None:
@@ -69,8 +71,8 @@ def test_queries_are_kept_only_inside_capture_and_across_step_threads() -> None:
         with ThreadPoolExecutor(max_workers=2) as pool:
             for number in (1, 2):
                 pool.submit(
-                    contextvars.copy_context().run,
-                    sql_capture.record_query, f"SELECT {number}", ["n"], [(Decimal(number),)],
+                    contextvars.copy_context().run, sql_capture.record_query, f"SELECT {number}",
+                    ["n"], [(Decimal(number),)],
                 ).result()
     assert [query.sql for query in queries] == ["SELECT 1", "SELECT 2"]
     assert queries[0].rows == [[1.0]]
@@ -109,10 +111,14 @@ def test_ask_reports_the_sql_only_when_asked(monkeypatch: pytest.MonkeyPatch) ->
 
 def _answer(rows: list | None, route: str = "sql") -> dict[str, Any]:
     """An /ask JSON answer with one table query, or none."""
-    queries = [] if rows is None else [
-        {"sql": "SELECT 0", "columns": ["a"], "rows": [[0]]},
-        {"sql": "SELECT last", "columns": ["product", "units"], "rows": rows},
-    ]
+    queries = (
+        []
+        if rows is None
+        else [
+            {"sql": "SELECT 0", "columns": ["a"], "rows": [[0]]},
+            {"sql": "SELECT last", "columns": ["product", "units"], "rows": rows},
+        ]
+    )
     return {"answer": "x", "route": route, "executed_sql": queries}
 
 
@@ -164,18 +170,17 @@ def test_a_gold_query_without_the_expected_values_is_rejected(
     monkeypatch.setattr(sql_gold_eval, "run_select", lambda *args: wrong)
     tables = SimpleNamespace(names=lambda: {"t": "ds.d_x"})
     with pytest.raises(sql_gold_eval.GoldError, match="lacks expected values"):
-        sql_gold_eval._run_gold(Mock(), Mock(), tables, GOLD_ITEM)
+        sql_gold_eval._run_gold(Mock(), Mock(), tables, GOLD_ITEM, 50)
     right = QueryResult(columns=["product"], rows=[("Keyboard",)], truncated=False)
     monkeypatch.setattr(sql_gold_eval, "run_select", lambda *args: right)
-    assert sql_gold_eval._run_gold(Mock(), Mock(), tables, GOLD_ITEM)["rows"] == [["Keyboard"]]
+    assert sql_gold_eval._run_gold(Mock(), Mock(), tables, GOLD_ITEM, 50)["rows"] == [["Keyboard"]]
 
 
 def test_multistep_is_graded_on_the_numbers_in_its_final_answer() -> None:
     """A multistep answer matches when its final answer states every golden number."""
     expected = {"rows": [["AAPL", 391035000000], ["MSFT", 245122000000]]}
     output = {
-        "route": "multistep",
-        "rows": [[245122000000]],
+        "route": "multistep", "rows": [[245122000000]],
         "answer": "Apple earned $391.0 billion and Microsoft $245.1 billion.",
     }
     scores = {s["name"]: s["value"] for s in sql_gold_eval.evaluate(output, expected)}

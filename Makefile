@@ -14,7 +14,7 @@ EVAL_DATASET ?= eval-dataset.json
 EVAL_REPORT ?= eval-report.json
 export EVAL_DATASET EVAL_REPORT
 
-.PHONY: env up down prune-old migrate logs document-status demo-ingest demo-search demo-ask eval-build eval-dataset eval-run eval-sql eval-v4-novel eval-v4-run eval-v4-compare summary-trees graph injection-scan check metrics metrics-targets metrics-raw
+.PHONY: env up down prune-old migrate logs document-status demo-ingest demo-search demo-ask eval-build eval-dataset eval-run eval-sql eval-v4-novel eval-v4-run eval-v4-compare graph communities injection-scan mcp-install check metrics metrics-targets metrics-raw
 
 # Create .env from the template once, then edit the placeholder values.
 env:
@@ -79,17 +79,16 @@ eval-sql: eval-build
 		"/evals/$(SQL_GOLD)" "/evals/$$EVAL_REPORT" --collection-id "$$COLLECTION_ID" \
 		--run-name "$(shell date -u +%F) $(shell git rev-parse --short HEAD)"
 
-# Queue summary tree builds for a collection's ready documents (documents indexed before trees
-# existed). The worker builds them; progress is in the summary_trees table and worker logs.
-summary-trees:
-	@test -n "$$COLLECTION_ID" || (echo "Set COLLECTION_ID"; exit 1)
-	$(COMPOSE) exec -T api python - "$$COLLECTION_ID" < ops/backfill_summary_trees.py
-
 # Build the knowledge graph for documents already indexed (about one small-model call per chunk).
 # Optional DOCUMENT_IDS="id1 id2" limits it to those documents.
 graph:
 	@test -n "$$COLLECTION_ID" || (echo "Set COLLECTION_ID"; exit 1)
 	$(COMPOSE) exec -T api python - "$$COLLECTION_ID" $$DOCUMENT_IDS < ops/backfill_graph.py
+
+# Rebuild a collection's community reports for the broad route (after make graph).
+communities:
+	@test -n "$$COLLECTION_ID" || (echo "Set COLLECTION_ID"; exit 1)
+	$(COMPOSE) exec -T api python - "$$COLLECTION_ID" < ops/build_communities.py
 
 # Scan chunks indexed earlier for instructions aimed at an AI assistant and mark them in place.
 injection-scan:
@@ -112,6 +111,12 @@ metrics-targets:
 SERVICE ?= api
 metrics-raw:
 	$(COMPOSE) exec -T $(SERVICE) python -c "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:9464/metrics', timeout=5).read().decode())"
+
+# Local MCP server: a venv with only its client dependencies. Claude Code starts it from
+# .mcp.json in the repo root; it reads the MCP_* settings from .env.
+mcp-install:
+	python3 -m venv .venv-mcp
+	.venv-mcp/bin/pip install -r src/requirements-mcp.txt
 
 # Runs lint and tests for the API and the web type check and build, all in Docker.
 check:

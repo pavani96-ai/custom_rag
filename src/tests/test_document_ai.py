@@ -45,13 +45,12 @@ def test_ocr_pages_sends_one_pdf_request_and_returns_page_texts(
     monkeypatch.setattr(document_ai, "_client", lambda location: client)
     settings = get_settings().model_copy(
         update={
-            "google_cloud_project": "p",
-            "document_ai_location": "us",
+            "google_cloud_project": "p", "document_ai_location": "us",
             "document_ai_processor_id": "proc-1",
         }
     )
 
-    pages = document_ai.ocr_pages(b"%PDF-fake", settings)
+    pages = document_ai.ocr_pages(b"%PDF-fake", settings, "application/pdf")
 
     assert pages == ["Page one.", "Page two."]
     client.processor_path.assert_called_once_with("p", "us", "proc-1")

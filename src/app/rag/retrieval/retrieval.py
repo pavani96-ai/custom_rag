@@ -24,7 +24,6 @@ from app.schema.models import CitedPassage, Passage
 logger = get_logger(__name__)
 
 # Reciprocal rank fusion constant. 60 is the standard value from the original RRF paper.
-RRF_K = 60  # Used only by reciprocal_rank_fusion, which is kept for comparison.
 
 
 def build_search_filters(collection_id: str, document_ids: list[str]) -> MetadataFilters:
@@ -40,14 +39,8 @@ def build_search_filters(collection_id: str, document_ids: list[str]) -> Metadat
 
 
 def fused_search(
-    index: VectorStoreIndex,
-    client: OpenSearch,
-    collection_id: str,
-    document_ids: list[str],
-    top_k: int,
-    query: str,
-    settings: Settings,
-    multihop: bool = False,
+    index: VectorStoreIndex, client: OpenSearch, collection_id: str, document_ids: list[str],
+    top_k: int, query: str, settings: Settings, multihop: bool = False,
 ) -> list[NodeWithScore]:
     """Run the vector, BM25 and (when its weight is above 0) graph branches at the same time.
 
@@ -64,26 +57,14 @@ def fused_search(
             contextvars.copy_context().run, _vector_branch, index, filters, top_k, query
         )
         keyword = pool.submit(
-            contextvars.copy_context().run,
-            _keyword_branch,
-            client,
-            query,
-            collection_id,
-            document_ids,
-            top_k,
-            settings,
+            contextvars.copy_context().run, _keyword_branch, client, query, collection_id,
+            document_ids, top_k, settings,
         )
         graph = None
         if graph_weight > 0:
             graph = pool.submit(
-                contextvars.copy_context().run,
-                _graph_branch,
-                client,
-                query,
-                collection_id,
-                document_ids,
-                multihop,
-                settings,
+                contextvars.copy_context().run, _graph_branch, client, query, collection_id,
+                document_ids, multihop, settings,
             )
         branches = [vector.result(), keyword.result()]
         weights = [settings.retrieval_vector_weight, settings.retrieval_keyword_weight]
@@ -103,11 +84,7 @@ def _graph_weight(settings: Settings, multihop: bool) -> float:
 
 
 def _graph_branch(
-    client: OpenSearch,
-    query: str,
-    collection_id: str,
-    document_ids: list[str],
-    multihop: bool,
+    client: OpenSearch, query: str, collection_id: str, document_ids: list[str], multihop: bool,
     settings: Settings,
 ) -> list[NodeWithScore]:
     """Run the graph search. Any failure is logged and gives no candidates, never an error."""
@@ -138,11 +115,7 @@ def _vector_branch(
 
 
 def _keyword_branch(
-    client: OpenSearch,
-    query: str,
-    collection_id: str,
-    document_ids: list[str],
-    top_k: int,
+    client: OpenSearch, query: str, collection_id: str, document_ids: list[str], top_k: int,
     settings: Settings,
 ) -> list[NodeWithScore]:
     """Run the scoped BM25 search."""
@@ -187,37 +160,13 @@ def _rescale(scores: list[float]) -> list[float]:
     return [(score - low) / (high - low) for score in scores]
 
 
-def reciprocal_rank_fusion(branches: list[list[NodeWithScore]], top_k: int) -> list[NodeWithScore]:
-    """Score each node by the sum of 1 / (RRF_K + rank) across branches, then keep the top_k.
-
-    Ranks are positions in each branch, so the branches' raw scores never need to be comparable.
-    A node found by several branches keeps the first copy seen.
-    """
-    fused_scores: dict[str, float] = {}
-    first_copy: dict[str, NodeWithScore] = {}
-    for branch in branches:
-        for rank, match in enumerate(branch, start=1):
-            node_id = match.node.node_id
-            fused_scores[node_id] = fused_scores.get(node_id, 0.0) + 1.0 / (RRF_K + rank)
-            first_copy.setdefault(node_id, match)
-    ordered_ids = sorted(fused_scores, key=lambda node_id: fused_scores[node_id], reverse=True)
-    return [
-        NodeWithScore(node=first_copy[node_id].node, score=fused_scores[node_id])
-        for node_id in ordered_ids[:top_k]
-    ]
-
-
 def to_passage(match: NodeWithScore) -> Passage:
     """Convert a retrieved node into the public passage model."""
     meta = match.node.metadata
     return Passage(
-        chunk_id=meta["chunk_id"],
-        document_id=meta["source_document_id"],
-        filename=meta["filename"],
-        page=meta["page"],
-        text=match.node.get_content(),
-        score=match.get_score(),
-        injection_risk=bool(meta.get("injection_risk", False)),
+        chunk_id=meta["chunk_id"], document_id=meta["source_document_id"],
+        filename=meta["filename"], page=meta["page"], text=match.node.get_content(),
+        score=match.get_score(), injection_risk=bool(meta.get("injection_risk", False)),
         chunk_index=meta.get("chunk_index"),
     )
 
@@ -244,9 +193,7 @@ def rerank_passages(
             by_id[match.node.node_id] = to_passage(match)
     return [
         CitedPassage(
-            source_id=index,
-            passage=by_id[match.node.node_id],
-            rerank_score=match.get_score(),
+            source_id=index, passage=by_id[match.node.node_id], rerank_score=match.get_score(),
         )
         for index, match in enumerate(expanded, start=1)
     ]
@@ -278,8 +225,10 @@ def _within_budget(
     used = 0
     for match in ranked:
         size = len(by_id[match.node.node_id].text)
-        if kept and (match.get_score() < settings.rerank_min_score
-                     or used + size > settings.answer_context_max_chars):
+        if kept and (
+            match.get_score() < settings.rerank_min_score
+            or used + size > settings.answer_context_max_chars
+        ):
             break
         kept.append(match)
         used += size
@@ -291,8 +240,7 @@ def _hits_view(matches: list[NodeWithScore]) -> list[dict[str, Any]]:
     return [
         {
             "filename": match.node.metadata.get("filename"),
-            "page": match.node.metadata.get("page"),
-            "score": match.get_score(),
+            "page": match.node.metadata.get("page"), "score": match.get_score(),
         }
         for match in matches
     ]
@@ -301,9 +249,7 @@ def _hits_view(matches: list[NodeWithScore]) -> list[dict[str, Any]]:
 def _ranked_view(passage: Passage, match: NodeWithScore) -> dict[str, Any]:
     """One reranked passage as a trace shows it: file, page, score, and text."""
     return {
-        "filename": passage.filename,
-        "page": passage.page,
-        "rerank_score": match.get_score(),
+        "filename": passage.filename, "page": passage.page, "rerank_score": match.get_score(),
         "text": passage.text,
     }
 

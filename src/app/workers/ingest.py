@@ -30,10 +30,7 @@ class QueueResult:
 
 
 def queue_document(
-    conn: psycopg.Connection,
-    storage: ObjectStorage,
-    collection_id: UUID,
-    workspace_id: str,
+    conn: psycopg.Connection, storage: ObjectStorage, collection_id: UUID, workspace_id: str,
     item: IngestItem,
 ) -> QueueResult:
     """Queue a stored original for indexing, or reuse the unfailed document with the same bytes.
@@ -46,7 +43,10 @@ def queue_document(
     if existing is not None:
         return _duplicate(existing)
     try:
-        document_id, job_id = _record_job(conn, workspace_id, collection_id, item, storage_key)
+        document_id, job_id = insert_queued(
+            conn, workspace_id=workspace_id, collection_id=collection_id, item=item,
+            storage_key=storage_key,
+        )
     except errors.UniqueViolation:
         winner = find_active_document(conn, collection_id, item.upload_id)
         if winner is None:
@@ -65,11 +65,7 @@ def requeue_document(
     if job_id is None:
         return None
     _send_job(
-        job_id,
-        candidate.document_id,
-        collection_id,
-        candidate.workspace_id,
-        candidate.filename,
+        job_id, candidate.document_id, collection_id, candidate.workspace_id, candidate.filename,
         candidate.storage_key,
     )
     mark_published(conn, job_id)
@@ -81,29 +77,8 @@ def _duplicate(existing: ExistingDocument) -> QueueResult:
     return QueueResult(existing.document_id, existing.job_id, existing.filename, "duplicate")
 
 
-def _record_job(
-    conn: psycopg.Connection,
-    workspace_id: str,
-    collection_id: UUID,
-    item: IngestItem,
-    storage_key: str,
-) -> tuple[str, str]:
-    """Insert the document, job, and outbox rows and return their IDs."""
-    return insert_queued(
-        conn,
-        workspace_id=workspace_id,
-        collection_id=collection_id,
-        item=item,
-        storage_key=storage_key,
-    )
-
-
 def _send_job(
-    job_id: str,
-    document_id: str,
-    collection_id: UUID,
-    workspace_id: str,
-    filename: str,
+    job_id: str, document_id: str, collection_id: UUID, workspace_id: str, filename: str,
     storage_key: str,
 ) -> None:
     """Send one indexing job to the Celery worker."""

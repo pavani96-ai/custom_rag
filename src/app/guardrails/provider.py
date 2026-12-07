@@ -13,16 +13,11 @@ from llama_index.core.llms import ChatMessage, MessageRole
 from nemoguardrails.llm.providers import register_provider
 from nemoguardrails.types import LLMResponse
 
-from app.config.settings import Settings, get_settings
+from app.config.settings import get_settings
 from app.rag.providers.llm import build_llm
 
 PROVIDER_NAME = "llamaindex"
 GUARD_THINKING_LEVEL = "low"
-
-
-def guard_model(settings: Settings) -> str:
-    """Return the model that runs the guard rails: GUARDRAILS_MODEL, else the summary model."""
-    return settings.guardrails_model or settings.gemini_summary_model
 
 
 class GuardModel:
@@ -37,7 +32,8 @@ class GuardModel:
     ) -> LLMResponse:
         """Answer one rail prompt with the guard model."""
         settings = get_settings()
-        llm = build_llm(settings, guard_model(settings), GUARD_THINKING_LEVEL)
+        model = settings.guardrails_model or settings.gemini_summary_model
+        llm = build_llm(settings, model, GUARD_THINKING_LEVEL)
         reply = await asyncio.to_thread(llm.chat, _messages(prompt))
         return LLMResponse(content=str(reply.message.content or ""))
 

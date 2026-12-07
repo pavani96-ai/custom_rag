@@ -69,12 +69,8 @@ def model_prices(settings: Settings, model: str) -> tuple[float, float]:
 
 
 def record_call(
-    stage: str,
-    model: str,
-    input_tokens: int | None,
-    output_tokens: int | None,
-    duration_ms: float | None = None,
-    cached_tokens: int = 0,
+    stage: str, model: str, input_tokens: int | None, output_tokens: int | None,
+    duration_ms: float | None = None, cached_tokens: int = 0,
 ) -> None:
     """Log one model call's tokens and cost, and add them to the metrics when known.
 
@@ -89,12 +85,8 @@ def record_call(
         cost = llm_cost_usd(billed_input, output_tokens, *model_prices(settings, model))
         record_llm_usage(model, stage, input_tokens, output_tokens, cost)
     logger.info(
-        "llm_usage",
-        stage=stage,
-        model=model.removeprefix(MODEL_PREFIX),
-        input_tokens=input_tokens,
-        cached_input_tokens=cached_tokens,
-        output_tokens=output_tokens,
+        "llm_usage", stage=stage, model=model.removeprefix(MODEL_PREFIX), input_tokens=input_tokens,
+        cached_input_tokens=cached_tokens, output_tokens=output_tokens,
         cost_usd=None if cost is None else round(cost, 8),
         duration_ms=None if duration_ms is None else round(duration_ms, 2),
     )

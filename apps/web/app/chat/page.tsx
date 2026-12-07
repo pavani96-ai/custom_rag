@@ -5,7 +5,13 @@
  * numbered citations, and opens the cited page of the stored original in a new tab.
  */
 
-import { type FormEvent, useEffect, useState } from "react";
+import {
+  type ChangeEvent,
+  type FormEvent,
+  type KeyboardEvent,
+  useEffect,
+  useState,
+} from "react";
 
 import {
   apiBase,
@@ -13,14 +19,23 @@ import {
   type CitedPassage,
   type ConversationSummary,
   type DocumentView,
+  deleteConversation,
   getConversation,
   listConversations,
   listDocuments,
+  ingestUpload,
   originalUrl,
   reingestDocument,
+  uploadFiles,
 } from "../../lib/api";
-import { anyInProgress, canReingest, statusLabel } from "../../lib/documents";
-import { answerLines, splitCitations } from "../../lib/citations";
+import {
+  addFilesToCollection,
+  anyInProgress,
+  canReingest,
+  statusLabel,
+} from "../../lib/documents";
+import { answerLines, splitCitations, splitEmphasis } from "../../lib/citations";
+import { conversationMarkdown, exportFileName } from "../../lib/chat-export";
 import { streamChat, withMessage } from "../../lib/chat-stream";
 
 const PENDING_USER = "pending-user";
@@ -29,6 +44,21 @@ const PENDING_ASSISTANT = "pending-assistant";
 /** Read the collection ID from the page URL, or an empty string when it is missing. */
 function collectionFromUrl(): string {
   return new URLSearchParams(window.location.search).get("collection") ?? "";
+}
+
+/** Render plain answer text, with **bold** spans as <strong>. */
+function EmphasisText({ text }: { text: string }) {
+  return (
+    <>
+      {splitEmphasis(text).map((part, index) =>
+        part.strong ? (
+          <strong key={index}>{part.text}</strong>
+        ) : (
+          <span key={index}>{part.text}</span>
+        ),
+      )}
+    </>
+  );
 }
 
 /** Render one line of an answer, with each [n] marker as a button that selects that citation. */
@@ -40,7 +70,7 @@ function renderSegments(
   const byId = new Map(citations.map((citation) => [citation.source_id, citation]));
   return splitCitations(text).map((segment, index) => {
     if (segment.kind === "text") {
-      return <span key={index}>{segment.text}</span>;
+      return <EmphasisText key={index} text={segment.text} />;
     }
     const citation = byId.get(segment.id);
     if (!citation) {
@@ -60,7 +90,7 @@ function renderSegments(
   });
 }
 
-/** Render an answer: bullet lines as a list, other lines as paragraphs, citations as buttons. */
+/** Render an answer: headings, bullet lists, and paragraphs, with citations as buttons. */
 function AnswerText({
   message,
   onSelect,
@@ -70,15 +100,23 @@ function AnswerText({
 }) {
   return (
     <div className="answer">
-      {answerLines(message.content).map((line, index) =>
-        line.bullet ? (
+      {answerLines(message.content).map((line, index) => {
+        const content = renderSegments(line.text, message.citations, onSelect);
+        if (line.heading) {
+          return (
+            <p key={index} className={`answer-heading level-${Math.min(line.heading, 3)}`}>
+              {content}
+            </p>
+          );
+        }
+        return line.bullet ? (
           <ul key={index}>
-            <li>{renderSegments(line.text, message.citations, onSelect)}</li>
+            <li>{content}</li>
           </ul>
         ) : (
-          <p key={index}>{renderSegments(line.text, message.citations, onSelect)}</p>
-        ),
-      )}
+          <p key={index}>{content}</p>
+        );
+      })}
     </div>
   );
 }
@@ -88,20 +126,29 @@ function SourcePanel({
   citation,
   base,
   collectionId,
+  onClose,
 }: {
   citation: CitedPassage;
   base: string;
   collectionId: string;
+  onClose: () => void;
 }) {
   const { passage } = citation;
   return (
     <aside className="source-panel" aria-label="Source">
-      <h2>
-        Source {citation.source_id}: {passage.filename}
-      </h2>
-      <p>Page {passage.page}</p>
-      <blockquote>{passage.text}</blockquote>
+      <div className="source-head">
+        <span className="source-number">[{citation.source_id}]</span>
+        <button type="button" className="button-quiet" onClick={onClose}>
+          Close
+        </button>
+      </div>
+      <h2 className="source-file">{passage.filename}</h2>
+      <p className="source-page">Page {passage.page}</p>
+      <blockquote>
+        <mark>{passage.text}</mark>
+      </blockquote>
       <a
+        className="button-secondary"
         href={originalUrl(base, collectionId, passage.document_id, passage.page)}
         target="_blank"
         rel="noopener noreferrer"
@@ -141,6 +188,34 @@ function DocumentsPanel({ base, collectionId }: { base: string; collectionId: st
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [documents]);
 
+  const [adding, setAdding] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  /** Upload the picked files into this collection, queue them, then refresh the list. */
+  async function addFiles(event: ChangeEvent<HTMLInputElement>): Promise<void> {
+    const files = Array.from(event.currentTarget.files ?? []);
+    event.currentTarget.value = "";
+    if (files.length === 0) {
+      return;
+    }
+    setAdding(true);
+    setMessage(null);
+    setNotice(null);
+    try {
+      const api = { uploadFiles, ingestUpload };
+      const problems = await addFilesToCollection(api, base, collectionId, files);
+      const queued = files.length - problems.length;
+      const plural = queued === 1 ? "" : "s";
+      setNotice(queued > 0 ? `${queued} file${plural} queued for indexing.` : null);
+      setMessage(problems.length > 0 ? problems.join(" ") : null);
+    } catch (caught) {
+      setMessage(caught instanceof Error ? caught.message : "Files could not be added.");
+    } finally {
+      setAdding(false);
+    }
+    await refresh();
+  }
+
   /** Queue one document again, then refresh so its status shows as queued. */
   async function reingest(documentId: string): Promise<void> {
     try {
@@ -153,25 +228,67 @@ function DocumentsPanel({ base, collectionId }: { base: string; collectionId: st
   }
 
   return (
-    <section aria-label="Documents">
-      <h2>Documents</h2>
+    <details className="documents" open>
+      <summary>Documents ({documents.length})</summary>
+      <label className={adding ? "add-files busy" : "add-files"}>
+        <input
+          type="file"
+          multiple
+          className="visually-hidden"
+          onChange={(event) => void addFiles(event)}
+          disabled={adding}
+        />
+        {adding ? "Adding files…" : "Add files"}
+      </label>
+      {notice ? (
+        <p className="notice" role="status">
+          {notice}
+        </p>
+      ) : null}
       {message ? <p role="alert">{message}</p> : null}
-      <ul>
+      <ul className="document-list" aria-label="Documents">
         {documents.map((item) => (
-          <li key={item.document_id}>
-            {item.filename}: {statusLabel(item)}{" "}
+          <li key={item.document_id} className={`document-row state-${item.status}`}>
+            <span className="status-dot" aria-hidden="true" />
+            <span className="document-text">
+              <span className="file-name" title={item.filename}>
+                {item.filename}
+              </span>
+              <span className="document-status">{statusLabel(item)}</span>
+            </span>
             <button
               type="button"
+              className="button-quiet"
               disabled={!canReingest(item)}
               onClick={() => void reingest(item.document_id)}
+              aria-label={`Index ${item.filename} again`}
             >
-              Reingest
+              Reindex
             </button>
           </li>
         ))}
       </ul>
-    </section>
+    </details>
   );
+}
+
+/** Save the conversation as a Markdown file through a temporary download link. */
+function downloadConversation(title: string, messages: ChatMessage[]): void {
+  const blob = new Blob([conversationMarkdown(title, messages)], { type: "text/markdown" });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = exportFileName(title);
+  link.click();
+  URL.revokeObjectURL(url);
+}
+
+/** Send on Enter; Shift+Enter keeps its usual new line. */
+function submitOnEnter(event: KeyboardEvent<HTMLTextAreaElement>): void {
+  if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+    event.preventDefault();
+    event.currentTarget.form?.requestSubmit();
+  }
 }
 
 export default function ChatPage() {
@@ -228,6 +345,23 @@ export default function ChatPage() {
     setSelected(null);
     setError(null);
   }
+
+  /** Delete the open conversation after the user confirms, then show an empty chat. */
+  async function removeActiveConversation(): Promise<void> {
+    if (!activeId || !window.confirm("Delete this chat? This cannot be undone.")) {
+      return;
+    }
+    try {
+      await deleteConversation(base, collectionId, activeId);
+      startNewChat();
+      await refreshList();
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "The chat could not be deleted.");
+    }
+  }
+
+  const activeTitle =
+    conversations.find((conversation) => conversation.id === activeId)?.title ?? "Conversation";
 
   /** Send the draft question and stream the answer into a placeholder message. */
   async function handleSend(event: FormEvent<HTMLFormElement>): Promise<void> {
@@ -294,27 +428,42 @@ export default function ChatPage() {
 
   if (!collectionId) {
     return (
-      <main>
-        <h1>Chat</h1>
-        <p>
-          Open a collection from the <a href="/">collection page</a> to start a chat.
-        </p>
-      </main>
+      <div className="home">
+        <div className="panel empty-panel">
+          <h1>Choose a collection</h1>
+          <p className="lead">
+            Open a collection from the <a href="/">collections page</a> to start a chat.
+          </p>
+        </div>
+      </div>
     );
   }
 
   return (
-    <main className={selected ? "chat-layout with-source" : "chat-layout"}>
+    <div className={selected ? "chat-shell with-source" : "chat-shell"}>
       <nav className="chat-sidebar" aria-label="Conversations">
-        <a href="/">Back to upload</a>
-        <button type="button" onClick={startNewChat} disabled={busy}>
+        <a className="brand" href="/">
+          Evidence desk
+        </a>
+        <a className="back-link" href="/">
+          All collections
+        </a>
+        <button
+          type="button"
+          className="button-primary new-chat"
+          onClick={startNewChat}
+          disabled={busy}
+        >
           New chat
         </button>
-        <ul>
+        <h2 className="sidebar-heading">Conversations</h2>
+        <ul className="conversation-list">
+          {conversations.length === 0 ? <li className="empty">No conversations yet.</li> : null}
           {conversations.map((conversation) => (
             <li key={conversation.id}>
               <button
                 type="button"
+                title={conversation.title}
                 aria-current={conversation.id === activeId ? "true" : undefined}
                 onClick={() => openConversation(conversation.id)}
                 disabled={busy}
@@ -327,15 +476,48 @@ export default function ChatPage() {
         <DocumentsPanel base={base} collectionId={collectionId} />
       </nav>
 
-      <section className="chat-main">
-        <h1>Ask the collection</h1>
+      <main className="chat-main">
+        {activeId && messages.length > 0 ? (
+          <div className="chat-toolbar">
+            <h1 className="chat-title" title={activeTitle}>
+              {activeTitle}
+            </h1>
+            <button
+              type="button"
+              className="button-secondary"
+              onClick={() => downloadConversation(activeTitle, messages)}
+              disabled={busy}
+            >
+              Download
+            </button>
+            <button
+              type="button"
+              className="button-danger"
+              onClick={() => void removeActiveConversation()}
+              disabled={busy}
+            >
+              Delete
+            </button>
+          </div>
+        ) : null}
         <div className="messages" aria-live="polite">
+          {messages.length === 0 ? (
+            <div className="chat-empty">
+              <h1>Ask the collection</h1>
+              <p className="lead">
+                Answers cite their sources. Select a highlighted number to read the passage and
+                open the page it came from.
+              </p>
+            </div>
+          ) : null}
           {messages.map((message) => (
             <article key={message.id} className={`message ${message.role}`}>
-              <strong>{message.role === "user" ? "You" : "Answer"}</strong>
-              {message.id === PENDING_ASSISTANT && !message.content && progress ? (
+              <h2 className="visually-hidden">
+                {message.role === "user" ? "You asked" : "Answer"}
+              </h2>
+              {message.id === PENDING_ASSISTANT && !message.content ? (
                 <p className="progress" role="status">
-                  {progress}…
+                  {progress ?? "Reading the documents"}…
                 </p>
               ) : message.role === "assistant" ? (
                 <AnswerText message={message} onSelect={setSelected} />
@@ -346,25 +528,34 @@ export default function ChatPage() {
           ))}
         </div>
 
-        {error ? <p role="alert">{error}</p> : null}
-
-        <form onSubmit={handleSend} className="chat-form">
-          <textarea
-            aria-label="Question"
-            maxLength={2000}
-            value={draft}
-            onChange={(event) => setDraft(event.target.value)}
-            placeholder="Ask a question about these documents"
-          />
-          <button type="submit" disabled={busy || !draft.trim()}>
-            {busy ? "Answering..." : "Ask"}
-          </button>
-        </form>
-      </section>
+        <div className="composer">
+          {error ? <p role="alert">{error}</p> : null}
+          <form onSubmit={handleSend} className="chat-form">
+            <textarea
+              aria-label="Question"
+              maxLength={2000}
+              rows={2}
+              value={draft}
+              onChange={(event) => setDraft(event.target.value)}
+              onKeyDown={submitOnEnter}
+              placeholder="Ask a question about these documents"
+            />
+            <button type="submit" className="button-primary" disabled={busy || !draft.trim()}>
+              {busy ? "Answering…" : "Ask"}
+            </button>
+          </form>
+          <p className="composer-hint">Enter to send, Shift+Enter for a new line.</p>
+        </div>
+      </main>
 
       {selected ? (
-        <SourcePanel citation={selected} base={base} collectionId={collectionId} />
+        <SourcePanel
+          citation={selected}
+          base={base}
+          collectionId={collectionId}
+          onClose={() => setSelected(null)}
+        />
       ) : null}
-    </main>
+    </div>
   );
 }

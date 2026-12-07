@@ -6,8 +6,10 @@ from typing import Any
 import pytest
 
 from app.config.settings import get_settings
+from app.exception_handling.exceptions import PlanError
 from app.rag.routing import planner
-from app.schema.models import PlanStep, QueryPlan, StepInput
+from app.schema.models import DocumentSummary, PlanStep, QueryPlan, StepInput
+from app.utils import step_text
 
 
 def step(step_id: int, question: str = "Q?", **fields: Any) -> PlanStep:
@@ -56,14 +58,6 @@ def test_too_many_steps_are_rejected() -> None:
     assert planner.plan_problems(plan, table_count=0, max_steps=4)
 
 
-def test_input_names_that_hide_sandbox_names_are_rejected() -> None:
-    """An input may not be called df, pd, or np, or start with an underscore."""
-    plan = QueryPlan(
-        steps=[step(1), step(2, "Rows for {df}?", inputs=[StepInput(name="df", step=1)])]
-    )
-    assert planner.plan_problems(plan, table_count=0, max_steps=4)
-
-
 def test_ids_must_run_in_order() -> None:
     """Step IDs must be 1, 2, 3 in plan order."""
     plan = QueryPlan(steps=[step(2), step(1)])
@@ -102,7 +96,7 @@ def test_plan_question_returns_a_checked_plan(monkeypatch: pytest.MonkeyPatch) -
     assert "records.json" in llm.prompt
     assert "Documents steps only look up text" in llm.prompt
     assert "{segment}" in llm.prompt
-    assert llm.kwargs["response_format"]["json_schema"]["name"] == "QueryPlan"
+    assert llm.kwargs["generation_config"]["response_schema"] is QueryPlan
     assert levels == [get_settings().plan_thinking_level]
 
 
@@ -110,7 +104,7 @@ def test_plan_question_raises_on_a_bad_plan(monkeypatch: pytest.MonkeyPatch) -> 
     """A plan that fails the checks raises PlanError, so the caller falls back."""
     bad = QueryPlan(steps=[step(1, depends_on=[2])])
     monkeypatch.setattr(planner, "build_plan_llm", lambda settings, level, model="": PlanLLM(bad))
-    with pytest.raises(planner.PlanError):
+    with pytest.raises(PlanError):
         planner.plan_question(get_settings(), "Q?", [], [])
 
 
@@ -139,7 +133,7 @@ def test_plan_that_is_not_plan_json_raises(monkeypatch: pytest.MonkeyPatch) -> N
     monkeypatch.setattr(
         planner, "build_plan_llm", lambda settings, level, model="": PlanLLM("not json")
     )
-    with pytest.raises(planner.PlanError):
+    with pytest.raises(PlanError):
         planner.plan_question(get_settings(), "Q?", [], [])
 
 
@@ -154,7 +148,7 @@ def test_plan_that_is_not_plan_json_raises(monkeypatch: pytest.MonkeyPatch) -> N
 )
 def test_table_number_phrases_are_removed(question: str, expected: str) -> None:
     """The SQL writer sees its table as t, so 'in table 2' would make it answer NOT_FOUND."""
-    assert planner.strip_table_numbers(question) == expected
+    assert step_text.strip_table_numbers(question) == expected
 
 
 def test_only_table_steps_lose_table_numbers() -> None:
@@ -174,7 +168,7 @@ def test_only_table_steps_lose_table_numbers() -> None:
 
 def test_prompts_send_data_quality_questions_to_the_table() -> None:
     """Rewriter, planner, and SQL writer all treat 'problems in the data' as a table check."""
-    from app.rag.routing.rewriter import REWRITE_PROMPT
+    from app.rag.prompts.prompts import REWRITE_PROMPT
     from app.rag.structured.sql_query import NOT_FOUND_MARKER, SQL_PROMPT
 
     assert "problems in the data" in REWRITE_PROMPT
@@ -182,3 +176,20 @@ def test_prompts_send_data_quality_questions_to_the_table() -> None:
     assert "Never write a table number" in planner.PLAN_PROMPT
     rule = f"quality of the data is always answerable from the table, never {NOT_FOUND_MARKER}"
     assert rule in SQL_PROMPT
+
+
+def test_table_files_are_not_listed_as_documents() -> None:
+    """A table file has no chunks, so the planner sees it only among the tables."""
+    documents = [
+        DocumentSummary(document_id="1", filename="annual_statements.csv"),
+        DocumentSummary(document_id="2", filename="Sales.XLSX"),
+        DocumentSummary(document_id="3", filename="policy.pdf"),
+    ]
+    assert planner._document_lines(documents) == "- policy.pdf"
+    assert planner._document_lines(documents[:2]) == "(none)"
+
+
+def test_plan_prompt_says_a_table_file_is_never_a_document() -> None:
+    """A table file is a table step, never a document; no table overview recipe is given."""
+    assert "never a document" in planner.PLAN_PROMPT
+    assert "row count" not in planner.PLAN_PROMPT

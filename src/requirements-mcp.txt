@@ -1,0 +1,5 @@
+# Local MCP server (app/mcp): an HTTP client of the API, so it needs no database or model stack.
+# The official SDK's FastMCP; fastmcp 4.x conflicts with fastapi 0.115.6, mcp 1.27.2 does not.
+mcp==1.27.2
+httpx==0.28.1
+pydantic-settings==2.14.0

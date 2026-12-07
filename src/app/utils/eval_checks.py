@@ -120,10 +120,8 @@ def check_answer(
     else:
         passed = found == 1.0 and not not_found
     return {
-        "route_correct": route_correct(sample["expected_route"], route),
-        "values_found": found,
-        "says_not_found": not_found,
-        "passed": passed,
+        "route_correct": route_correct(sample["expected_route"], route), "values_found": found,
+        "says_not_found": not_found, "passed": passed,
     }
 
 
@@ -146,8 +144,7 @@ def _group_summary(rows: list[dict[str, Any]]) -> dict[str, Any]:
     """Summarize one group of checked rows."""
     seconds = [row["seconds"] for row in rows if row.get("seconds") is not None]
     return {
-        "count": len(rows),
-        "pass_rate": share([row["checks"]["passed"] for row in rows]),
+        "count": len(rows), "pass_rate": share([row["checks"]["passed"] for row in rows]),
         "route_accuracy": share([row["checks"]["route_correct"] for row in rows]),
         "errors": sum(1 for row in rows if row.get("error")),
         "mean_seconds": round(sum(seconds) / len(seconds), 2) if seconds else None,

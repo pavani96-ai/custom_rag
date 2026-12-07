@@ -20,10 +20,8 @@ def get_graph_store(settings: Settings) -> Neo4jPropertyGraphStore:
     with _lock:
         if key not in _stores:
             _stores[key] = Neo4jPropertyGraphStore(
-                username=settings.neo4j_user,
-                password=settings.neo4j_password.get_secret_value(),
-                url=settings.neo4j_uri,
-                refresh_schema=False,
+                username=settings.neo4j_user, password=settings.neo4j_password.get_secret_value(),
+                url=settings.neo4j_uri, refresh_schema=False,
             )
         return _stores[key]
 

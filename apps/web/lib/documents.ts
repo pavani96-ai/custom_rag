@@ -1,6 +1,7 @@
 /** Pure helpers for the documents panel, so they can be tested without a browser. */
 
 import type { DocumentView } from "./api";
+import type { IngestResult, UploadResult } from "./upload-state";
 
 /** A document can be indexed again unless it is already queued or running. */
 export function canReingest(document: DocumentView): boolean {
@@ -18,4 +19,55 @@ export function statusLabel(document: DocumentView): string {
     return `failed: ${document.error_message}`;
   }
   return document.status;
+}
+
+/** The two API calls that add files to a collection, passed in so tests can stub them. */
+export interface AddFilesApi {
+  uploadFiles: (base: string, collectionId: string, files: File[]) => Promise<UploadResult[]>;
+  ingestUpload: (
+    base: string,
+    collectionId: string,
+    uploadId: string,
+    filename: string,
+  ) => Promise<IngestResult>;
+}
+
+/** Queue one stored upload for indexing and return a problem message, or null when queued. */
+async function queueOne(
+  api: AddFilesApi,
+  base: string,
+  collectionId: string,
+  result: UploadResult,
+): Promise<string | null> {
+  if (result.status !== "stored" || !result.upload_id) {
+    return `${result.filename}: ${result.error ?? "upload failed."}`;
+  }
+  try {
+    const queued = await api.ingestUpload(base, collectionId, result.upload_id, result.filename);
+    return queued.status === "duplicate" ? `${result.filename}: already in this collection.` : null;
+  } catch (caught) {
+    const reason = caught instanceof Error ? caught.message : "indexing could not start.";
+    return `${result.filename}: ${reason}`;
+  }
+}
+
+/**
+ * Upload files into an existing collection and queue each stored one for indexing.
+ * Returns one message per file that was not queued; an empty list means every file was queued.
+ */
+export async function addFilesToCollection(
+  api: AddFilesApi,
+  base: string,
+  collectionId: string,
+  files: File[],
+): Promise<string[]> {
+  const results = await api.uploadFiles(base, collectionId, files);
+  const problems: string[] = [];
+  for (const result of results) {
+    const problem = await queueOne(api, base, collectionId, result);
+    if (problem) {
+      problems.push(problem);
+    }
+  }
+  return problems;
 }

@@ -7,7 +7,12 @@ import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 
 import { listDocuments, reingestDocument, type DocumentView } from "../lib/api";
-import { anyInProgress, canReingest, statusLabel } from "../lib/documents";
+import {
+  addFilesToCollection,
+  anyInProgress,
+  canReingest,
+  statusLabel,
+} from "../lib/documents";
 
 const realFetch = globalThis.fetch;
 
@@ -61,4 +66,30 @@ test("the panel keeps refreshing while a document is in progress", () => {
 test("a failed document's label carries its error", () => {
   assert.equal(statusLabel(document("failed", "No text")), "failed: No text");
   assert.equal(statusLabel(document("ready")), "ready");
+});
+
+test("addFilesToCollection queues stored files and reports the rest", async () => {
+  const queuedIds: string[] = [];
+  const api = {
+    uploadFiles: async () => [
+      { filename: "new.pdf", status: "stored" as const, upload_id: "u1", error: null },
+      { filename: "same.pdf", status: "stored" as const, upload_id: "u2", error: null },
+      { filename: "bad.exe", status: "failed" as const, upload_id: null, error: "not supported" },
+    ],
+    ingestUpload: async (_base: string, _collection: string, uploadId: string, name: string) => {
+      queuedIds.push(uploadId);
+      return {
+        document_id: "d",
+        job_id: "j",
+        filename: name,
+        status: uploadId === "u2" ? ("duplicate" as const) : ("queued" as const),
+      };
+    },
+  };
+  const problems = await addFilesToCollection(api, "http://api", "c1", []);
+  assert.deepEqual(queuedIds, ["u1", "u2"]);
+  assert.deepEqual(problems, [
+    "same.pdf: already in this collection.",
+    "bad.exe: not supported",
+  ]);
 });

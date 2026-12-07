@@ -29,11 +29,7 @@ def bm25_body(
 
 
 def bm25_search(
-    client: OpenSearch,
-    query: str,
-    collection_id: str,
-    document_ids: list[str],
-    top_k: int,
+    client: OpenSearch, query: str, collection_id: str, document_ids: list[str], top_k: int,
     settings: Settings,
 ) -> list[NodeWithScore]:
     """Run the BM25 query on the chunk index and return the hits as nodes."""
@@ -46,8 +42,6 @@ def hit_to_node(hit: dict, text_field: str) -> NodeWithScore:
     """Convert one OpenSearch hit into a node. The hit ID is the chunk's node ID."""
     source = hit["_source"]
     node = TextNode(
-        id_=hit["_id"],
-        text=source.get(text_field, ""),
-        metadata=source.get("metadata", {}),
+        id_=hit["_id"], text=source.get(text_field, ""), metadata=source.get("metadata", {}),
     )
     return NodeWithScore(node=node, score=float(hit.get("_score") or 0.0))

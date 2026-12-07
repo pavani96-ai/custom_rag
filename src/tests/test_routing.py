@@ -1,19 +1,25 @@
-"""Tests for the decision-model router: query types, table numbers, decomposition, fallbacks.
+"""Tests for the decision-model router: route labels, table and document numbers, fallbacks.
 
 The TypeSafe client is a fake. No provider calls are made.
 """
 
-from types import SimpleNamespace
 from typing import Any
 
 import pytest
 from pydantic import SecretStr
+from typesafe_sdk import Choice, ChoiceAnswer, Usage
 
 from app.config.settings import get_settings
+from app.rag.prompts.prompts import ROUTE_CRITERIA
 from app.rag.providers import typesafe
 from app.rag.routing import classifier
 from app.rag.routing.classifier import classify_question, table_for
-from app.schema.models import DatasetSummary, DocumentSummary, RouteDecision
+from app.schema.models import (
+    DatasetSummary,
+    DocumentSummary,
+    RouteAnswers,
+    RouteDecision,
+)
 
 DATASETS = [
     DatasetSummary(
@@ -25,51 +31,44 @@ DATASETS = [
 ]
 
 
+def _choice(label: str, confidence: float = 0.9) -> ChoiceAnswer:
+    """Build a typed choice answer."""
+    return ChoiceAnswer(choice=label, confidence=confidence, probabilities={label: confidence})
+
+
 class FakeClient:
-    """Stands in for the TypeSafe client. Returns the configured answers."""
+    """Stands in for the TypeSafe client. Returns the configured answers as RouteAnswers."""
 
     def __init__(
-        self,
-        query_type: str | None = "hybrid",
-        dataset: str | None = None,
-        whole_document: float | None = 1.0,
-        error: Exception | None = None,
-        document: str | None = None,
-        multihop: float | None = None,
-        needs_table: float | None = None,
+        self, query_type: str = "hybrid", dataset: str | None = None,
+        error: Exception | None = None, document: str | None = None,
     ) -> None:
-        self.multihop = multihop
-        self.needs_table = needs_table
         self.query_type = query_type
         self.dataset = dataset
         self.document = document
-        self.whole_document = whole_document
         self.error = error
         self.calls: list[dict[str, Any]] = []
 
-    def system_one(self, state: str, questions: dict, model: str | None = None) -> Any:
-        """Record the request and return a response with the configured answers."""
-        self.calls.append({"state": state, "questions": questions, "model": model})
+    def system_one(
+        self, state: str, questions: dict[str, Choice], model: str | None = None,
+        response_model: type | None = None,
+    ) -> RouteAnswers:
+        """Record the request and return the typed answers."""
+        call = {"state": state, "questions": questions, "model": model}
+        self.calls.append({**call, "response_model": response_model})
         if self.error is not None:
             raise self.error
-        answers = {}
-        if self.query_type is not None:
-            answers["query_type"] = SimpleNamespace(
-                type="choice", choice=self.query_type, confidence=0.9
-            )
-        if self.dataset is not None:
-            answers["dataset"] = SimpleNamespace(type="choice", choice=self.dataset, confidence=0.8)
-        if self.document is not None:
-            answers["document"] = SimpleNamespace(
-                type="choice", choice=self.document, confidence=0.8
-            )
-        if self.whole_document is not None:
-            answers["whole_document"] = SimpleNamespace(type="noul", noul=self.whole_document)
-        if self.multihop is not None:
-            answers["multihop"] = SimpleNamespace(type="noul", noul=self.multihop)
-        if self.needs_table is not None:
-            answers["needs_table"] = SimpleNamespace(type="noul", noul=self.needs_table)
-        return SimpleNamespace(model=model, answers=answers)
+        return RouteAnswers(
+            model=model or "m", usage=Usage(input_tokens=10, output_tokens=1),
+            query_type=_choice(self.query_type),
+            dataset=_choice(self.dataset, 0.8) if self.dataset is not None else None,
+            document=_choice(self.document, 0.8) if self.document is not None else None,
+        )
+
+
+def criteria(client: FakeClient, name: str = "query_type") -> dict:
+    """Return the criteria of one question the client was sent."""
+    return dict(client.calls[0]["questions"][name].criteria)
 
 
 def capture_warnings(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, dict]]:
@@ -104,9 +103,7 @@ def test_multistep_route_passes_through() -> None:
 
 
 @pytest.mark.parametrize("removed", ["graph", "mixed"])
-def test_removed_routes_fall_back_to_hybrid(
-    monkeypatch: pytest.MonkeyPatch, removed: str
-) -> None:
+def test_removed_routes_fall_back_to_hybrid(monkeypatch: pytest.MonkeyPatch, removed: str) -> None:
     """graph and mixed are no longer routes, so either choice falls back to hybrid and is logged."""
     events = capture_warnings(monkeypatch)
     decision = classify_question(FakeClient(query_type=removed), "m", "Q?", DATASETS)
@@ -139,43 +136,17 @@ def test_sql_without_table_answer_falls_back(monkeypatch: pytest.MonkeyPatch) ->
 
 
 def test_unknown_query_type_falls_back_and_logs(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A label outside the four routes falls back to hybrid, and the log names the label."""
+    """A label outside the offered routes falls back to hybrid, and the log names the label."""
     events = capture_warnings(monkeypatch)
     decision = classify_question(FakeClient(query_type="multiquery"), "m", "Q?", DATASETS)
     assert decision.route == "hybrid"
     assert events == [("router_route_unknown", {"choice": "multiquery"})]
 
 
-def test_response_without_type_answer_falls_back_and_logs(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A response with no query type answer falls back to hybrid, and the log says so."""
-    events = capture_warnings(monkeypatch)
-    decision = classify_question(FakeClient(query_type=None), "m", "Q?", DATASETS)
-    assert decision.route == "hybrid"
-    assert events == [("router_output_invalid", {"output_type": "SimpleNamespace"})]
-
-
 def test_model_error_falls_back_to_hybrid() -> None:
     """A failing model call falls back to hybrid search instead of failing the turn."""
     decision = classify_question(FakeClient(error=RuntimeError("down")), "m", "Q?", DATASETS)
     assert decision.route == "hybrid"
-
-
-def test_request_sends_only_the_question_and_fixed_labels() -> None:
-    """The model gets the question text and fixed labels. It never gets a query to write."""
-    client = FakeClient(query_type="hybrid")
-    classify_question(client, "jev-latest", "What is ReLU?", DATASETS)
-    call = client.calls[0]
-    assert call["state"] == "What is ReLU?"
-    assert call["model"] == "jev-latest"
-    assert set(call["questions"]["query_type"]["criteria"]) == {
-        "hybrid",
-        "sql",
-        "summary",
-        "multistep",
-    }
-    assert set(call["questions"]["dataset"]["criteria"]) == {"1", "2"}
-    assert call["questions"]["whole_document"]["type"] == "noul"
-    assert "needs_decomposition" not in call["questions"]
 
 
 def test_decision_model_needs_a_key() -> None:
@@ -195,12 +166,7 @@ def test_decision_model_client_is_built_with_a_key() -> None:
 def test_route_decision_has_no_query_text() -> None:
     """The decision carries labels, a table number, and a reason, and no query text."""
     assert set(RouteDecision.model_fields) == {
-        "route",
-        "dataset_number",
-        "document_number",
-        "confidence",
-        "reason",
-        "multihop",
+        "route", "dataset_number", "document_number", "confidence", "reason", "multihop",
     }
 
 
@@ -228,37 +194,11 @@ def test_summary_route_without_a_document_has_no_number() -> None:
     assert decision.document_number is None
 
 
-@pytest.mark.parametrize("score", [0.2, None])
-def test_summary_without_whole_document_intent_becomes_hybrid(
-    monkeypatch: pytest.MonkeyPatch, score: float | None
-) -> None:
-    """A fact question about a named document is searched, not summarized, and the log says so."""
-    events: list[tuple[str, dict]] = []
-    monkeypatch.setattr(
-        classifier.logger, "info", lambda event, **details: events.append((event, details))
-    )
-    client = FakeClient(query_type="summary", document="1", whole_document=score)
-    question = "What examples does the guide give for IBAN data?"
-    decision = classify_question(client, "jev-latest", question, [], DOCUMENTS)
-    assert decision.route == "hybrid"
-    assert decision.document_number is None
-    assert ("router_summary_downgraded", {"whole_document": score}) in events
-
-
-def test_summary_with_whole_document_intent_stays_summary() -> None:
-    """A score of 0.5 or more keeps the summary route and its document."""
-    client = FakeClient(query_type="summary", document="1", whole_document=0.5)
-    decision = classify_question(client, "jev-latest", "Give me an overview of a", [], DOCUMENTS)
-    assert decision.route == "summary"
-    assert decision.document_number == 1
-
-
 def test_document_only_collection_is_routed_without_sql() -> None:
     """A collection with documents but no tables is routed, and sql is not offered."""
     client = FakeClient(query_type="summary", document="1")
     classify_question(client, "jev-latest", "Summarize a", [], DOCUMENTS)
-    criteria = client.calls[0]["questions"]["query_type"]["criteria"]
-    assert set(criteria) == {"hybrid", "summary", "multistep"}
+    assert set(criteria(client)) == {"hybrid", "multihop", "summary"}
 
 
 def test_empty_collection_skips_the_decision_model() -> None:
@@ -269,71 +209,117 @@ def test_empty_collection_skips_the_decision_model() -> None:
     assert client.calls == []
 
 
-def test_table_routes_name_the_tables_and_their_columns() -> None:
-    """The route question lists each table's file and columns, never its internal name."""
-    client = FakeClient(query_type="sql", dataset="1")
-    classify_question(client, "jev-latest", "Revenue in Q3?", DATASETS)
-    criteria = client.calls[0]["questions"]["query_type"]["criteria"]
-    for route in ("sql", "multistep"):
-        assert "sales.xlsx (item, revenue)" in criteria[route]
-        assert "records.json (id, age)" in criteria[route]
-    assert "Tables here" not in criteria["hybrid"]
-    assert "d_aaa" not in str(criteria)
-
-
-def test_percent_change_and_share_belong_to_one_table_query() -> None:
-    """A percent change or share one query can compute is sql, not several multistep results."""
-    client = FakeClient(query_type="sql", dataset="1")
-    classify_question(client, "jev-latest", "Change from May to June?", DATASETS)
-    criteria = client.calls[0]["questions"]["query_type"]["criteria"]
-    assert "percent change, ratio, or share" in criteria["sql"]
-    assert "several calculations" not in criteria["multistep"]
-
-
-def test_table_columns_are_cut_to_the_limit() -> None:
-    """A table with very many columns does not flood the route criteria."""
-    wide = DatasetSummary(
-        table_name="d_ccc",
-        sheet_name="S",
-        filename="wide.csv",
-        columns=[f"c{n}" for n in range(500)],
-    )
-    client = FakeClient(query_type="hybrid")
-    classify_question(client, "jev-latest", "Q?", [wide])
-    sql = client.calls[0]["questions"]["query_type"]["criteria"]["sql"]
-    assert len(sql) < len(classifier.ROUTE_CRITERIA["sql"]) + classifier.MAX_TABLE_COLUMN_CHARS + 40
-
-
 def test_document_only_collection_lists_no_tables() -> None:
     """Without tables, no criteria mention tables."""
     client = FakeClient(query_type="hybrid")
     classify_question(client, "jev-latest", "What is ReLU?", [], DOCUMENTS)
-    criteria = client.calls[0]["questions"]["query_type"]["criteria"]
-    assert "Tables here" not in str(criteria)
+    assert "Tables" not in str(criteria(client))
 
 
-def test_multistep_without_a_table_becomes_hybrid_with_multihop() -> None:
-    """A document-only multistep question uses hybrid search with the graph turned up."""
-    client = FakeClient(query_type="multistep", multihop=0.9, needs_table=0.1)
-    decision = classify_question(client, "m", "Who found it and where were they later?", DATASETS)
+@pytest.mark.parametrize("filename", ["sales.csv", "Book.XLSX", "rows.json"])
+def test_a_table_file_is_never_offered_for_summary(filename: str) -> None:
+    """Owner (2026-12-07): tables are never summarized; with only table files, no summary."""
+    documents = [DocumentSummary(document_id="doc-t", filename=filename)]
+    client = FakeClient(query_type="sql", dataset="1")
+    classify_question(client, "jev-latest", f"Summarize {filename}", DATASETS, documents)
+    assert "summary" not in criteria(client)
+    assert "document" not in client.calls[0]["questions"]
+
+
+def test_document_choice_skips_table_files_and_keeps_numbers() -> None:
+    """Text documents keep their list numbers; a table file between them is left out."""
+    documents = [
+        DocumentSummary(document_id="a", filename="paper.pdf"),
+        DocumentSummary(document_id="t", filename="sales.csv"),
+        DocumentSummary(document_id="b", filename="notes.txt"),
+    ]
+    client = FakeClient(query_type="summary", document="3")
+    decision = classify_question(client, "jev-latest", "Summarize notes.txt", [], documents)
+    offered = criteria(client, "document")
+    assert set(offered) == {"1", "3"}
+    assert (decision.route, decision.document_number) == ("summary", 3)
+
+
+def test_broad_choice_is_kept_when_enabled() -> None:
+    """A broad choice stays broad (no table or document number) when the route is offered."""
+    decision = classify_question(
+        FakeClient(query_type="broad"), "m", "Main themes?", DATASETS, DOCUMENTS, broad=True
+    )
+    assert decision.route == "broad"
+    assert decision.dataset_number is None and decision.document_number is None
+
+
+def test_broad_choice_falls_back_when_not_offered(monkeypatch: pytest.MonkeyPatch) -> None:
+    """With the route off, a broad answer is unknown and the question uses hybrid search."""
+    events = capture_warnings(monkeypatch)
+    decision = classify_question(FakeClient(query_type="broad"), "m", "Q?", DATASETS, DOCUMENTS)
+    assert decision.route == "hybrid"
+    assert events == [("router_route_unknown", {"choice": "broad"})]
+
+
+def test_validation_error_falls_back_to_hybrid() -> None:
+    """A response that does not match RouteAnswers raises in the SDK; routing uses hybrid."""
+    error = ValueError("answers.query_type: field required")
+    assert classify_question(FakeClient(error=error), "m", "Q?", DATASETS).route == "hybrid"
+
+
+def test_request_sends_typed_choices_and_the_response_model() -> None:
+    """One route choice plus the table choice, as Choice objects, parsed into RouteAnswers."""
+    client = FakeClient(query_type="hybrid")
+    classify_question(client, "jev-latest", "What is ReLU?", DATASETS)
+    call = client.calls[0]
+    assert call["state"] == "What is ReLU?"
+    assert call["model"] == "jev-latest"
+    assert call["response_model"] is RouteAnswers
+    assert set(call["questions"]) == {"query_type", "dataset"}
+    assert all(isinstance(q, Choice) for q in call["questions"].values())
+    assert set(criteria(client)) == {"hybrid", "multihop", "sql", "multistep"}  # no text docs
+    assert set(criteria(client, "dataset")) == {"1", "2"}
+
+
+def test_multihop_label_is_hybrid_with_the_graph_turned_up() -> None:
+    """Facts linked across documents, no table: hybrid search with the multihop flag."""
+    decision = classify_question(FakeClient(query_type="multihop"), "m", "Who and where?", DATASETS)
     assert (decision.route, decision.multihop) == ("hybrid", True)
 
 
-def test_multistep_that_needs_a_table_keeps_the_planner() -> None:
-    """A question that needs a table stays multistep (planner and executor)."""
-    client = FakeClient(query_type="multistep", multihop=0.9, needs_table=0.9)
-    decision = classify_question(client, "m", "Top revenue and the plot?", DATASETS)
-    assert (decision.route, decision.multihop) == ("multistep", True)
+@pytest.mark.parametrize("label", ["hybrid", "multistep"])
+def test_other_labels_leave_the_graph_flag_off(label: str) -> None:
+    """Only the multihop label sets the flag."""
+    assert classify_question(FakeClient(query_type=label), "m", "Q?", DATASETS).multihop is False
 
 
-def test_missing_multihop_answers_keep_the_route_and_leave_the_graph_off() -> None:
-    """With no multihop or table answer, nothing changes."""
-    decision = classify_question(FakeClient(query_type="multistep"), "m", "A and B?", DATASETS)
-    assert (decision.route, decision.multihop) == ("multistep", False)
+def test_route_criteria_name_table_files_without_columns() -> None:
+    """The route choice names table files only; the columns are in the table choice."""
+    client = FakeClient(query_type="sql", dataset="1")
+    classify_question(client, "jev-latest", "Revenue in Q3?", DATASETS)
+    routes = criteria(client)
+    for label in ("sql", "multistep"):
+        assert "Tables: sales.xlsx, records.json" in routes[label]
+        assert "revenue" not in routes[label]
+    assert "Tables" not in routes["hybrid"]
+    assert "item, revenue" in criteria(client, "dataset")["1"]
+    assert "d_aaa" not in str(routes) + str(criteria(client, "dataset"))
 
 
-def test_hybrid_multihop_question_is_flagged() -> None:
-    """A hybrid question that links facts across the text carries the multihop flag."""
-    client = FakeClient(query_type="hybrid", multihop=0.8)
-    assert classify_question(client, "m", "Link A to B?", DATASETS).multihop is True
-    assert classify_question(FakeClient(multihop=0.2), "m", "Why?", DATASETS).multihop is False
+def test_table_columns_are_cut_to_the_limit() -> None:
+    """A table with very many columns does not flood the table choice."""
+    columns = [f"c{n}" for n in range(500)]
+    wide = DatasetSummary(table_name="d_ccc", sheet_name="S", filename="wide.csv", columns=columns)
+    client = FakeClient(query_type="hybrid")
+    classify_question(client, "jev-latest", "Q?", [wide])
+    assert len(criteria(client, "dataset")["1"]) < classifier.MAX_TABLE_COLUMN_CHARS + 60
+
+
+def test_summary_criteria_exclude_table_files() -> None:
+    """The router is told a table file is never summarized."""
+    assert "never a table file" in ROUTE_CRITERIA["summary"]
+
+
+def test_broad_route_is_offered_only_when_enabled() -> None:
+    """The broad route is a choice only when the caller turns it on (GRAPH_BROAD_ROUTE)."""
+    off, on = FakeClient(), FakeClient()
+    classify_question(off, "m", "Q?", DATASETS, DOCUMENTS)
+    classify_question(on, "m", "Q?", DATASETS, DOCUMENTS, broad=True)
+    assert "broad" not in criteria(off)
+    assert "themes" in criteria(on)["broad"]

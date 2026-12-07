@@ -19,10 +19,7 @@ def insert_collection(conn: psycopg.Connection, workspace_id: UUID, body: Collec
             RETURNING id, workspace_id, title
             """,
             (
-                workspace_id,
-                body.title,
-                body.description,
-                body.instructions,
+                workspace_id, body.title, body.description, body.instructions,
                 Jsonb(body.response_preferences.model_dump()),
             ),
         )
@@ -44,13 +41,6 @@ def list_collections(conn: psycopg.Connection, workspace_id: UUID) -> list[dict]
         )
         rows = cur.fetchall()
     return [{"id": row[0], "workspace_id": row[1], "title": row[2]} for row in rows]
-
-
-def collection_exists(conn: psycopg.Connection, collection_id: UUID) -> bool:
-    """Return True when a collection with this id exists."""
-    with conn.cursor() as cur:
-        cur.execute("SELECT 1 FROM collections WHERE id = %s", (collection_id,))
-        return cur.fetchone() is not None
 
 
 def collection_membership(
@@ -82,14 +72,6 @@ def workspace_role(conn: psycopg.Connection, workspace_id: UUID, user_id: UUID) 
         )
         row = cur.fetchone()
     return str(row[0]) if row else None
-
-
-def collection_workspace(conn: psycopg.Connection, collection_id: UUID) -> str:
-    """Return the workspace that owns the collection."""
-    with conn.cursor() as cur:
-        cur.execute("SELECT workspace_id FROM collections WHERE id = %s", (collection_id,))
-        row = cur.fetchone()
-    return str(row[0])
 
 
 def ready_documents(conn: psycopg.Connection, collection_id: UUID) -> list[DocumentSummary]:

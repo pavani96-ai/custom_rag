@@ -7,9 +7,12 @@ import re
 from dataclasses import dataclass
 from datetime import date, datetime, time
 from decimal import Decimal, InvalidOperation
+from pathlib import PurePosixPath
 from typing import Any
 
 import pandas as pd
+
+from app.exception_handling.exceptions import DatasetLimitError
 
 TABULAR_SUFFIXES = frozenset({".csv", ".xlsx", ".xls", ".json"})
 KIND_NUMERIC = "numeric"
@@ -22,10 +25,10 @@ MAX_NAME_LENGTH = 50
 # and the model filters on an exact value (Store Manager) instead of a pattern.
 MAX_LISTED_VALUES = 12
 THOUSANDS_PATTERN = re.compile(r"^-?\d{1,3}(,\d{3})+(\.\d+)?$")
-
-
-class DatasetLimitError(ValueError):
-    """Raised when an upload exceeds the row or column limit. The document then fails."""
+# Cells read as missing only in number and date columns. Files are read with every cell as
+# written (pandas' default missing values are off), so a text value such as the ticker "NA"
+# stays a value.
+MISSING_MARKERS = frozenset({"NA", "N/A", "n/a", "NaN", "nan", "null", "NULL", "None", "#N/A"})
 
 
 @dataclass(frozen=True)
@@ -52,6 +55,11 @@ class Sheet:
     warnings: list[str]
 
 
+def is_table_file(name: str) -> bool:
+    """Return True for a table file name or storage key (CSV, XLSX, XLS, JSON)."""
+    return is_tabular_suffix(PurePosixPath(name).suffix)
+
+
 def is_tabular_suffix(suffix: str) -> bool:
     """Return True when the file suffix holds tabular data."""
     return suffix.lower() in TABULAR_SUFFIXES
@@ -66,9 +74,10 @@ def parse_tabular(data: bytes, suffix: str, max_rows: int, max_columns: int) -> 
 def _read_frames(data: bytes, suffix: str) -> dict[str, pd.DataFrame]:
     """Return the text frames of a file keyed by sheet name. Every cell is text or None."""
     if suffix == ".csv":
-        return {"data": _text_frame(pd.read_csv(io.BytesIO(data), dtype=str))}
+        frame = pd.read_csv(io.BytesIO(data), dtype=str, keep_default_na=False)
+        return {"data": _text_frame(frame)}
     if suffix in {".xlsx", ".xls"}:
-        sheets = pd.read_excel(io.BytesIO(data), sheet_name=None, dtype=str)
+        sheets = pd.read_excel(io.BytesIO(data), sheet_name=None, dtype=str, keep_default_na=False)
         return {name: _text_frame(frame) for name, frame in sheets.items()}
     return {"data": _text_frame(_json_frame(data))}
 
@@ -127,12 +136,12 @@ def typed_column(
 ) -> tuple[ColumnSpec, list[Any]]:
     """Choose the column type from its non-blank cells and convert every cell to that type."""
     name = _safe_name(label, used_names)
-    present = [cell for cell in cells if cell is not None]
+    present = [cell for cell in cells if not _is_missing(cell)]
     if present and all(_as_decimal(cell) is not None for cell in present):
-        converted = [None if c is None else _as_decimal(c) for c in cells]
+        converted = [None if _is_missing(c) else _as_decimal(c) for c in cells]
         kind = KIND_NUMERIC
     elif present and all(_as_date(cell) is not None for cell in present):
-        converted = [None if c is None else _as_date(c) for c in cells]
+        converted = [None if _is_missing(c) else _as_date(c) for c in cells]
         kind = KIND_DATE
     else:
         converted = cells
@@ -140,6 +149,11 @@ def typed_column(
     nulls = sum(1 for value in converted if value is None)
     values = listed_values(converted) if kind == KIND_TEXT else ()
     return ColumnSpec(name, label, kind, nulls, values), converted
+
+
+def _is_missing(cell: Any) -> bool:
+    """Return True for a blank cell or a missing marker such as 'N/A' (number and date columns)."""
+    return cell is None or cell in MISSING_MARKERS
 
 
 def listed_values(cells: list[Any]) -> tuple[str, ...]:

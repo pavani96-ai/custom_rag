@@ -76,8 +76,10 @@ def test_summary_model_uses_the_summary_level(monkeypatch: pytest.MonkeyPatch) -
 
     monkeypatch.setattr(summary, "build_llm", build)
     settings = Settings(summary_thinking_level="medium", SUMMARY_ANSWER_TIMEOUT_MS=90_000)
-    summary.answer_from_tree(settings, "q", ["text"])
-    assert calls == [{"thinking_level": "medium", "timeout_ms": 90_000}]
+    summary.answer_summary(settings, "q", ["text"])
+    assert calls == [
+        {"model": settings.gemini_model, "thinking_level": "medium", "timeout_ms": 90_000}
+    ]
 
 
 def test_rewrite_model_uses_the_rewrite_level(monkeypatch: pytest.MonkeyPatch) -> None:

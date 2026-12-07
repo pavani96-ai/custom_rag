@@ -17,9 +17,9 @@ import psycopg
 import pytest
 
 from app.config.settings import Settings
+from app.db.dataset_access import collection_role
 from app.observability.llm_usage import current_stage
 from app.rag.structured import query, sql_query, table_schema
-from app.rag.structured.access import collection_role
 from app.rag.structured.table_schema import TableRef, TableSet
 
 COLLECTION = UUID("12345678-1234-5678-1234-567812345678")
@@ -37,8 +37,10 @@ class ScriptedLLM:
     def complete(self, prompt: str) -> SimpleNamespace:
         """Record the prompt and return the next reply with Gemini-style token usage."""
         self.prompts.append(prompt)
-        usage = {"prompt_token_count": len(prompt) // 4, "candidates_token_count": 20,
-                 "thoughts_token_count": 5}
+        usage = {
+            "prompt_token_count": len(prompt) // 4, "candidates_token_count": 20,
+            "thoughts_token_count": 5,
+        }
         return SimpleNamespace(text=self.replies.pop(0), raw={"usage_metadata": usage})
 
 
@@ -127,8 +129,13 @@ class FakeConnection:
 
     def model_queries(self) -> list[str]:
         """Return the statements that ran the model's SQL."""
-        return [text for text in self.log if text.startswith(("SELECT", "WITH")) and
-                "set_config" not in text and "LIMIT %s" not in text]
+        return [
+            text
+            for text in self.log
+            if text.startswith(("SELECT", "WITH"))
+            and "set_config" not in text
+            and "LIMIT %s" not in text
+        ]
 
 
 def column(name: str, kind: str, values: list[str] | None = None) -> dict[str, Any]:
@@ -147,8 +154,10 @@ def patients_tables() -> TableSet:
     main = TableRef(
         "t",
         "d_pat",
-        [column("patient_id", "text"), column("blood_group", "text", ["AB+", "O+"]),
-         column("visits", "text")],
+        [
+            column("patient_id", "text"), column("blood_group", "text", ["AB+", "O+"]),
+            column("visits", "text"),
+        ],
         hidden=frozenset({"visits"}),
     )
     visits = TableRef(
@@ -164,7 +173,8 @@ def ask(
     llm = ScriptedLLM(replies)
     conn = FakeConnection(results, samples={"d_sales": [(1, Decimal("10.50"), "pen")]})
     result = sql_query.ask_dataset_sql(
-        llm=llm, conn=conn, collection_id=COLLECTION, tables=tables, question="Q?", **kwargs
+        **{"settings": Settings(), "llm": llm, "conn": conn, "collection_id": COLLECTION,
+           "tables": tables, "question": "Q?", **kwargs}
     )
     return result, llm, conn
 
@@ -184,7 +194,8 @@ def test_one_sql_call_answers_with_the_computed_value() -> None:
 def test_sql_runs_in_a_read_only_session_as_the_collection_role() -> None:
     """The session is read-only, runs as the collection's role, and has the time limit."""
     _, _, conn = ask(
-        sales_tables(), ["SELECT count(*) FROM t"], [(["count"], [(2,)])], timeout_ms=4321
+        sales_tables(), ["SELECT count(*) FROM t"], [(["count"], [(2,)])],
+        settings=Settings(table_sql_timeout_ms=4321),
     )
     assert conn.log[0] == "BEGIN"
     assert conn.log[1] == "SET TRANSACTION READ ONLY"
@@ -254,11 +265,13 @@ def test_bind_params_turns_several_records_into_field_lists() -> None:
     assert bound == {"rows_sku": ["A", "B"], "rows_qty": [None, 2], "n": 3}
 
 
-def test_several_rows_become_a_list_and_are_capped(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_several_rows_become_a_list_and_are_capped() -> None:
     """One column over several rows is a list; past the cap the answer says it was cut."""
-    monkeypatch.setattr(sql_query, "MAX_RESULT_ROWS", 2)
     rows = [("SYN-1",), ("SYN-2",), ("SYN-3",)]
-    result, _, _ = ask(patients_tables(), ["SELECT patient_id FROM t"], [(["id"], rows)])
+    result, _, _ = ask(
+        patients_tables(), ["SELECT patient_id FROM t"], [(["id"], rows)],
+        settings=Settings(table_max_result_rows=2),
+    )
     assert result.value == ["SYN-1", "SYN-2"]
     assert result.answer.endswith("SYN-1\nSYN-2\n(showing the first 2 rows)")
 
@@ -267,8 +280,7 @@ def test_failed_sql_is_retried_with_the_database_error() -> None:
     """A database error goes back to the model, and the failed query rolls back its savepoint."""
     error = psycopg.errors.UndefinedColumn('column "revenue" does not exist')
     result, llm, conn = ask(
-        sales_tables(),
-        ["SELECT sum(revenue) FROM t", "SELECT sum(amount) FROM t"],
+        sales_tables(), ["SELECT sum(revenue) FROM t", "SELECT sum(amount) FROM t"],
         [error, (["sum"], [(Decimal("15"),)])],
     )
     assert result is not None and result.value == Decimal("15")
@@ -280,8 +292,7 @@ def test_failed_sql_is_retried_with_the_database_error() -> None:
 def test_refused_sql_never_runs_and_is_retried_with_the_reason() -> None:
     """A query naming another table is refused by the guard before it reaches the database."""
     result, llm, conn = ask(
-        sales_tables(),
-        ["SELECT * FROM ds.d_other_collection", "SELECT count(*) FROM t"],
+        sales_tables(), ["SELECT * FROM ds.d_other_collection", "SELECT count(*) FROM t"],
         [(["n"], [(2,)])],
     )
     assert result.value == 2
@@ -292,17 +303,14 @@ def test_refused_sql_never_runs_and_is_retried_with_the_reason() -> None:
 @pytest.mark.parametrize(
     "reply",
     [
-        "SELECT * FROM pg_catalog.pg_roles",
-        "SELECT pg_read_file('/etc/passwd')",
-        "SELECT set_config('role', 'rag_c_other', true)",
-        "SET ROLE rag_c_other",
-        "DELETE FROM t",
+        "SELECT * FROM pg_catalog.pg_roles", "SELECT pg_read_file('/etc/passwd')",
+        "SELECT set_config('role', 'rag_c_other', true)", "SET ROLE rag_c_other", "DELETE FROM t",
         "SELECT 1; DROP TABLE t",
     ],
 )
 def test_unsafe_sql_never_runs(reply: str) -> None:
     """Catalogs, unsafe functions, role changes, writes, and second statements never run."""
-    result, _, conn = ask(sales_tables(), [reply], [], retries=0)
+    result, _, conn = ask(sales_tables(), [reply], [], settings=Settings(table_query_retries=0))
     assert result is None
     assert conn.model_queries() == []
 
@@ -310,7 +318,10 @@ def test_unsafe_sql_never_runs(reply: str) -> None:
 def test_retries_stop_at_the_limit() -> None:
     """After the allowed retries the answer is None, with one model call per attempt."""
     error = psycopg.errors.UndefinedColumn("no")
-    result, llm, _ = ask(sales_tables(), ["SELECT nope FROM t"] * 3, [error] * 3, retries=2)
+    result, llm, _ = ask(
+        sales_tables(), ["SELECT nope FROM t"] * 3, [error] * 3,
+        settings=Settings(table_query_retries=2),
+    )
     assert result is None
     assert len(llm.prompts) == 3
 
@@ -319,7 +330,10 @@ def test_failures_are_logged_with_the_sql(monkeypatch: pytest.MonkeyPatch) -> No
     """Each failed attempt is logged with the question, the SQL, and the error."""
     logged = Mock()
     monkeypatch.setattr(sql_query, "logger", logged)
-    ask(sales_tables(), ["SELECT nope FROM t"], [psycopg.errors.UndefinedColumn("no")], retries=0)
+    ask(
+        sales_tables(), ["SELECT nope FROM t"], [psycopg.errors.UndefinedColumn("no")],
+        settings=Settings(table_query_retries=0),
+    )
     assert logged.warning.call_args.args == ("structured_query_failed",)
     assert logged.warning.call_args.kwargs["code"] == "SELECT nope FROM t"
     assert logged.info.call_args_list[0].kwargs["question"] == "Q?"
@@ -341,14 +355,9 @@ def test_query_with_no_rows_returns_none() -> None:
 @pytest.mark.parametrize(
     ("value", "text"),
     [
-        (849.7387, "849.7387"),
-        (852781.0, "852781"),
-        (0.123456, "0.1235"),
-        (15.0, "15"),
-        (Decimal("15.000"), "15"),
-        (Decimal("12.5000000000000000"), "12.5"),
-        (Decimal("0.123456"), "0.1235"),
-        (Decimal("1200"), "1200"),
+        (849.7387, "849.7387"), (852781.0, "852781"), (0.123456, "0.1235"), (15.0, "15"),
+        (Decimal("15.000"), "15"), (Decimal("12.5000000000000000"), "12.5"),
+        (Decimal("0.123456"), "0.1235"), (Decimal("1200"), "1200"),
         (datetime.date(2026, 2, 18), "2026-02-18"),
     ],
 )
@@ -419,8 +428,7 @@ def test_nested_notes_come_from_child_table_metadata() -> None:
     ]
     notes = table_schema.nested_column_notes(MetadataConnection(None, rows), "d_x")  # type: ignore
     assert notes == {
-        "items": "list of records with fields sku, qty",
-        "customer": "record with fields city",
+        "items": "list of records with fields sku, qty", "customer": "record with fields city",
         "tags": "list of values",
     }
 
@@ -440,9 +448,10 @@ def test_answer_from_dataset_returns_none_for_table_outside_collection() -> None
     assert llm.prompts == []
 
 
-def test_answer_from_dataset_passes_retries_and_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The SQL step gets the read-only connection, the configured retries, and the time limit."""
+def test_answer_from_dataset_passes_settings(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The SQL step gets the read-only connection and the settings with its limits."""
     captured: dict[str, Any] = {}
+    settings = Settings(table_query_retries=1, table_sql_timeout_ms=5000)
 
     @contextmanager
     def fake_readonly(settings: Settings) -> Iterator[str]:
@@ -452,18 +461,12 @@ def test_answer_from_dataset_passes_retries_and_timeout(monkeypatch: pytest.Monk
     monkeypatch.setattr(query, "table_set", lambda conn, cid, tables: sales_tables())
     monkeypatch.setattr(query, "ask_dataset_sql", lambda **kwargs: captured.update(kwargs))
     query.answer_from_dataset(
-        settings=Settings(table_query_retries=1, table_sql_timeout_ms=5000),
-        llm=None,
-        app_conn=Mock(),
-        collection_id=COLLECTION,
-        table_name="d_sales",
-        question="Total?",
-        params={"item": "ink"},
+        settings=settings, llm=None, app_conn=Mock(), collection_id=COLLECTION,
+        table_name="d_sales", question="Total?", params={"item": "ink"},
     )
     assert captured["conn"] == "readonly"
     assert captured["collection_id"] == COLLECTION
-    assert captured["retries"] == 1
-    assert captured["timeout_ms"] == 5000
+    assert captured["settings"] is settings
     assert captured["params"] == {"item": "ink"}
 
 

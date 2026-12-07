@@ -39,21 +39,14 @@ from ragas.embeddings.base import BaseRagasEmbedding
 from ragas.llms.base import InstructorBaseRagasLLM
 from ragas.metrics.base import Metric
 from ragas.metrics.collections import (
-    AnswerRelevancy,
-    ContextPrecision,
-    ContextRecall,
-    FactualCorrectness,
-    Faithfulness,
+    AnswerRelevancy, ContextPrecision, ContextRecall, FactualCorrectness, Faithfulness,
 )
 
 from app.config.settings import Settings, get_settings
-from app.rag.providers.document_ai import ocr_pages
+from app.rag.providers.document_ai import OCR_MIME_TYPES, ocr_pages
 from app.rag.providers.embedder import JinaEmbedder
 from app.rag.services.pipeline import (
-    build_docling_chunks,
-    extract_pages,
-    is_docling_suffix,
-    normalize,
+    build_docling_chunks, extract_pages, is_docling_suffix, normalize,
 )
 from app.utils.eval_checks import check_answer, summarize_checks
 from app.utils.v4_eval import judge_backend
@@ -91,10 +84,8 @@ def get_gemini_client(
 def vertex_client(settings: Settings, options: types.HttpOptions) -> genai.Client:
     """Build a Gemini client on Vertex AI in the configured project and location."""
     return genai.Client(
-        vertexai=True,
-        project=settings.google_cloud_project,
-        location=settings.google_cloud_location,
-        http_options=options,
+        vertexai=True, project=settings.google_cloud_project,
+        location=settings.google_cloud_location, http_options=options,
     )
 
 
@@ -256,13 +247,13 @@ def read_source_texts(path: Path, settings: Settings) -> list[str]:
         texts = extract_pages(data, suffix)
     if any(text.strip() for text in texts):
         return texts
-    if suffix != ".pdf":
+    if suffix not in OCR_MIME_TYPES:
         return []
     if not settings.document_ai_processor_id:
         raise ValueError(
             f"{path.name} has no text layer. Set DOCUMENT_AI_PROCESSOR_ID to OCR it."
         )
-    return ocr_pages(data, settings)
+    return ocr_pages(data, settings, OCR_MIME_TYPES[suffix])
 
 
 def create_eval_dataset(
@@ -292,8 +283,7 @@ def create_eval_dataset(
     LlamaSettings.tokenizer = list
     with closing(get_gemini_client(settings, timeout_ms=JUDGE_TIMEOUT_MS)) as client:
         generator = RagDatasetGenerator(
-            nodes=nodes,
-            llm=DatasetGemini(client, settings.gemini_judge_model),
+            nodes=nodes, llm=DatasetGemini(client, settings.gemini_judge_model),
             num_questions_per_chunk=questions_per_page,
         )
         generated = generator.generate_dataset_from_nodes().examples
@@ -337,10 +327,8 @@ def create_metrics(client: genai.Client, settings: Settings) -> list[Metric]:
     # Same model as ingestion; the query task matches how the API embeds user questions.
     embeddings = IngestionEmbeddings(JinaEmbedder(settings, "retrieval.query"))
     return [
-        Faithfulness(llm=judge),
-        AnswerRelevancy(llm=judge, embeddings=embeddings),
-        ContextRecall(llm=judge),
-        ContextPrecision(llm=judge),
+        Faithfulness(llm=judge), AnswerRelevancy(llm=judge, embeddings=embeddings),
+        ContextRecall(llm=judge), ContextPrecision(llm=judge),
         FactualCorrectness(llm=judge, mode="recall"),
     ]
 
@@ -406,10 +394,7 @@ def load_dataset(path: Path, limit: int = 0) -> EvaluationDataset:
 
 
 def ask_api(
-    http: httpx.Client,
-    collection_id: str,
-    question: str,
-    top_k: int,
+    http: httpx.Client, collection_id: str, question: str, top_k: int,
     history: list[dict[str, str]] | None = None,
 ) -> dict[str, Any]:
     """Ask the running API one question and return its answer with the retrieved passages.
@@ -420,9 +405,7 @@ def ask_api(
     if history:
         payload["history"] = history
     response = http.post(
-        f"/collections/{collection_id}/ask",
-        params={"include_contexts": "true"},
-        json=payload,
+        f"/collections/{collection_id}/ask", params={"include_contexts": "true"}, json=payload,
     )
     response.raise_for_status()
     return response.json()
@@ -447,11 +430,7 @@ def average(values: list[float | None]) -> float | None:
 
 
 def ask_labeled(
-    http: httpx.Client,
-    collection_id: str,
-    sample: dict[str, Any],
-    top_k: int,
-    phrases: list[str],
+    http: httpx.Client, collection_id: str, sample: dict[str, Any], top_k: int, phrases: list[str],
 ) -> dict[str, Any]:
     """Ask one labeled question, time it, and run the deterministic checks on the answer.
 
@@ -474,13 +453,9 @@ def ask_labeled(
     row = {key: sample[key] for key in ("id", "kind", "user_input", "reference", "expected_route")}
     row.update(
         intended_question=sample.get("intended_question"),
-        standalone_question=answer.get("standalone_question"),
-        history=history,
-        route=route,
-        response=text,
-        retrieved_contexts=[item["passage"]["text"] for item in passages],
-        seconds=round(time.perf_counter() - started, 2),
-        error=error,
+        standalone_question=answer.get("standalone_question"), history=history, route=route,
+        response=text, retrieved_contexts=[item["passage"]["text"] for item in passages],
+        seconds=round(time.perf_counter() - started, 2), error=error,
         checks=check_answer(sample, text, route, phrases),
     )
     print(f"{row['id']}: route={route} passed={row['checks']['passed']}", flush=True)
@@ -506,10 +481,8 @@ def ragas_sample(row: dict[str, Any]) -> SingleTurnSample:
     """Build the Ragas sample for a row. A follow-up is judged against the question it means,
     since the judge does not see the earlier turns."""
     return SingleTurnSample(
-        user_input=row.get("intended_question") or row["user_input"],
-        reference=row["reference"],
-        response=row["response"],
-        retrieved_contexts=row["retrieved_contexts"],
+        user_input=row.get("intended_question") or row["user_input"], reference=row["reference"],
+        response=row["response"], retrieved_contexts=row["retrieved_contexts"],
     )
 
 
@@ -558,13 +531,9 @@ def labeled_report(
 ) -> dict[str, Any]:
     """Build the labeled report: checks per kind, Ragas averages, and every row."""
     return {
-        "judge_model": settings.gemini_judge_model,
-        "rag_model": settings.gemini_model,
-        "collection_id": collection_id,
-        "samples": len(rows),
-        "checks": summarize_checks(rows),
-        "ragas_averages": ragas_averages(rows),
-        "rows": rows,
+        "judge_model": settings.gemini_judge_model, "rag_model": settings.gemini_model,
+        "collection_id": collection_id, "samples": len(rows), "checks": summarize_checks(rows),
+        "ragas_averages": ragas_averages(rows), "rows": rows,
     }
 
 
@@ -592,11 +561,9 @@ def score_dataset(
     with closing(get_gemini_client(settings)) as client:
         scores = evaluate(dataset, create_metrics(client, settings))
     report = {
-        "judge_model": settings.gemini_judge_model,
-        "rag_model": settings.gemini_model,
+        "judge_model": settings.gemini_judge_model, "rag_model": settings.gemini_model,
         "samples": len(dataset.samples),
-        "averages": {name: average(values) for name, values in scores.items()},
-        "scores": scores,
+        "averages": {name: average(values) for name, values in scores.items()}, "scores": scores,
     }
     report_path.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
     return report

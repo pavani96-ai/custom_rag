@@ -46,10 +46,8 @@ def parse_origins(raw: str) -> list[str]:
 
 app = FastAPI(title="Document workspace API", lifespan=lifespan)
 app.add_middleware(
-    CORSMiddleware,
-    allow_origins=parse_origins(settings.web_origins),
-    allow_methods=["GET", "POST"],
-    allow_headers=["content-type", "x-request-id"],
+    CORSMiddleware, allow_origins=parse_origins(settings.web_origins),
+    allow_methods=["GET", "POST"], allow_headers=["content-type", "x-request-id"],
     expose_headers=["x-request-id"],
 )
 app.include_router(router)
@@ -87,9 +85,7 @@ async def add_request_context(
         span.set_attribute("http.response.status_code", response.status_code)
         response.headers["x-request-id"] = request_id
         logger.info(
-            "request_completed",
-            method=request.method,
-            path=request.url.path,
+            "request_completed", method=request.method, path=request.url.path,
             status_code=response.status_code,
             duration_ms=round((time.perf_counter() - started) * 1000, 2),
         )

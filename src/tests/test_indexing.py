@@ -47,8 +47,7 @@ def recorded(monkeypatch: pytest.MonkeyPatch) -> dict[str, list]:
         indexing, "record_success", lambda conn, j, d, pages: calls["success"].append(pages)
     )
     monkeypatch.setattr(
-        indexing,
-        "record_failure",
+        indexing, "record_failure",
         lambda conn, j, d, message="": calls["failure"].append((d, message)),
     )
     return calls
@@ -59,19 +58,11 @@ def run(storage, embedder, search, status="queued"):  # type: ignore[no-untyped-
     conn = MagicMock()
     conn.cursor.return_value.__enter__.return_value.fetchone.return_value = (status,)
     job = indexing.IndexJob(
-        job_id="job-1",
-        document_id="doc-1",
-        collection_id="col-1",
-        workspace_id=WORKSPACE,
-        filename="report.pdf",
-        storage_key="collections/col-1/originals/abc.pdf",
+        job_id="job-1", document_id="doc-1", collection_id="col-1", workspace_id=WORKSPACE,
+        filename="report.pdf", storage_key="collections/col-1/originals/abc.pdf",
     )
     return indexing.index_document(
-        conn=conn,
-        storage=storage,
-        embedder=embedder,
-        search=search,
-        job=job,
+        conn=conn, storage=storage, embedder=embedder, search=search, job=job,
         settings=get_settings(),
     )
 
@@ -130,19 +121,11 @@ def run_with_settings(storage: LocalStorage, settings: Settings) -> int:
     conn = MagicMock()
     conn.cursor.return_value.__enter__.return_value.fetchone.return_value = ("queued",)
     job = indexing.IndexJob(
-        job_id="job-1",
-        document_id="doc-1",
-        collection_id="col-1",
-        workspace_id=WORKSPACE,
-        filename="scan.pdf",
-        storage_key="collections/col-1/originals/abc.pdf",
+        job_id="job-1", document_id="doc-1", collection_id="col-1", workspace_id=WORKSPACE,
+        filename="scan.pdf", storage_key="collections/col-1/originals/abc.pdf",
     )
     return indexing.index_document(
-        conn=conn,
-        storage=storage,
-        embedder=FakeEmbedder(),
-        search=search,
-        job=job,
+        conn=conn, storage=storage, embedder=FakeEmbedder(), search=search, job=job,
         settings=settings,
     )
 
@@ -156,8 +139,9 @@ def test_pdf_without_docling_text_is_read_with_document_ai(
     ocr_calls: list[int] = []
     written: list[int] = []
 
-    def fake_ocr(data: bytes, settings: Settings) -> list[str]:
+    def fake_ocr(data: bytes, settings: Settings, mime_type: str) -> list[str]:
         """Record the call and return one page of handwritten text."""
+        assert mime_type == "application/pdf"
         ocr_calls.append(len(data))
         return ["handwritten page text"]
 
@@ -181,11 +165,31 @@ def test_pdf_without_text_skips_document_ai_when_no_processor(
     storage = LocalStorage(tmp_path)
     storage.save("collections/col-1/originals/abc.pdf", text_pdf())
     ocr_calls: list[int] = []
-    monkeypatch.setattr(indexing, "ocr_pages", lambda data, cfg: ocr_calls.append(1) or [])
+    monkeypatch.setattr(indexing, "ocr_pages", lambda data, cfg, mime: ocr_calls.append(1) or [])
 
     assert run_with_settings(storage, get_settings()) == 0
     assert ocr_calls == []
     assert recorded["failure"] == [("doc-1", indexing.NO_TEXT_MESSAGE)]
+
+
+def test_image_ocr_uses_its_own_mime_type() -> None:
+    """Images go to Document AI as images; other files are not OCR candidates."""
+    settings = ocr_settings()
+    assert indexing._ocr_enabled("collections/c/originals/a.PNG", settings)
+    assert indexing._ocr_enabled("collections/c/originals/a.jpg", settings)
+    assert not indexing._ocr_enabled("collections/c/originals/a.docx", settings)
+    assert indexing.OCR_MIME_TYPES[indexing._suffix("x/a.JPEG")] == "image/jpeg"
+
+
+def test_docling_does_no_ocr() -> None:
+    """Docling reads text layers only; Document AI is the one OCR engine (RapidOCR removed)."""
+    from docling.datamodel.base_models import InputFormat
+
+    from app.rag.services import pipeline
+
+    converter = pipeline._docling_converter()
+    for fmt in (InputFormat.PDF, InputFormat.IMAGE):
+        assert converter.format_to_options[fmt].pipeline_options.do_ocr is False
 
 
 def _csv_bytes(rows: int) -> bytes:
@@ -195,33 +199,84 @@ def _csv_bytes(rows: int) -> bytes:
     return ("\n".join(lines) + "\n").encode()
 
 
-def test_large_spreadsheet_gets_an_overview_instead_of_docling(
-    monkeypatch: pytest.MonkeyPatch,
+written: list = []  # chunks the last run_table call wrote
+
+
+def run_table(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tables: object, status: str = "queued"
+) -> tuple[int, FakeEmbedder, Mock, list[str]]:
+    """Index a CSV with the table import replaced; return the count, embedder, search, clears."""
+    storage = LocalStorage(tmp_path)
+    storage.save("collections/col-1/originals/abc.csv", _csv_bytes(5))
+    cleared: list[str] = []
+    monkeypatch.setattr(
+        indexing, "delete_document_chunks", lambda search, doc, s: cleared.append(doc) or 0
+    )
+    written.clear()
+
+    def fake_tables(**kwargs: object) -> object:
+        if isinstance(tables, Exception):
+            raise tables
+        return tables
+
+    monkeypatch.setattr(indexing, "index_tables", fake_tables)
+    monkeypatch.setattr(
+        indexing, "_write_chunks", lambda emb, srch, chunks, job, cfg: written.extend(chunks)
+    )
+    monkeypatch.setattr(indexing, "count_chunks", lambda search, doc, cfg: 7)
+    conn = MagicMock()
+    conn.cursor.return_value.__enter__.return_value.fetchone.return_value = (status,)
+    job = indexing.IndexJob(
+        "job-1", "doc-1", "col-1", WORKSPACE, "sales.csv", "collections/col-1/originals/abc.csv"
+    )
+    embedder, search = FakeEmbedder(), Mock()
+    count = indexing.index_document(
+        conn=conn, storage=storage, embedder=embedder, search=search, job=job,
+        settings=get_settings(),
+    )
+    return count, embedder, search, cleared
+
+
+def test_table_file_is_stored_as_tables_and_row_chunks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, recorded: dict[str, list]
 ) -> None:
-    """Above TABLE_TEXT_MAX_ROWS, Docling is never called; one overview chunk names the columns."""
-
-    def no_docling(*args: object) -> None:
-        raise AssertionError("Docling must not chunk a large spreadsheet")
-
-    monkeypatch.setattr(indexing, "build_docling_chunks", no_docling)
-    settings = Settings(table_text_max_rows=10)
-    pages, chunks = indexing._load_chunks(_csv_bytes(50), "k/original.csv", "doc-1", settings)
-    text = " ".join(chunk.text for chunk in chunks)
-    assert pages == 1 and chunks
-    assert "50 rows, 3 columns" in text
-    assert "region (text, values: East, West)" in text
-    assert "ticker=T0" in text and "T49" not in text
+    """A CSV gets typed tables plus compact row chunks for search; old chunks are cleared."""
+    count, _, _, cleared = run_table(tmp_path, monkeypatch, ["ds_sales"])
+    assert count == len(written) == 1
+    assert written[0].text.splitlines()[0] == "ticker T0; region West; revenue 0.5"
+    assert len(written[0].text.splitlines()) == 5
+    assert cleared == ["doc-1"]
+    assert recorded["success"] == [1]
+    assert recorded["failure"] == []
 
 
-def test_small_spreadsheet_still_uses_docling(monkeypatch: pytest.MonkeyPatch) -> None:
-    """At or under the limit the Docling path is kept, so row text stays searchable."""
-    calls: list[str] = []
+def test_unreadable_table_file_fails_with_its_reason(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, recorded: dict[str, list]
+) -> None:
+    """A table the parser rejects is marked failed with the parser's reason, not "no text"."""
+    count, _, _, _ = run_table(tmp_path, monkeypatch, ValueError("too many columns"))
+    assert count == 0
+    assert recorded["failure"] == [
+        ("doc-1", indexing.TABLE_UNREADABLE.format(error="too many columns"))
+    ]
+    assert recorded["success"] == []
 
-    def fake_docling(document_id: str, data: bytes, suffix: str, settings: Settings) -> tuple:
-        calls.append(suffix)
-        return 1, []
 
-    monkeypatch.setattr(indexing, "build_docling_chunks", fake_docling)
-    settings = Settings(table_text_max_rows=10)
-    indexing._load_chunks(_csv_bytes(10), "k/original.csv", "doc-1", settings)
-    assert calls == [".csv"]
+def test_table_file_with_no_rows_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, recorded: dict[str, list]
+) -> None:
+    """A table file that stores no table is not shown as ready."""
+    run_table(tmp_path, monkeypatch, [])
+    assert recorded["failure"] == [("doc-1", indexing.TABLE_EMPTY)]
+
+
+def test_ready_table_file_is_reused_when_tables_and_chunks_exist(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, recorded: dict[str, list]
+) -> None:
+    """A ready CSV with stored tables and chunks is reused without importing again."""
+    count, embedder, _, cleared = run_table(
+        tmp_path, monkeypatch, AssertionError("must not import again"), status="ready"
+    )
+    assert count == 7
+    assert recorded["status"] == ["succeeded"]
+    assert cleared == [] and embedder.batches == [] and written == []

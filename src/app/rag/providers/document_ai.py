@@ -1,25 +1,26 @@
-"""Google Document AI OCR for PDFs that Docling reads no text from, such as handwritten pages."""
+"""Google Document AI OCR, the only OCR: scanned or handwritten PDFs and images."""
 
 from google.api_core.client_options import ClientOptions
 from google.cloud import documentai
 
 from app.config.settings import Settings
 
-PDF_MIME_TYPE = "application/pdf"
+OCR_MIME_TYPES = {
+    ".pdf": "application/pdf", ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+}
 
 
-def ocr_pages(data: bytes, settings: Settings) -> list[str]:
-    """Send a PDF to the configured Document OCR processor and return each page's text, in order.
+def ocr_pages(data: bytes, settings: Settings, mime_type: str) -> list[str]:
+    """Send a PDF or image to the Document OCR processor and return each page's text, in order.
 
     Credentials come from Application Default Credentials (GOOGLE_APPLICATION_CREDENTIALS).
     """
     client = _client(settings.document_ai_location)
     name = client.processor_path(
-        settings.google_cloud_project,
-        settings.document_ai_location,
+        settings.google_cloud_project, settings.document_ai_location,
         settings.document_ai_processor_id,
     )
-    raw = documentai.RawDocument(content=data, mime_type=PDF_MIME_TYPE)
+    raw = documentai.RawDocument(content=data, mime_type=mime_type)
     request = documentai.ProcessRequest(name=name, raw_document=raw)
     response = client.process_document(request=request)
     return page_texts(response.document)

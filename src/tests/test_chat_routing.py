@@ -26,7 +26,8 @@ def _route_chat(monkeypatch, decision, **patches) -> question_router.RoutedChat 
     monkeypatch.setattr(question_router, "_decide", lambda s, q, d, docs: decision)
     for name, value in patches.items():
         monkeypatch.setattr(question_router, name, value)
-    return question_router.routed_chat_answer(Mock(), Mock(), uuid4(), "Question?", Mock())
+    settings = Mock(plan_max_parallel_steps=2)
+    return question_router.routed_chat_answer(Mock(), Mock(), uuid4(), "Question?", settings)
 
 
 def _patch_turn(monkeypatch, conversation_id=None) -> dict:
@@ -88,9 +89,7 @@ def test_routed_chat_answer_streams_progress_then_the_multistep_answer(monkeypat
         return iter(["com", "bined"])
 
     result = _route_chat(
-        monkeypatch,
-        decision,
-        _plan=lambda *args: plan,
+        monkeypatch, decision, _plan=lambda *args: plan,
         _step_runner=lambda *args: lambda step, inputs: StepResult(step, outcomes[step.id]),
         synthesize_stream=stream,
     )
@@ -110,14 +109,10 @@ def test_failed_plan_answers_from_the_documents_inside_the_stream(monkeypatch) -
     _no_database(monkeypatch)
     answer = Answer(answer="From the policy [1].", sources=[], retrieved_contexts=None)
     result = _route_chat(
-        monkeypatch,
-        decision,
-        _plan=lambda *args: None,
-        answer_documents=lambda *args: answer,
+        monkeypatch, decision, _plan=lambda *args: None, answer_documents=lambda *args: answer,
     )
     assert list(result.deltas) == [
-        ChatStatus("Planning the steps"),
-        ChatStatus("Searching the documents"),
+        ChatStatus("Planning the steps"), ChatStatus("Searching the documents"),
         "From the policy [1].",
     ]
 
@@ -144,27 +139,22 @@ def test_routed_chat_answer_streams_the_summary(monkeypatch) -> None:
     document = SimpleNamespace(document_id="doc-1", filename="policy.pdf")
     monkeypatch.setattr(question_router, "document_for", lambda d, docs: document)
     result = _route_chat(
-        monkeypatch,
-        decision,
-        context_nodes=lambda conn, doc, n: ["part 1", "part 2"],
-        _profile_text=lambda *args: "",
-        stream_from_tree=lambda settings, question, nodes, profile: iter(["Returns ", "30 days."]),
+        monkeypatch, decision, load_document_texts=lambda settings, doc: ["part 1", "part 2"],
+        stream_summary=lambda settings, question, texts: iter(["Returns ", "30 days."]),
     )
     assert result.route == "summary"
     assert list(result.deltas) == ["## policy.pdf\n\n", "Returns ", "30 days."]
 
 
-def test_routed_chat_answer_says_a_long_document_is_still_being_prepared(monkeypatch) -> None:
-    """With no ready tree and many chunks, the stream says the summary is not ready."""
+def test_routed_chat_answer_says_when_the_document_has_no_text(monkeypatch) -> None:
+    """With no chunks to read, the stream says so instead of calling the model."""
     decision = SimpleNamespace(route="summary", document_number=1, multihop=False)
     document = SimpleNamespace(document_id="doc-1", filename="policy.pdf")
     monkeypatch.setattr(question_router, "document_for", lambda d, docs: document)
     result = _route_chat(
-        monkeypatch,
-        decision,
-        _summary_parts=lambda conn, settings, document_id: [],
+        monkeypatch, decision, load_document_texts=lambda settings, doc: [],
     )
-    assert "still being prepared" in "".join(result.deltas)
+    assert "".join(result.deltas) == "No text was found in policy.pdf to summarize."
 
 
 def test_routed_chat_answer_returns_none_when_table_fails(monkeypatch) -> None:
@@ -204,9 +194,7 @@ def test_routed_chat_events_streams_and_saves_turn(monkeypatch) -> None:
     assert "12 Europe pending" in events[1]
     assert "message-1" in events[2]
     assert saved == {
-        "question": "How many Europe pending?",
-        "answer": "12 Europe pending",
-        "citations": [],
+        "question": "How many Europe pending?", "answer": "12 Europe pending", "citations": [],
     }
 
 
@@ -220,10 +208,7 @@ def test_routed_chat_events_sends_each_delta(monkeypatch) -> None:
         )
     )
     assert [event.split("\n")[0] for event in events] == [
-        "event: conversation",
-        "event: delta",
-        "event: delta",
-        "event: done",
+        "event: conversation", "event: delta", "event: delta", "event: done",
     ]
     assert saved["answer"] == "SYN-0014 has 154"
 
@@ -257,8 +242,7 @@ def test_chat_stream_routes_the_rewritten_follow_up(monkeypatch) -> None:
     asked: list[str] = []
     document_events = Mock(return_value=iter([]))
     monkeypatch.setattr(
-        routes,
-        "routed_chat_answer",
+        routes, "routed_chat_answer",
         lambda conn, emb, cid, question, s, search=None: asked.append(question),
     )
     monkeypatch.setattr(routes, "chat_events", document_events)
@@ -343,3 +327,55 @@ def test_chat_stream_starts_the_clock_before_rewrite_and_routing(monkeypatch) ->
     assert order == ["clock", "rewrite", "route"]
     assert routed_events.call_args.kwargs["clock"] is clocks[0]
     assert routed_events.call_args.kwargs["route"] == "sql"
+
+
+def _broad_decision() -> SimpleNamespace:
+    """Build a router decision for the broad route."""
+    return SimpleNamespace(
+        route="broad", dataset_number=None, document_number=None, reason="test", multihop=False
+    )
+
+
+def test_routed_chat_answer_streams_the_broad_answer(monkeypatch) -> None:
+    """A broad decision streams the combining call of the community answers."""
+    result = _route_chat(
+        monkeypatch, _broad_decision(), relevant_reports=lambda *args: ["report"],
+        stream_broad=lambda settings, question, reports: iter(["Theme ", "one."]),
+    )
+    assert result.route == "broad"
+    assert list(result.deltas) == ["Theme ", "one."]
+
+
+def test_broad_with_no_matching_community_uses_the_document_path(monkeypatch) -> None:
+    """No community matches: no model call, and chat falls back to document search."""
+
+    def no_stream(*args):
+        raise AssertionError("no model call without reports")
+
+    result = _route_chat(
+        monkeypatch, _broad_decision(), relevant_reports=lambda *args: [], stream_broad=no_stream
+    )
+    assert result is None
+
+
+def test_broad_graph_error_uses_the_document_path(monkeypatch) -> None:
+    """A Neo4j error on the broad route is logged and the question uses document search."""
+
+    def fail(*args):
+        raise OSError("neo4j down")
+
+    assert _route_chat(monkeypatch, _broad_decision(), relevant_reports=fail) is None
+
+
+def test_ask_broad_without_answer_is_labeled_hybrid(monkeypatch) -> None:
+    """/ask: when the broad route gives no answer, document search answers as hybrid."""
+    monkeypatch.setattr(question_router, "list_datasets", lambda conn, cid: [])
+    monkeypatch.setattr(question_router, "ready_documents", lambda conn, cid: [])
+    monkeypatch.setattr(question_router, "_decide", lambda s, q, d, docs: _broad_decision())
+    monkeypatch.setattr(question_router, "relevant_reports", lambda *args: ["report"])
+    monkeypatch.setattr(question_router, "answer_broad", lambda *args: None)
+    fallback = Answer(answer="from documents", sources=[], retrieved_contexts=None)
+    monkeypatch.setattr(question_router, "answer_documents", lambda *args: fallback)
+    body = question_router.SearchIn(query="Main themes?")
+    answer = question_router.answer_routed(Mock(), Mock(), uuid4(), body, False, Mock())
+    assert answer.route == "hybrid" and answer.answer == "from documents"

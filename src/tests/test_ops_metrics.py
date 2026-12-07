@@ -163,7 +163,10 @@ def test_failed_reads_produce_no_samples(monkeypatch) -> None:  # type: ignore[n
 
 def test_token_usage_reads_llama_index_raw_dicts() -> None:
     """LlamaIndex keeps .raw as a dict; its usage is read, with thinking tokens as output."""
-    raw = {"usage_metadata": {"prompt_token_count": 100, "candidates_token_count": 10,
-                              "thoughts_token_count": 30}}
+    raw = {
+        "usage_metadata": {
+            "prompt_token_count": 100, "candidates_token_count": 10, "thoughts_token_count": 30,
+        }
+    }
     assert token_usage(raw) == (100, 40)
     assert token_usage({"usage_metadata": None}) is None

@@ -35,12 +35,8 @@ def test_allowed_extensions_are_normalized() -> None:
 @pytest.mark.parametrize(
     ("filename", "expected"),
     [
-        ("report.PDF", ".pdf"),
-        ("notes.docx", ".docx"),
-        ("noext", ""),
-        ("../../etc/passwd", ""),
-        ("bad.ex/e", ""),
-        ("name.averyveryverylongsuffix", ""),
+        ("report.PDF", ".pdf"), ("notes.docx", ".docx"), ("noext", ""), ("../../etc/passwd", ""),
+        ("bad.ex/e", ""), ("name.averyveryverylongsuffix", ""),
     ],
 )
 def test_file_suffix_is_lowercase_and_safe(filename: str, expected: str) -> None:

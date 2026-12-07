@@ -86,11 +86,7 @@ def _has_column_mapping(gold: list[Row], got: list[Row]) -> bool:
 def _matching_columns(gold: list[Row], got: list[Row], gold_index: int) -> list[int]:
     """Columns of got whose values, as a multiset, equal one golden column's values."""
     wanted = Counter(row[gold_index] for row in gold)
-    return [
-        index
-        for index in range(len(got[0]))
-        if Counter(row[index] for row in got) == wanted
-    ]
+    return [index for index in range(len(got[0])) if Counter(row[index] for row in got) == wanted]
 
 
 def _text(value: str) -> Any:

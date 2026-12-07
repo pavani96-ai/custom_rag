@@ -1,4 +1,4 @@
-"""Domain exceptions raised by storage, providers, search, and the ingest steps."""
+"""Domain exceptions raised by storage, providers, search, ingest, tables, and planning."""
 
 
 class StorageError(Exception):
@@ -19,3 +19,15 @@ class RerankError(Exception):
 
 class IndexingError(Exception):
     """Raised when OpenSearch reports a shard failure while counting chunks."""
+
+
+class PlanError(ValueError):
+    """The plan cannot be used. The message says why."""
+
+
+class DatasetLimitError(ValueError):
+    """Raised when an upload exceeds the row or column limit. The document then fails."""
+
+
+class UnsafeQueryError(ValueError):
+    """The model's SQL is not allowed. The message is sent back to the model for a retry."""

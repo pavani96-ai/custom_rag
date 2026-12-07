@@ -224,3 +224,18 @@ export async function reingestDocument(
     { method: "POST" },
   );
 }
+
+/** Delete one of the user's conversations. The API answers 204 with no body. */
+export async function deleteConversation(
+  base: string,
+  collectionId: string,
+  conversationId: string,
+): Promise<void> {
+  const response = await fetch(
+    `${base}/collections/${collectionId}/conversations/${conversationId}`,
+    { method: "DELETE" },
+  );
+  if (!response.ok) {
+    throw new Error(await errorMessage(response));
+  }
+}

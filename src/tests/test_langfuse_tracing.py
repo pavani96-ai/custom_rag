@@ -47,11 +47,8 @@ def exporter(monkeypatch: pytest.MonkeyPatch) -> Iterator[InMemorySpanExporter]:
     """
     spans = InMemorySpanExporter()
     client = Langfuse(
-        public_key=f"pk-lf-{uuid4().hex}",
-        secret_key="sk-lf-test",
-        base_url="http://langfuse.invalid",
-        tracer_provider=TracerProvider(),
-        span_exporter=spans,
+        public_key=f"pk-lf-{uuid4().hex}", secret_key="sk-lf-test",
+        base_url="http://langfuse.invalid", tracer_provider=TracerProvider(), span_exporter=spans,
     )
     monkeypatch.setattr(langfuse_tracing, "_client", client)
     yield spans
@@ -179,18 +176,22 @@ def test_thinking_tokens_count_as_output_on_model_calls() -> None:
         "table_sql", attributes=usage
     ).end()
     provider.get_tracer("app").start_span("other", attributes=usage).end()
-    provider.get_tracer("openinference.x").start_span("no_total", attributes={
-        PROMPT_TOKENS: 10, OUTPUT_TOKENS: 5,
-    }).end()
+    provider.get_tracer("openinference.x").start_span(
+        "no_total",
+        attributes={
+            PROMPT_TOKENS: 10,
+            OUTPUT_TOKENS: 5,
+        },
+    ).end()
     outputs = [span.attributes[OUTPUT_TOKENS] for span in spans.get_finished_spans()]
     assert outputs == [136, 54, 5]
 
 
 def _fake_worker(monkeypatch: pytest.MonkeyPatch, index: Any) -> list[str]:
-    """Stub the task's clients and storage; record job outcomes and queued tree builds."""
+    """Stub the task's clients and storage; record job outcomes and queued graph builds."""
     outcomes: list[str] = []
     monkeypatch.setattr(
-        tasks, "_queue_summary_tree", lambda doc, col: outcomes.append(f"tree:{doc}")
+        tasks, "_queue_graph", lambda doc, col, settings: outcomes.append(f"graph:{doc}")
     )
 
     @contextmanager
@@ -230,7 +231,7 @@ def test_worker_job_is_one_trace_with_its_stages(
     assert (_json(root, INPUT), _json(root, OUTPUT)) == ({"filename": "notes.pdf"}, {"chunks": 3})
     assert _json(root, "langfuse.trace.metadata.document_id") == "d1"
     assert parse.parent is not None and parse.parent.span_id == root.context.span_id
-    assert outcomes == ["completed", "tree:d1"]
+    assert outcomes == ["completed", "graph:d1"]
 
 
 def test_a_failed_worker_job_marks_the_trace_error(
@@ -249,3 +250,12 @@ def test_a_failed_worker_job_marks_the_trace_error(
     assert root.attributes[LEVEL] == "ERROR"
     assert root.attributes["langfuse.observation.status_message"] == "ValueError"
     assert outcomes == ["raised"]
+
+
+def test_a_table_file_never_queues_a_graph_build(
+    exporter: InMemorySpanExporter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Table files get search chunks but no graph: the worker skips the graph build."""
+    outcomes = _fake_worker(monkeypatch, lambda **kwargs: 4)
+    assert tasks.index_document_task("j1", "d1", "c1", "w1", "a.csv", "k/a.csv") == 4
+    assert outcomes == ["completed"]

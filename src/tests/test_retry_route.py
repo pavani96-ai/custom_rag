@@ -18,12 +18,8 @@ SHA = "a" * 64
 def candidate(status: str) -> RetryCandidate:
     """Return a document in the given status, with fixed queue fields."""
     return RetryCandidate(
-        document_id=str(uuid4()),
-        workspace_id=str(uuid4()),
-        filename="dropout.pdf",
-        content_hash=SHA,
-        storage_key=f"collections/c/originals/{SHA}.pdf",
-        status=status,
+        document_id=str(uuid4()), workspace_id=str(uuid4()), filename="dropout.pdf",
+        content_hash=SHA, storage_key=f"collections/c/originals/{SHA}.pdf", status=status,
     )
 
 

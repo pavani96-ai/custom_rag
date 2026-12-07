@@ -1,36 +1,22 @@
-"""Chat models built through LlamaIndex: Gemini (AI Studio or Vertex AI) and OpenRouter models.
+"""Gemini chat models (AI Studio or Vertex AI) built through LlamaIndex.
 
-Used by /ask and by the chat stream. A stage's model name picks the provider: a plain name is
-Gemini, "openrouter/<model>" is OpenRouter.
+Used by /ask and by the chat stream.
 """
 
-from typing import Any
 
 from fastapi import HTTPException
 from google.genai import types
 from llama_index.core.embeddings import BaseEmbedding
 from llama_index.core.llms import LLM, ChatMessage, MessageRole
 from llama_index.llms.google_genai import GoogleGenAI
-from llama_index.llms.openrouter import OpenRouter
 from pydantic import BaseModel, PrivateAttr
 
 from app.config.settings import Settings, ThinkingLevel
 from app.rag.providers.embedder import Embedder
 
-OPENROUTER_PREFIX = "openrouter/"
-# Route only to hosts that honour every request parameter (the JSON schema) and that do not
-# keep or train on prompts. Streamed calls also report token usage in their last chunk.
-OPENROUTER_REQUEST = {
-    "extra_body": {"provider": {"require_parameters": True, "data_collection": "deny"}},
-    "stream_options": {"include_usage": True},
-}
-OPENROUTER_RETRIES = 2
-
 
 def build_llm(
-    settings: Settings,
-    model: str | None = None,
-    thinking_level: ThinkingLevel = "low",
+    settings: Settings, model: str | None = None, thinking_level: ThinkingLevel = "low",
     timeout_ms: int | None = None,
 ) -> GoogleGenAI:
     """Return a Gemini chat model: the answer model by default, or the named model.
@@ -46,9 +32,7 @@ def build_llm(
     config = thinking_config(thinking_level)
     key = settings.gemini_api_key.get_secret_value().strip()
     if key and not settings.gemini_vertex:
-        return GoogleGenAI(
-            model=name, api_key=key, http_options=options, generation_config=config
-        )
+        return GoogleGenAI(model=name, api_key=key, http_options=options, generation_config=config)
     if settings.google_cloud_project:
         return GoogleGenAI(
             model=name,
@@ -65,34 +49,6 @@ def build_llm(
     )
 
 
-def build_openrouter_llm(settings: Settings, model: str) -> OpenRouter:
-    """Return an OpenRouter chat model. Raises 503 when OPENROUTER_API_KEY is not set."""
-    key = settings.openrouter_api_key.get_secret_value().strip()
-    if not key:
-        raise HTTPException(
-            status_code=503, detail="Set OPENROUTER_API_KEY to use OpenRouter models."
-        )
-    return OpenRouter(
-        model=model,
-        api_key=key,
-        api_base=settings.openrouter_base_url,
-        max_tokens=settings.openrouter_max_tokens,
-        max_retries=OPENROUTER_RETRIES,
-        timeout=settings.generation_timeout_ms / 1000,
-        additional_kwargs=OPENROUTER_REQUEST,
-    )
-
-
-def build_stage_llm(settings: Settings, model: str, thinking_level: ThinkingLevel | None) -> LLM:
-    """Return the model a stage names: OpenRouter for "openrouter/<model>", else Gemini.
-
-    An empty name is GEMINI_MODEL. The thinking level applies to Gemini only.
-    """
-    if model.startswith(OPENROUTER_PREFIX):
-        return build_openrouter_llm(settings, model.removeprefix(OPENROUTER_PREFIX))
-    return build_llm(settings, model=model or None, thinking_level=thinking_level)
-
-
 def thinking_config(level: ThinkingLevel | None) -> types.GenerateContentConfig | None:
     """Return a generation config with the thinking level, or None to keep the default."""
     if level is None:
@@ -102,41 +58,32 @@ def thinking_config(level: ThinkingLevel | None) -> types.GenerateContentConfig 
     )
 
 
-def build_plan_llm(
-    settings: Settings, thinking_level: ThinkingLevel, stage_model: str = ""
-) -> LLM:
-    """Return the model for a plan-and-execute call: the stage's own model, else PLAN_MODEL."""
-    return build_stage_llm(settings, stage_model or settings.plan_model, thinking_level)
+def build_plan_llm(settings: Settings, thinking_level: ThinkingLevel, stage_model: str = "") -> LLM:
+    """Return the model for a plan-and-execute call: the stage's own model, else PLAN_MODEL.
+
+    Both empty means GEMINI_MODEL.
+    """
+    model = stage_model or settings.plan_model or None
+    return build_llm(settings, model=model, thinking_level=thinking_level)
 
 
 def json_chat(llm: LLM, prompt: str, schema: type[BaseModel]) -> str:
     """Ask for a JSON reply that matches the schema and return its text.
 
-    Gemini takes the schema as a generation config; OpenRouter models take an OpenAI-style
-    response_format. Both go through chat, so token usage is logged as for every call.
+    Gemini takes the schema as a generation config. The call goes through chat, so token usage
+    is logged as for every call.
     """
     messages = [ChatMessage(role=MessageRole.USER, content=prompt)]
-    if isinstance(llm, GoogleGenAI):
-        config = {"response_mime_type": "application/json", "response_schema": schema}
-        response = llm.chat(messages, generation_config=config)
-    else:
-        response = llm.chat(messages, response_format=json_schema_format(schema))
+    config = {"response_mime_type": "application/json", "response_schema": schema}
+    response = llm.chat(messages, generation_config=config)
     return str(response.message.content or "")
-
-
-def json_schema_format(schema: type[BaseModel]) -> dict[str, Any]:
-    """Return the OpenAI-style response_format for a Pydantic model."""
-    return {
-        "type": "json_schema",
-        "json_schema": {"name": schema.__name__, "schema": schema.model_json_schema()},
-    }
 
 
 def token_usage(raw: object) -> tuple[int, int] | None:
     """Return (input, output) tokens from a model response, or None when it reports none.
 
     raw is what LlamaIndex keeps as `.raw`: a Gemini response or dict (usage_metadata), or an
-    OpenAI-style response or stream chunk (usage), as OpenRouter returns.
+    OpenAI-style response (usage), as the offline eval judge returns.
     """
     gemini = _gemini_usage(_field(raw, "usage_metadata"))
     return gemini if gemini is not None else _openai_usage(_field(raw, "usage"))
@@ -176,12 +123,6 @@ def _field(value: object, name: str) -> object:
     if isinstance(value, dict):
         return value.get(name)
     return getattr(value, name, None)
-
-
-def complete_text(settings: Settings, system: str, user: str) -> str:
-    """Return the plain-text reply of the answer model for one system and one user message."""
-    response = build_llm(settings).chat(make_messages(system, user))
-    return response.message.content or ""
 
 
 def make_messages(system: str, user: str) -> list[ChatMessage]:

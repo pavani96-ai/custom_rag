@@ -7,6 +7,9 @@ from app.rag.prompts.prompts import INSUFFICIENT_EVIDENCE
 from app.rag.routing import executor
 from app.rag.routing.executor import StepResult
 from app.schema.models import PlanStep, QueryPlan, StepInput
+from app.utils import step_text
+
+MAX_PARALLEL = 4
 
 
 def step(step_id: int, question: str = "Q?", **fields: Any) -> PlanStep:
@@ -22,7 +25,7 @@ def test_independent_steps_run_at_the_same_time() -> None:
         barrier.wait()
         return StepResult(step=item, status="ok", text="a", value="a")
 
-    results = executor.run_plan(QueryPlan(steps=[step(1), step(2)]), run)
+    results = executor.run_plan(QueryPlan(steps=[step(1), step(2)]), run, MAX_PARALLEL)
     assert [result.status for result in results] == ["ok", "ok"]
 
 
@@ -37,7 +40,7 @@ def test_dependent_step_gets_the_earlier_value() -> None:
         seen.append(inputs)
         return StepResult(step=item, status="ok", text="t", value=f"value {item.id}")
 
-    executor.run_plan(plan, run)
+    executor.run_plan(plan, run, MAX_PARALLEL)
     assert seen == [{}, {"name": "value 1"}]
 
 
@@ -50,7 +53,7 @@ def test_failed_dependency_blocks_the_step() -> None:
         ran.append(item.id)
         raise RuntimeError("search down")
 
-    results = executor.run_plan(plan, run)
+    results = executor.run_plan(plan, run, MAX_PARALLEL)
     assert ran == [1]
     assert [result.status for result in results] == ["failed", "blocked", "blocked"]
 
@@ -67,7 +70,7 @@ def test_iter_plan_yields_each_result_as_its_step_finishes() -> None:
         return StepResult(step=item, status="not_found")
 
     order: list[tuple[int, str]] = []
-    for result in executor.iter_plan(plan, run):
+    for result in executor.iter_plan(plan, run, MAX_PARALLEL):
         order.append((result.step.id, result.status))
         slow_may_finish.set()
     assert order == [(2, "not_found"), (1, "ok"), (3, "blocked")]
@@ -75,14 +78,12 @@ def test_iter_plan_yields_each_result_as_its_step_finishes() -> None:
 
 def test_fill_question_replaces_known_placeholders() -> None:
     """Placeholders with a value are replaced, and unknown ones are left as they are."""
-    assert executor.fill_question("A {x} and {y}", {"x": "1"}) == "A 1 and {y}"
+    assert step_text.fill_question("A {x} and {y}", {"x": "1"}) == "A 1 and {y}"
 
 
 def test_used_as_input_lists_steps_that_feed_others() -> None:
     """Only steps whose value a later step takes are listed."""
-    plan = QueryPlan(
-        steps=[step(1), step(2), step(3, "{a}", inputs=[StepInput(name="a", step=2)])]
-    )
+    plan = QueryPlan(steps=[step(1), step(2), step(3, "{a}", inputs=[StepInput(name="a", step=2)])])
     assert executor.used_as_input(plan) == {2}
 
 
@@ -171,3 +172,21 @@ def test_value_text_writes_records_as_fields() -> None:
     assert executor.value_text(record) == "store_id: S05; store_name: Northgate"
     assert executor.value_text(["HL-1003", "HL-1004"]) == "HL-1003, HL-1004"
     assert executor.value_text(12) == "12"
+
+
+def test_max_parallel_caps_the_steps_running_at_once() -> None:
+    """With max_parallel 1, independent steps run one at a time (PLAN_MAX_PARALLEL_STEPS)."""
+    running, peak = 0, 0
+    lock = threading.Lock()
+
+    def run(plan_step: PlanStep, inputs: dict[str, Any]) -> StepResult:
+        nonlocal running, peak
+        with lock:
+            running += 1
+            peak = max(peak, running)
+        with lock:
+            running -= 1
+        return StepResult(step=plan_step, status="ok", text="x", value="x")
+
+    executor.run_plan(QueryPlan(steps=[step(1), step(2), step(3)]), run, 1)
+    assert peak == 1

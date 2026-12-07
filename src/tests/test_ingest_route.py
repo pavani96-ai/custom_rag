@@ -27,9 +27,7 @@ def queued(monkeypatch: pytest.MonkeyPatch) -> list[tuple]:
         auth, "collection_membership", lambda conn, cid, uid: (str(uuid4()), "owner")
     )
     monkeypatch.setattr(
-        ingest,
-        "insert_queued",
-        lambda conn, **kwargs: (str(uuid4()), str(uuid4())),
+        ingest, "insert_queued", lambda conn, **kwargs: (str(uuid4()), str(uuid4())),
     )
     monkeypatch.setattr(ingest, "mark_published", lambda conn, job_id: None)
     monkeypatch.setattr(ingest, "find_active_document", lambda conn, cid, digest: None)

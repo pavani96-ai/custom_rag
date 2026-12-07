@@ -80,8 +80,7 @@ def orders_sheet() -> Sheet:
     """Two orders whose items cell holds a list of records, stored as literal text."""
     columns = [
         ColumnSpec("order_id", "Order ID", "text", 0, ("O1", "O2")),
-        ColumnSpec("items", "items", "text", 0),
-        ColumnSpec("total", "total", "numeric", 0),
+        ColumnSpec("items", "items", "text", 0), ColumnSpec("total", "total", "numeric", 0),
     ]
     rows = [
         ("O1", "[{'sku': 'A1', 'qty': 2}, {'sku': 'B2', 'qty': 1}]", Decimal("30")),
@@ -94,7 +93,10 @@ def write(role_exists: bool) -> RecordingConnection:
     """Write the orders sheet into a recording connection and return it."""
     conn = RecordingConnection(role_exists)
     load.write_sheets(
-        conn, collection_id=COLLECTION, document_id="doc-1", sheets=[orders_sheet()]  # type: ignore
+        conn,
+        collection_id=COLLECTION,
+        document_id="doc-1",
+        sheets=[orders_sheet()],  # type: ignore
     )
     return conn
 

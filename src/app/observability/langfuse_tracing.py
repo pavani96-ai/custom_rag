@@ -30,14 +30,9 @@ logger = get_logger(__name__)
 ROOT_TYPE = "chain"
 # Observation type per pipeline stage; stages not listed are plain spans.
 STAGE_TYPES = {
-    "hybrid_search": "retriever",
-    "vector_search": "retriever",
-    "keyword_search": "retriever",
-    "table_sql_run": "tool",
-    "neighbors": "retriever",
-    "guard_question": "guardrail",
-    "guard_answer": "guardrail",
-    "scan_chunks": "guardrail",
+    "hybrid_search": "retriever", "vector_search": "retriever", "keyword_search": "retriever",
+    "table_sql_run": "tool", "neighbors": "retriever", "guard_question": "guardrail",
+    "guard_answer": "guardrail", "scan_chunks": "guardrail",
 }
 LLM_METHODS = ("complete", "chat", "stream_complete", "stream_chat", "acomplete", "achat")
 INSTRUMENTOR_SCOPE = "openinference"
@@ -124,8 +119,7 @@ def configure_langfuse(settings: Settings) -> bool:
     _client = Langfuse(
         public_key=settings.langfuse_public_key,
         secret_key=settings.langfuse_secret_key.get_secret_value(),
-        base_url=settings.langfuse_base_url,
-        environment=settings.langfuse_environment,
+        base_url=settings.langfuse_base_url, environment=settings.langfuse_environment,
     )
     # Vectors are noise in a trace; chunk text would copy every indexed document to Langfuse.
     config = TraceConfig(hide_embedding_vectors=True, hide_embeddings_text=True)
@@ -156,9 +150,7 @@ def stage_observation(stage: str) -> AbstractContextManager[Any]:
     """Return a context manager that runs one pipeline stage as a typed child observation."""
     if _client is None:
         return nullcontext()
-    return _client.start_as_current_observation(
-        name=stage, as_type=STAGE_TYPES.get(stage, "span")
-    )
+    return _client.start_as_current_observation(name=stage, as_type=STAGE_TYPES.get(stage, "span"))
 
 
 def record_step(
@@ -190,10 +182,7 @@ class GenerationHandle:
         self._observation = observation
 
     def finish(
-        self,
-        output: Any,
-        input_tokens: int | None,
-        output_tokens: int | None,
+        self, output: Any, input_tokens: int | None, output_tokens: int | None,
         metadata: dict[str, Any] | None = None,
     ) -> None:
         """Set the output, metadata, and, when the provider reported them, the token counts."""
@@ -277,12 +266,7 @@ class RequestTrace:
 
 
 def start_request_trace(
-    name: str,
-    question: str,
-    *,
-    user_id: str,
-    session_id: str | None,
-    metadata: dict[str, str],
+    name: str, question: str, *, user_id: str, session_id: str | None, metadata: dict[str, str],
 ) -> RequestTrace:
     """Open a request's root observation with the user's question and trace attributes."""
     if _client is None:
@@ -293,10 +277,7 @@ def start_request_trace(
         name=name, as_type=ROOT_TYPE, input=question, end_on_exit=False
     ) as observation:
         with propagate_attributes(
-            user_id=user_id,
-            session_id=session_id,
-            metadata=metadata,
-            trace_name=name,
+            user_id=user_id, session_id=session_id, metadata=metadata, trace_name=name,
             environment=_environment,
         ):
             context = otel_context.get_current()

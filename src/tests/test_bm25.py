@@ -6,7 +6,7 @@ from llama_index.core.schema import NodeWithScore, TextNode
 
 from app.config.settings import get_settings
 from app.rag.ingestion.keyword import bm25_body, bm25_search, hit_to_node
-from app.rag.retrieval.retrieval import RRF_K, reciprocal_rank_fusion, weighted_fusion
+from app.rag.retrieval.retrieval import weighted_fusion
 
 
 def scored(node_id: str) -> NodeWithScore:
@@ -34,8 +34,7 @@ def test_bm25_search_reads_hits_through_the_native_client() -> None:
         "hits": {
             "hits": [
                 {
-                    "_id": "node-1",
-                    "_score": 7.5,
+                    "_id": "node-1", "_score": 7.5,
                     "_source": {"text": "Budget is 40k.", "metadata": {"chunk_id": "c1"}},
                 }
             ]
@@ -57,32 +56,6 @@ def test_hit_without_score_gets_zero() -> None:
     node = hit_to_node({"_id": "n", "_source": {"text": "t"}}, "text")
 
     assert node.get_score() == 0.0
-
-
-def test_rrf_ranks_nodes_found_by_both_branches_first() -> None:
-    """A node ranked in both branches beats nodes found by only one branch."""
-    vector = [scored("a"), scored("b"), scored("c")]
-    keyword = [scored("b"), scored("d"), scored("a")]
-
-    fused = reciprocal_rank_fusion([vector, keyword], top_k=10)
-
-    # b: rank 2 in vector and rank 1 in keyword. a: rank 1 in vector and rank 3 in keyword.
-    assert [n.node.node_id for n in fused] == ["b", "a", "d", "c"]
-    scores = {n.node.node_id: n.get_score() for n in fused}
-    assert scores["a"] == 1 / (RRF_K + 1) + 1 / (RRF_K + 3)
-    assert scores["b"] == 1 / (RRF_K + 2) + 1 / (RRF_K + 1)
-
-
-def test_rrf_keeps_only_top_k_and_one_copy_per_node() -> None:
-    """Duplicates across branches appear once, and the result is cut to top_k."""
-    vector = [scored("a"), scored("b")]
-    keyword = [scored("a"), scored("c")]
-
-    fused = reciprocal_rank_fusion([vector, keyword], top_k=2)
-
-    ids = [n.node.node_id for n in fused]
-    assert len(ids) == 2 and len(set(ids)) == 2
-    assert ids[0] == "a"
 
 
 def test_weighted_fusion_uses_the_weights() -> None:

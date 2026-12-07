@@ -2,7 +2,7 @@
 
     make graph COLLECTION_ID=<uuid> [DOCUMENT_IDS="<id> <id>"]
 (runs this file inside the API container: python - <collection id> [ids] < ops/backfill_graph.py)
-With no document IDs, every ready document is queued. Rebuilding replaces a document's graph.
+With no document IDs, every ready text document is queued; table files never get a graph. Rebuilding replaces a document's graph.
 """
 
 import sys
@@ -11,7 +11,8 @@ from uuid import UUID
 import psycopg
 
 from app.config.settings import get_settings
-from app.db.summary_trees import ready_document_ids
+from app.db.collections import ready_documents
+from app.rag.structured.parse import is_table_file
 from app.workers.tasks import build_graph_task
 
 
@@ -20,7 +21,9 @@ def main() -> None:
     collection_id = str(UUID(sys.argv[1]))
     chosen = [str(UUID(value)) for value in sys.argv[2:]]
     with psycopg.connect(get_settings().database_url) as conn:
-        document_ids = chosen or ready_document_ids(conn, collection_id)
+        documents = ready_documents(conn, UUID(collection_id))
+    texts = [d.document_id for d in documents if not is_table_file(d.filename)]
+    document_ids = [d for d in chosen if d in texts] if chosen else texts
     for document_id in document_ids:
         build_graph_task.delay(document_id, collection_id)
     print(f"queued graph builds for {len(document_ids)} documents")

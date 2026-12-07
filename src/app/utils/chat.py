@@ -14,6 +14,9 @@ from app.schema.models import CitedPassage
 
 # Matches [1], [1][2], and [1, 2]. The group holds the comma-separated IDs.
 CITATION_PATTERN = re.compile(r"\[(\d+(?:\s*,\s*\d+)*)\]")
+# A marker can only hold digits, commas, and spaces. Longer runs are text, not a marker.
+MAX_MARKER_CHARS = 40
+MARKER_SPACE = " \t"
 
 
 def cited_ids(text: str) -> list[int]:
@@ -30,10 +33,7 @@ def citations_are_valid(ids: list[int], source_count: int) -> bool:
 
 
 def build_contents(
-    question: str,
-    history: list[dict[str, str]],
-    sources: list[CitedPassage],
-    summary: str = "",
+    question: str, history: list[dict[str, str]], sources: list[CitedPassage], summary: str = "",
 ) -> str:
     """Serialize the question, summary of older turns, recent turns, and passages as JSON.
 
@@ -52,11 +52,6 @@ def build_contents(
             "question": question,
         }
     )
-
-
-# A marker can only hold digits, commas, and spaces. Longer runs are text, not a marker.
-MAX_MARKER_CHARS = 40
-MARKER_SPACE = " \t"
 
 
 def strip_citation_markers(text: str) -> str:

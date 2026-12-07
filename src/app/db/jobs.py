@@ -59,11 +59,7 @@ def find_active_document(
 
 
 def insert_queued(
-    conn: psycopg.Connection,
-    *,
-    workspace_id: str,
-    collection_id: UUID,
-    item: IngestItem,
+    conn: psycopg.Connection, *, workspace_id: str, collection_id: UUID, item: IngestItem,
     storage_key: str,
 ) -> tuple[str, str]:
     """Insert the document, job, and outbox entry in one transaction. Return their IDs."""
@@ -76,11 +72,7 @@ def insert_queued(
 
 
 def _insert_document(
-    cur: psycopg.Cursor,
-    workspace_id: str,
-    collection_id: UUID,
-    document_id: str,
-    item: IngestItem,
+    cur: psycopg.Cursor, workspace_id: str, collection_id: UUID, document_id: str, item: IngestItem,
     storage_key: str,
 ) -> None:
     """Insert the document row for a stored original."""
@@ -129,15 +121,11 @@ def set_status(conn: psycopg.Connection, job_id: str, document_id: str, status: 
             "UPDATE jobs SET status = %s, updated_at = now() WHERE id = %s",
             (status, job_id),
         )
+        document_status = {"running": "processing", "succeeded": "ready", "failed": "failed"}
         cur.execute(
             "UPDATE documents SET status = %s, updated_at = now() WHERE id = %s",
-            (_document_status(status), document_id),
+            (document_status[status], document_id),
         )
-
-
-def _document_status(job_status: str) -> str:
-    """Map a job status to the document status the UI shows."""
-    return {"running": "processing", "succeeded": "ready", "failed": "failed"}[job_status]
 
 
 GENERIC_FAILURE = "Indexing failed. An operator can find details in the worker logs."

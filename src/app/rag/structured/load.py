@@ -13,8 +13,8 @@ import psycopg
 from psycopg import sql
 from psycopg.types.json import Jsonb
 
+from app.db.dataset_access import ensure_collection_role, grant_table
 from app.observability import get_logger
-from app.rag.structured.access import ensure_collection_role, grant_table
 from app.rag.structured.flatten import ROW_KEY, ChildRows, cell_text, nested_children
 from app.rag.structured.parse import (
     KIND_DATE,
@@ -47,11 +47,7 @@ def child_table_for(dataset_id: uuid.UUID, column: str) -> str:
 
 
 def write_sheets(
-    conn: psycopg.Connection,
-    *,
-    collection_id: str,
-    document_id: str,
-    sheets: Sequence[Sheet],
+    conn: psycopg.Connection, *, collection_id: str, document_id: str, sheets: Sequence[Sheet],
 ) -> list[str]:
     """Replace the document's dataset tables with the parsed sheets and return their names."""
     names: list[str] = []
@@ -88,12 +84,8 @@ def _drop_document_tables(conn: psycopg.Connection, document_id: str) -> None:
 
 
 def _write_main_table(
-    conn: psycopg.Connection,
-    dataset_id: uuid.UUID,
-    collection_id: str,
-    document_id: str,
-    sheet: Sheet,
-    role: str,
+    conn: psycopg.Connection, dataset_id: uuid.UUID, collection_id: str, document_id: str,
+    sheet: Sheet, role: str,
 ) -> None:
     """Create, record, fill, and grant the sheet's main table."""
     table_name = table_name_for(dataset_id)
@@ -112,9 +104,7 @@ def _create_table(
     definitions = [sql.SQL(f"{key} PRIMARY KEY" if primary_key else key)]
     for column in columns:
         sql_type = SQL_TYPES.get(column.kind, SQL_TYPES[KIND_TEXT])
-        definitions.append(
-            sql.SQL("{} {}").format(sql.Identifier(column.name), sql.SQL(sql_type))
-        )
+        definitions.append(sql.SQL("{} {}").format(sql.Identifier(column.name), sql.SQL(sql_type)))
     statement = sql.SQL("CREATE TABLE ds.{} ({})").format(
         sql.Identifier(table_name), sql.SQL(", ").join(definitions)
     )
@@ -131,10 +121,7 @@ def column_json(columns: Sequence[ColumnSpec]) -> list[dict[str, Any]]:
 
 
 def _record_dataset(
-    conn: psycopg.Connection,
-    dataset_id: uuid.UUID,
-    collection_id: str,
-    document_id: str,
+    conn: psycopg.Connection, dataset_id: uuid.UUID, collection_id: str, document_id: str,
     sheet: Sheet,
 ) -> None:
     """Store the sheet's schema, row count, and warnings in dataset_tables."""
@@ -147,22 +134,14 @@ def _record_dataset(
             VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
             """,
             (
-                dataset_id,
-                collection_id,
-                document_id,
-                sheet.name,
-                table_name_for(dataset_id),
-                len(sheet.rows),
-                Jsonb(column_json(sheet.columns)),
-                Jsonb(sheet.warnings),
+                dataset_id, collection_id, document_id, sheet.name, table_name_for(dataset_id),
+                len(sheet.rows), Jsonb(column_json(sheet.columns)), Jsonb(sheet.warnings),
             ),
         )
 
 
 def _copy_rows(
-    conn: psycopg.Connection,
-    table_name: str,
-    columns: Sequence[ColumnSpec],
+    conn: psycopg.Connection, table_name: str, columns: Sequence[ColumnSpec],
     rows: Sequence[tuple[Any, ...]],
 ) -> None:
     """Bulk-load rows that start with their source_row, with COPY."""
@@ -206,11 +185,7 @@ def _write_child_table(
             VALUES (%s, %s, %s, %s, %s, %s)
             """,
             (
-                table_name,
-                dataset_id,
-                child.column,
-                child.shape,
-                len(rows),
+                table_name, dataset_id, child.column, child.shape, len(rows),
                 Jsonb(column_json(columns)),
             ),
         )
@@ -228,7 +203,6 @@ def typed_child(child: ChildRows) -> tuple[list[ColumnSpec], list[tuple[Any, ...
         specs.append(spec)
         converted.append(values)
     rows = [
-        (row[ROW_KEY], *(column[i] for column in converted))
-        for i, row in enumerate(child.rows)
+        (row[ROW_KEY], *(column[i] for column in converted)) for i, row in enumerate(child.rows)
     ]
     return specs, rows

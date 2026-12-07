@@ -69,16 +69,12 @@ class NeighborPostprocessor(BaseNodePostprocessor):
         """Build a node from one chunk's stored document."""
         metadata = source["metadata"]
         return TextNode(
-            id_=metadata["chunk_id"],
-            text=source.get(self.settings.opensearch_text_field, ""),
+            id_=metadata["chunk_id"], text=source.get(self.settings.opensearch_text_field, ""),
             metadata=metadata,
         )
 
     def _merge(
-        self,
-        nodes: list[NodeWithScore],
-        found: dict[tuple[str, int], NodeWithScore],
-        window: int,
+        self, nodes: list[NodeWithScore], found: dict[tuple[str, int], NodeWithScore], window: int,
     ) -> list[NodeWithScore]:
         """Put each top node's found neighbors around it, while the text budget allows."""
         seen = {node.node.node_id for node in nodes}

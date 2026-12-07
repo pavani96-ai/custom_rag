@@ -40,17 +40,16 @@ class JinaEmbedder:
         self._api_key = settings.jina_api_key
         self.dimension = settings.jina_embedding_dimension
         self._model = JinaEmbedding(
-            api_key=self._api_key.get_secret_value().strip(),
-            model=settings.jina_embedding_model,
-            task=task,
-            dimensions=self.dimension,
+            api_key=self._api_key.get_secret_value().strip(), model=settings.jina_embedding_model,
+            task=task, dimensions=self.dimension,
         )
 
     def embed(self, texts: list[str]) -> list[list[float]]:
         """Return one vector per text, in order. Raises EmbeddingError on any failure."""
         if not texts:
             return []
-        self._require_key()
+        if not self._api_key.get_secret_value().strip():
+            raise EmbeddingError("Set JINA_API_KEY in .env to enable embeddings.")
         try:
             return self._embed_with_retry(texts)
         except (RuntimeError, KeyError, requests.RequestException) as error:
@@ -63,7 +62,7 @@ class JinaEmbedder:
             try:
                 return self._model.get_text_embedding_batch(texts)
             except RuntimeError as error:
-                if not _is_rate_limit(error):
+                if "rate limit" not in str(error).lower():
                     raise
                 record_rate_limited(JINA_PROVIDER)
                 if attempt == RATE_LIMIT_RETRIES - 1:
@@ -71,16 +70,6 @@ class JinaEmbedder:
                 record_provider_retry(JINA_PROVIDER)
                 time.sleep(RATE_LIMIT_WAIT_SECONDS)
         raise RuntimeError("Jina retry loop ended without a result.")
-
-    def _require_key(self) -> None:
-        """Raise when the API key is missing, before any request is sent."""
-        if not self._api_key.get_secret_value().strip():
-            raise EmbeddingError("Set JINA_API_KEY in .env to enable embeddings.")
-
-
-def _is_rate_limit(error: RuntimeError) -> bool:
-    """True when Jina rejected the request for exceeding its tokens-per-minute limit."""
-    return "rate limit" in str(error).lower()
 
 
 def get_embedder(settings: Settings = Depends(get_settings)) -> Embedder:
