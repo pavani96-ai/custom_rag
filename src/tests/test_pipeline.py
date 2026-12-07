@@ -225,18 +225,14 @@ def test_hybrid_chunker_uses_the_markdown_table_serializer(monkeypatch: pytest.M
     assert captured["repeat_table_header"] is True
 
 
-def test_table_rows_become_compact_chunks_without_repeated_headers() -> None:
-    """Each row is one "header value" line over its filled cells; lines pack into chunks."""
-    from app.rag.structured.parse import ColumnSpec, Sheet
+def test_table_cards_become_chunks_one_page_per_sheet() -> None:
+    """Each sheet's card texts become chunks on that sheet's page, headed by the sheet name."""
+    from app.rag.structured.table_schema import TableCard
 
-    columns = [
-        ColumnSpec("ticker", "ticker", "text", 0), ColumnSpec("revenue", "revenue", "real", 1),
+    cards = [TableCard("annual", ["card a", "values a"]), TableCard("q1", ["card b"])]
+    chunks = pipeline.build_table_card_chunks("doc-1", cards)
+    assert [(c.page, c.text, c.headings) for c in chunks] == [
+        (1, "card a", "annual"), (1, "values a", "annual"), (2, "card b", "q1"),
     ]
-    rows = [("AAPL", 383285000000.0), ("MSFT", None), ("NAT", 2.5)]
-    sheet = Sheet(name="annual", columns=columns, rows=rows, warnings=[])
-    chunks = pipeline.build_table_chunks("doc-1", [sheet], max_chars=40)
-    assert [c.text for c in chunks] == [
-        "ticker AAPL; revenue 383285000000\nticker MSFT", "ticker NAT; revenue 2.5",
-    ]
-    assert {c.page for c in chunks} == {1} and chunks[0].headings == "annual"
-    assert len({c.chunk_id for c in chunks}) == 2
+    assert len({c.chunk_id for c in chunks}) == 3
+

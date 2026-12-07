@@ -200,6 +200,15 @@ def _csv_bytes(rows: int) -> bytes:
 
 
 written: list = []  # chunks the last run_table call wrote
+CARD_TEXTS = ["Table file sales.csv, sheet sales: 5 rows.\n  - ticker (TEXT)", "ticker: T0"]
+
+
+def fake_cards(conn: object, document_id: str, filename: str, max_values: int, max_chars: int):
+    """Return one sheet's card, as table_cards would read it from the stored tables."""
+    from app.rag.structured.table_schema import TableCard
+
+    assert (document_id, filename) == ("doc-1", "sales.csv")
+    return [TableCard("sales", list(CARD_TEXTS))]
 
 
 def run_table(
@@ -224,6 +233,7 @@ def run_table(
         indexing, "_write_chunks", lambda emb, srch, chunks, job, cfg: written.extend(chunks)
     )
     monkeypatch.setattr(indexing, "count_chunks", lambda search, doc, cfg: 7)
+    monkeypatch.setattr(indexing, "table_cards", fake_cards)
     conn = MagicMock()
     conn.cursor.return_value.__enter__.return_value.fetchone.return_value = (status,)
     job = indexing.IndexJob(
@@ -237,14 +247,14 @@ def run_table(
     return count, embedder, search, cleared
 
 
-def test_table_file_is_stored_as_tables_and_row_chunks(
+def test_table_file_is_stored_as_tables_and_a_table_card(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, recorded: dict[str, list]
 ) -> None:
-    """A CSV gets typed tables plus compact row chunks for search; old chunks are cleared."""
+    """A CSV gets typed tables plus its table-card chunks, not its rows; old chunks are cleared."""
     count, _, _, cleared = run_table(tmp_path, monkeypatch, ["ds_sales"])
-    assert count == len(written) == 1
-    assert written[0].text.splitlines()[0] == "ticker T0; region West; revenue 0.5"
-    assert len(written[0].text.splitlines()) == 5
+    assert count == len(written) == 2
+    assert [chunk.text for chunk in written] == CARD_TEXTS
+    assert {chunk.headings for chunk in written} == {"sales"}
     assert cleared == ["doc-1"]
     assert recorded["success"] == [1]
     assert recorded["failure"] == []

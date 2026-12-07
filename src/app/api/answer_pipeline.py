@@ -539,6 +539,9 @@ def _routed_turn_events(
         record_provider_error("gemini", caught)
         yield sse_frame("error", {"detail": GENERATION_UNAVAILABLE})
         return
+    except HTTPException as caught:  # a failed table query, plan, or summary: no fallback
+        yield sse_frame("error", {"detail": caught.detail})
+        return
     _log_chat_timing(conversation_id, clock, route)
     yield from _finish_turn(settings, conversation_id, question, raw, [])
 

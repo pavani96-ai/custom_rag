@@ -28,7 +28,7 @@ from llama_index.node_parser.docling import DoclingNodeParser
 from llama_index.readers.docling import DoclingReader
 
 from app.config.settings import Settings
-from app.rag.structured.parse import Sheet
+from app.rag.structured.table_schema import TableCard
 
 # File types that Docling converts with layout and tables. Other types use SimpleDirectoryReader.
 DOCLING_SUFFIXES = frozenset(
@@ -89,51 +89,19 @@ def build_chunks(document_id: str, pages: list[str], settings: Settings) -> list
     return _to_chunks(document_id, nodes)
 
 
-def build_table_chunks(document_id: str, sheets: list[Sheet], max_chars: int) -> list[Chunk]:
-    """Write a table file's rows as compact lines packed into chunks, one page per sheet.
+def build_table_card_chunks(document_id: str, cards: list[TableCard]) -> list[Chunk]:
+    """Turn each sheet's table card into chunks, one page per sheet, headed by the sheet name.
 
-    Each row is one line of "header value" pairs for its filled cells, so a sparse wide row stays
-    short and no header row is repeated (2026-12-07, owner's decision). A row longer than
-    max_chars is a chunk of its own. These chunks feed search only, never summaries or the graph.
+    A table file is searched by its cards (columns, value lists, sample rows, key values), never
+    by its rows; numbers come from SQL (2026-12-07, owner's decision). Never summarized, never
+    in the graph.
     """
     chunks: list[Chunk] = []
-    for page, sheet in enumerate(sheets, start=1):
-        labels = [column.label for column in sheet.columns]
-        lines = [line for row in sheet.rows if (line := _row_line(labels, row))]
-        for index, text in enumerate(_packed(lines, max_chars)):
+    for page, card in enumerate(cards, start=1):
+        for index, text in enumerate(card.texts):
             chunk_id = chunk_id_for(document_id, page, index, text)
-            chunks.append(Chunk(chunk_id, page, text, headings=sheet.name, position=len(chunks)))
+            chunks.append(Chunk(chunk_id, page, text, headings=card.sheet, position=len(chunks)))
     return chunks
-
-
-def _row_line(labels: list[str], row: tuple[Any, ...]) -> str:
-    """Write one row as "header value; header value" over its filled cells."""
-    cells = [f"{label} {_cell_text(value)}" for label, value in zip(labels, row, strict=False)]
-    filled = zip(cells, row, strict=False)
-    return "; ".join(cell for cell, value in filled if value not in (None, ""))
-
-
-def _cell_text(value: Any) -> str:
-    """Write a cell: whole floats without ".0", everything else as text."""
-    if isinstance(value, float) and value.is_integer():
-        return str(int(value))
-    return str(value)
-
-
-def _packed(lines: list[str], max_chars: int) -> list[str]:
-    """Join lines into texts of at most max_chars, never splitting a line."""
-    texts: list[str] = []
-    current: list[str] = []
-    size = 0
-    for line in lines:
-        if current and size + len(line) + 1 > max_chars:
-            texts.append("\n".join(current))
-            current, size = [], 0
-        current.append(line)
-        size += len(line) + 1
-    if current:
-        texts.append("\n".join(current))
-    return texts
 
 
 def _page_documents(document_id: str, pages: list[str]) -> list[Document]:

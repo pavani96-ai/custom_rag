@@ -3,10 +3,11 @@
 The decision model picks the route. multistep questions go to plan-and-execute: a checked plan
 of sub-questions, each answered by a table or document search, with failed steps blocking the
 steps that depend on them. sql goes to one table. summary goes to the SummaryIndex
-tree_summarize pipeline. hybrid uses document search. A failed table answer falls back to
-document search; a failed summary returns a 502 error (no fallback, owner's decision 2026-12-07,
-so summary failures stay visible). Routing failures never fail the turn. In chat, the final call of
-multistep and summary answers streams; everything before it runs first.
+tree_summarize pipeline. hybrid uses document search. A failed table answer, a failed plan,
+and a failed summary return a 502 error, never a document-search answer: document search cannot
+answer a table question (owner's decisions 2026-12-07). Routing failures never fail the turn.
+In chat, the final call of multistep and summary answers streams; everything before it runs
+first.
 """
 
 import re
@@ -31,7 +32,7 @@ from app.observability.llm_usage import llm_stage
 from app.observability.metrics import record_query_route
 from app.observability.tracing import timed_stage
 from app.rag.graph.broad_search import answer_broad, relevant_reports, stream_broad
-from app.rag.prompts.prompts import EXTRACT_VALUE_PROMPT, INSUFFICIENT_EVIDENCE
+from app.rag.prompts.prompts import EXTRACT_VALUE_PROMPT, INSUFFICIENT_EVIDENCE, OFF_TOPIC_REPLY
 from app.rag.providers.embedder import Embedder
 from app.rag.providers.llm import build_plan_llm
 from app.rag.providers.typesafe import build_decision_client
@@ -59,7 +60,9 @@ from app.rag.routing.summary import (
     answer_summary,
     load_document_texts,
     stream_summary,
+    summary_model,
 )
+from app.rag.routing.summary_cache import Focus, generic_summary, summary_focus
 from app.rag.structured.query import (
     NOT_FOUND_MARKER,
     answer_from_dataset,
@@ -87,10 +90,12 @@ NO_READY_DOCUMENTS = "There are no ready documents to summarize."
 NAME_A_DOCUMENT = "Summaries cover one document at a time. Name the document to summarize:"
 SUMMARY_NO_TEXT = "No text was found in {filename} to summarize."
 SUMMARY_FAILED = "The summary of {filename} failed ({error}). Try again shortly."
+TABLE_FAILED = "The query on {table} failed. Try again shortly."
+PLAN_FAILED = "Planning the steps for this question failed. Try again shortly."
+NAME_A_TABLE = "Name the table this question is about:"
 COLUMN_SLUG = re.compile(r"[^a-z0-9]+")
 # Progress notes the chat shows while a multistep answer is prepared.
 STATUS_PLANNING = "Planning the steps"
-STATUS_DOCUMENTS = "Searching the documents"
 STATUS_WRITING = "Writing the answer"
 STEP_OUTCOMES = {
     "ok": "done", "not_found": "found nothing", "failed": "failed", "blocked": "skipped",
@@ -114,12 +119,13 @@ def routed_chat_answer(
 ) -> RoutedChat | None:
     """Return a routed answer with its route, or None for the document chat path.
 
-    Returns None for the hybrid route, and when a table fails, so the caller uses
-    its document path; search.multihop is then set from the router so that path can read more
+    Returns None for the hybrid route (and when broad finds nothing), so the caller uses
+    its document path; a failed table answer or plan is streamed as an error, never answered
+    from the documents; search.multihop is then set from the router so that path can read more
     graph chunks. For summary and table answers every database read happens before this
     returns. Multistep plans and runs its steps while the response streams, on its own
-    connection, sending ChatStatus notes as it goes; a failed plan answers from the documents
-    inside that stream. Multistep answers have no passage citations in chat.
+    connection, sending ChatStatus notes as it goes; a failed plan is raised inside that stream
+    as an error. Multistep answers have no passage citations in chat.
     """
     datasets = list_datasets(conn, collection_id)
     documents = ready_documents(conn, collection_id)
@@ -135,12 +141,19 @@ def routed_chat_answer(
         return _routed("summary", deltas)
     if decision.route == "broad":
         return _routed("broad", _stream_broad(settings, collection_id, documents, query))
-    if not (_uses_multistep(decision) or decision.route in ("sql", "summary")):
+    if decision.route != "sql":
         return None
-    answer = _routed_answer(
-        conn, embedder, collection_id, body, decision, datasets, documents, settings,
-    )
-    return None if answer is None else RoutedChat(decision.route, iter([answer.answer]))
+    try:
+        answer = _answer_table(conn, settings, collection_id, query, decision, datasets)
+    except HTTPException as error:
+        return RoutedChat("sql", _raised(error))
+    return RoutedChat("sql", iter([answer.answer]))
+
+
+def _raised(error: HTTPException) -> Iterator[str]:
+    """A stream that raises the error, so the chat sends it as an error event."""
+    raise error
+    yield ""  # pragma: no cover  (makes this a generator)
 
 
 def _routed(route: str, deltas: Iterator[str] | None) -> RoutedChat | None:
@@ -266,15 +279,41 @@ def _broad_reports(
 def _answer_table(
     conn: psycopg.Connection, settings: Settings, collection_id: UUID, question: str,
     decision: RouteDecision, datasets: list[DatasetSummary],
-) -> Answer | None:
-    """Answer from the chosen table, or return None when no table was named or it fails."""
+) -> Answer:
+    """Answer from the chosen table (the only one when the router named none).
+
+    With several tables and none named, asks the user to name one. Raises a 502 when the query
+    fails: document search cannot answer a table question, so there is no fallback.
+    """
     table_name = table_for(decision, datasets)
+    if table_name is None and len(datasets) == 1:
+        table_name = datasets[0].table_name
     if table_name is None:
-        return None
+        return Answer(answer=_table_prompt(datasets), sources=[], retrieved_contexts=None)
     text = _table_text(settings, conn, collection_id, table_name, question)
     if text is None:
-        return None
+        label = _table_label(table_name, datasets)
+        raise HTTPException(status_code=502, detail=TABLE_FAILED.format(table=label))
     return Answer(answer=text, sources=[], retrieved_contexts=None)
+
+
+def _table_prompt(datasets: list[DatasetSummary]) -> str:
+    """List the tables so the user can name the one the question is about."""
+    lines = [f"{n}. {_dataset_label(d)}" for n, d in enumerate(datasets, start=1)]
+    return "\n".join([NAME_A_TABLE, *lines])
+
+
+def _table_label(table_name: str, datasets: list[DatasetSummary]) -> str:
+    """Return the user-facing label of a table (its file and sheet), never the stored name."""
+    for dataset in datasets:
+        if dataset.table_name == table_name:
+            return _dataset_label(dataset)
+    return "the table"
+
+
+def _dataset_label(dataset: DatasetSummary) -> str:
+    """Return a table's file name and sheet."""
+    return f"{dataset.filename} ({dataset.sheet_name})"
 
 
 def _answer_summary(
@@ -288,12 +327,15 @@ def _answer_summary(
     document = document_for(decision, documents)
     if document is None:
         return Answer(answer=_document_prompt(documents), sources=[], retrieved_contexts=None)
+    focus = summary_focus(settings, question, document.filename)
+    if focus == "off_topic":
+        return Answer(answer=OFF_TOPIC_REPLY, sources=[], retrieved_contexts=None)
     texts = _document_texts(settings, document.document_id)
     if not texts:
         text = SUMMARY_NO_TEXT.format(filename=document.filename)
         return Answer(answer=text, sources=[], retrieved_contexts=None)
     try:
-        text = answer_summary(settings, question, texts)
+        text = _summary_text(conn, settings, document.document_id, question, texts, focus)
     except Exception as error:  # no hybrid fallback: a failed summary is reported as one
         logger.exception("summary_answer_failed")
         detail = SUMMARY_FAILED.format(filename=document.filename, error=type(error).__name__)
@@ -301,19 +343,60 @@ def _answer_summary(
     return Answer(answer=f"## {document.filename}\n\n{text}", sources=[], retrieved_contexts=None)
 
 
+def _summary_text(
+    conn: psycopg.Connection, settings: Settings, document_id: str, question: str,
+    texts: list[str], focus: Focus,
+) -> str:
+    """Answer a summary question: the stored generic summary, or tree_summarize for a focus."""
+    if focus != "generic":
+        return answer_summary(settings, question, texts)
+    return generic_summary(
+        conn, document_id, texts, summary_model(settings),
+        lambda generic: answer_summary(settings, generic, texts),
+    )
+
+
 def _stream_summary(
     conn: psycopg.Connection, settings: Settings, collection_id: UUID, decision: RouteDecision,
     documents: list[DocumentSummary], question: str,
 ) -> Iterator[str] | None:
-    """Stream the summary of the named document: heading, then the summary text."""
+    """Stream the summary of the named document: heading, then the summary text.
+
+    A question about another work or topic gets the off-topic reply with no summary call. A
+    generic question is answered from the stored summary (written first on a miss) and sent
+    as one piece; a focused question streams tree_summarize's last call. A failed summary call
+    is streamed as a 502 error (no fallback to document search).
+    """
     document = document_for(decision, documents)
     if document is None:
         return iter([_document_prompt(documents)])
+    focus = summary_focus(settings, question, document.filename)
+    if focus == "off_topic":
+        return iter([OFF_TOPIC_REPLY])
     texts = _document_texts(settings, document.document_id)
     if not texts:
         return iter([SUMMARY_NO_TEXT.format(filename=document.filename)])
-    deltas = stream_summary(settings, question, texts)
-    return _framed(f"## {document.filename}\n\n", deltas, "")
+    try:
+        return _summary_deltas(conn, settings, document, question, texts, focus)
+    except Exception as error:  # no hybrid fallback: a failed summary is reported as one
+        logger.exception("summary_answer_failed")
+        detail = SUMMARY_FAILED.format(filename=document.filename, error=type(error).__name__)
+        return _raised(HTTPException(status_code=502, detail=detail))
+
+
+def _summary_deltas(
+    conn: psycopg.Connection, settings: Settings, document: DocumentSummary, question: str,
+    texts: list[str], focus: Focus,
+) -> Iterator[str]:
+    """Return the heading and summary text: the stored generic one, or a streamed focused one."""
+    heading = f"## {document.filename}\n\n"
+    if focus == "generic":
+        text = generic_summary(
+            conn, document.document_id, texts, summary_model(settings),
+            lambda generic: answer_summary(settings, generic, texts),
+        )
+        return iter([heading, text])
+    return _framed(heading, stream_summary(settings, question, texts), "")
 
 
 def _document_texts(settings: Settings, document_id: str) -> list[str]:
@@ -351,7 +434,8 @@ def _table_text(
         result = answer_from_dataset(
             settings=settings,
             llm=build_plan_llm(
-                settings, settings.table_sql_thinking_level, settings.table_sql_model
+                settings, settings.table_sql_thinking_level, settings.table_sql_model,
+                settings.table_sql_model_timeout_ms,
             ),
             app_conn=conn,
             collection_id=collection_id,
@@ -371,15 +455,16 @@ def _answer_multistep(
 ) -> Answer:
     """Plan the sub-questions, run them, and write one answer from the checked results.
 
-    If planning fails, the question uses document search. With include_contexts, the passages
-    the document steps retrieved are returned in retrieved_contexts (for evals).
+    Raises a 502 when planning fails (no document-search fallback). With include_contexts, the
+    passages the document steps retrieved are returned in retrieved_contexts (for evals).
     """
     results = _run_multistep(conn, embedder, collection_id, body, datasets, documents, settings)
     if results is None:
-        return answer_documents(conn, embedder, collection_id, body, include_contexts, settings)
+        raise HTTPException(status_code=502, detail=PLAN_FAILED)
     text = synthesize(
         build_plan_llm(
-            settings, settings.plan_synthesis_thinking_level, settings.plan_synthesis_model
+            settings, settings.plan_synthesis_thinking_level, settings.plan_synthesis_model,
+            settings.synthesis_timeout_ms,
         ),
         body.query,
         results,
@@ -407,20 +492,19 @@ def _stream_multistep(
     """Plan, run the steps, and stream the answer, with a status note before each stage.
 
     Runs while the response streams, so the request's connection is closed: it opens its
-    own. When planning fails, the documents answer the question instead.
+    own. When planning fails, it raises a 502 that the chat sends as an error event.
     """
     yield ChatStatus(STATUS_PLANNING)
     with psycopg.connect(settings.database_url, autocommit=True) as conn:
         plan = _plan(conn, body, datasets, documents, settings)
         if plan is None:
-            yield ChatStatus(STATUS_DOCUMENTS)
-            yield answer_documents(conn, embedder, collection_id, body, False, settings).answer
-            return
+            raise HTTPException(status_code=502, detail=PLAN_FAILED)
         run_step = _step_runner(conn, embedder, collection_id, body, plan, datasets, settings)
         results = yield from _step_events(plan, run_step, settings.plan_max_parallel_steps)
     yield ChatStatus(STATUS_WRITING)
     llm = build_plan_llm(
-        settings, settings.plan_synthesis_thinking_level, settings.plan_synthesis_model
+        settings, settings.plan_synthesis_thinking_level, settings.plan_synthesis_model,
+        settings.synthesis_timeout_ms,
     )
     yield from synthesize_stream(llm, body.query, results)
 
@@ -522,7 +606,10 @@ def _table_step(
     if any(name is None for name in names):
         return StepResult(step=step, status="failed")
     question = fill_question(step.question, {name: f"${name}" for name in inputs})
-    llm = build_plan_llm(settings, settings.table_sql_thinking_level, settings.table_sql_model)
+    llm = build_plan_llm(
+        settings, settings.table_sql_thinking_level, settings.table_sql_model,
+        settings.table_sql_model_timeout_ms,
+    )
     if step.join_tables:
         aliases = table_aliases(datasets)
         result = answer_from_datasets(

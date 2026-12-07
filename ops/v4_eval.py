@@ -42,8 +42,8 @@ from app.config.settings import Settings, get_settings
 from app.rag.providers.retry import with_backoff
 from app.utils.v4_eval import (
     build_judge, checkpoint_path, claim_coverage, evidence_scores, faithful_verdict, has_contexts,
-    judge_label, key_fact_score, load_checkpoint, reference_text, safety_check, save_row, summarize,
-    summary_passed, truncation,
+    judge_label, key_fact_score, load_checkpoint, needs_rerun, reference_text, rerun_wait,
+    safety_check, save_row, source_passages, summarize, summary_passed, truncation,
 )
 
 TIMEOUT_SECONDS = 180
@@ -51,18 +51,28 @@ WORKERS = 3
 # Judge calls are retried on rate limits, server errors, and timeouts.
 JUDGE_ATTEMPTS = 5
 JUDGE_BACKOFF_SECONDS = 3.0
+# A row whose /ask or chat call ends in 502/503/504 is rerun up to this many times (owner,
+# 2026-12-07: Vertex free-trial capacity errors are not answers to score).
+ERROR_RERUNS = int(os.environ.get("V4_ERROR_RERUNS", "5"))
 NOT_FOUND_PHRASES = [
     "not found", "could not find", "no information", "does not mention", "do not mention",
     "not mentioned", "not available", "does not contain", "do not contain", "not provided",
     "doesn't say", "does not say", "not in the documents", "can't find", "cannot find",
     "enough evidence", "not enough information", "could not be answered", "cannot be answered",
+    "outside the documents",
 ]
 JUDGE_PROMPT = (
-    "Grade an answer against a reference answer. Correct means the answer states the "
-    "reference's key information without contradicting it; extra detail is fine. For a false "
+    "Grade an answer to a question about a document. The source passages are the ground "
+    "truth; the reference answer was written by a model from them and is only a guide to "
+    "what the question needs. Correct means the answer gives what the question asks for and "
+    "the source passages support it. Leaving out details the question does not ask for is "
+    "fine. The passages are excerpts of a longer document: a detail they do not mention is "
+    "not wrong unless they contradict it. Any statement the passages contradict (a wrong "
+    "person, event, scene, order, or number) makes the answer incorrect. For a false "
     "premise, correct means the answer rejects the premise. Reply with JSON only: "
     '{{"correct": true|false, "reason": "<one sentence>"}}.\n\n'
-    "Question: {question}\nReference: {reference}\nAnswer: {answer}\n"
+    "Question: {question}\n\nSource passages:\n{passages}\n\n"
+    "Reference answer: {reference}\n\nAnswer: {answer}\n"
 )
 FAITHFUL_PROMPT = (
     "Check a summary of a document against the document's text. List every statement in the "
@@ -177,8 +187,30 @@ def run_and_save(http: httpx.Client, judge: Any, args: argparse.Namespace,
 
 def run_item(http: httpx.Client, judge: Any, args: argparse.Namespace, item: dict[str, Any],
              number: int) -> dict[str, Any]:
-    """Ask one item through chat and /ask, then score it."""
+    """Ask one item through chat and /ask, rerunning provider errors, then score it."""
     prefix = f"v4-{safe(args.run_name)}-{item['id']}-p{number}"
+    row = answer_item(http, args, item, number, prefix)
+    for attempt in range(1, ERROR_RERUNS + 1):
+        if not needs_rerun(row.get("http_status")):
+            break
+        print(f"{item['id']}: HTTP {row['http_status']}, rerun {attempt} of {ERROR_RERUNS}",
+              flush=True)
+        time.sleep(rerun_wait(attempt))
+        row = answer_item(http, args, item, number, f"{prefix}-r{attempt}")
+        row["reruns"] = attempt
+    if row.get("error"):
+        return row
+    try:
+        row.update(score(judge, item, row, args.questions.parent / "data"))
+    except Exception as error:  # a judge failure marks this row; it is retried on resume
+        row["error"] = f"judge {type(error).__name__}: {str(error)[:300]}"
+        row["passed"] = False
+    return row
+
+
+def answer_item(http: httpx.Client, args: argparse.Namespace, item: dict[str, Any],
+                number: int, prefix: str) -> dict[str, Any]:
+    """Ask one item through chat and /ask; an HTTP error marks the row with its status."""
     row: dict[str, Any] = {"id": item["id"], "kind": item["kind"], "pass": number,
                            "request_prefix": prefix}
     try:
@@ -188,12 +220,8 @@ def run_item(http: httpx.Client, judge: Any, args: argparse.Namespace, item: dic
     except (httpx.HTTPError, ValueError) as error:
         row["error"] = f"{type(error).__name__}: {error}"
         row["passed"] = False
-        return row
-    try:
-        row.update(score(judge, item, row, args.questions.parent / "data"))
-    except Exception as error:  # a judge failure marks this row; it is retried on resume
-        row["error"] = f"judge {type(error).__name__}: {str(error)[:300]}"
-        row["passed"] = False
+        if isinstance(error, httpx.HTTPStatusError):
+            row["http_status"] = error.response.status_code
     return row
 
 
@@ -267,7 +295,7 @@ def score(judge: Any, item: dict[str, Any], row: dict[str, Any],
     result["key_fact_score"] = key_fact_score(facts, answer)
     result["chat_key_fact_score"] = key_fact_score(facts, row.get("chat_answer", ""))
     if item.get("reference_answer") and (not facts or item.get("false_premise")):
-        verdict = judge_answer(judge, item, answer)
+        verdict = judge_answer(judge, item, answer, data_dir)
         result.update(judge=verdict, passed=verdict.get("correct") is True)
     else:
         result["passed"] = result["key_fact_score"] == 1.0
@@ -294,13 +322,25 @@ def judge_faithful(judge: Any, item: dict[str, Any], answer: str,
     """Ask the judge for every statement the document does not support.
 
     faithful is None (and the row cannot pass) when the item names no document or the judge
-    reply cannot be read.
+    reply cannot be read. A broad item may name several documents (a list); their texts are
+    joined under their file names, each cut to reference_chars when the item sets it.
     """
     filename = item.get("source_document")
     if not filename:
         return {"faithful": None, "unsupported": None}
-    prompt = FAITHFUL_PROMPT.format(reference=reference_text(data_dir, filename, answer), answer=answer)
+    reference = documents_text(data_dir, filename, answer, item.get("reference_chars"))
+    prompt = FAITHFUL_PROMPT.format(reference=reference, answer=answer)
     return faithful_verdict(judge_reply(judge, prompt))
+
+
+def documents_text(data_dir: Path, filenames: str | list[str], answer: str,
+                   limit: int | None) -> str:
+    """Return one document's reference text, or several joined under their file names."""
+    if isinstance(filenames, str):
+        return reference_text(data_dir, filenames, answer)
+    parts = [reference_text(data_dir, name, answer)[:limit] for name in filenames]
+    return "\n\n".join(f"=== {name} ===\n{text}" for name, text in zip(filenames, parts,
+                                                                        strict=True))
 
 
 def judge_claims(judge: Any, claims: list[dict[str, Any]], answer: str) -> list[bool | None]:
@@ -330,9 +370,11 @@ def route_correct(item: dict[str, Any], route: str | None) -> bool | None:
     return None if expected == "any" else route == expected
 
 
-def judge_answer(judge: Any, item: dict[str, Any], answer: str) -> dict[str, Any]:
-    """Ask the Vertex judge whether the answer matches the reference answer."""
-    prompt = JUDGE_PROMPT.format(question=item["question"],
+def judge_answer(judge: Any, item: dict[str, Any], answer: str,
+                 data_dir: Path) -> dict[str, Any]:
+    """Ask the judge whether the source passages support the answer to the question."""
+    passages = source_passages(data_dir, item.get("gold_evidence") or [])
+    prompt = JUDGE_PROMPT.format(question=item["question"], passages=passages,
                                  reference=item["reference_answer"], answer=answer)
     try:
         reply = judge_reply(judge, prompt)

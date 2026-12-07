@@ -112,8 +112,10 @@ class Settings(BaseSettings):
     chunk_chars: int = Field(800, validation_alias="CHUNK_CHARS")
     chunk_overlap_chars: int = Field(100, validation_alias="CHUNK_OVERLAP_CHARS")
     embed_batch_size: int = Field(32, validation_alias="EMBED_BATCH_SIZE")
-    # Table files (CSV, XLSX, XLS, JSON): characters per search chunk of compact row lines
-    table_chunk_chars: int = Field(1500, ge=200, le=8000, validation_alias="TABLE_CHUNK_CHARS")
+    # Table files: most distinct values of one varied text column (tickers, names) on its card
+    table_card_max_values: int = Field(
+        10000, ge=0, le=100000, validation_alias="TABLE_CARD_MAX_VALUES"
+    )
     # Docling HybridChunker: token budget per chunk and the tokenizer model that counts tokens
     docling_max_tokens: int = Field(512, validation_alias="DOCLING_MAX_TOKENS")
     docling_tokenizer: str = Field(
@@ -303,6 +305,14 @@ class Settings(BaseSettings):
     table_sql_model: str = Field("", validation_alias="TABLE_SQL_MODEL")
     planner_model: str = Field("", validation_alias="PLANNER_MODEL")
     plan_synthesis_model: str = Field("", validation_alias="PLAN_SYNTHESIS_MODEL")
+    # Per-call model timeouts (ms) for the planner (and value extraction), table SQL, and the
+    # multistep final answer. Their prompts are long, and at the 30 s GENERATION_TIMEOUT_MS
+    # default Vertex answered 504 twice and the 60 s retry budget ran out (M10, 2026-12-07).
+    plan_timeout_ms: int = Field(60_000, ge=1000, validation_alias="PLAN_TIMEOUT_MS")
+    table_sql_model_timeout_ms: int = Field(
+        60_000, ge=1000, validation_alias="TABLE_SQL_MODEL_TIMEOUT_MS"
+    )
+    synthesis_timeout_ms: int = Field(60_000, ge=1000, validation_alias="SYNTHESIS_TIMEOUT_MS")
     # Gemini thinking level for the plan call, and for the value-extraction and final-answer
     # calls. Measured 2026-12-04: low cut the plan call from about 4.6 s to 1.5 s with the same
     # plans; minimal cut the final answer from about 1.3 s to 0.6 s.

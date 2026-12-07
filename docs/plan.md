@@ -2,11 +2,13 @@
 
 Build a private workspace that ingests documents, answers with verifiable citations, and performs exact calculations over structured data. Start with a working local flow and promote the same containers through Google Cloud staging and production. The [architecture](architecture.md) defines the API contracts, cache identities, and activation rules.
 
-## Proposed repository layout
+## Repository layout
+
+Paths marked *planned* do not exist yet.
 
 | Path | Responsibility |
 |---|---|
-| `apps/web/` | Next.js workspace, upload and chat UI, citations, charts |
+| `apps/web/` | Next.js workspace: collection setup and upload page, chat page with citations and the documents panel (charts planned) |
 | `src/app/api/` | HTTP app: `main.py` (FastAPI entry point) and `routes.py` (all routes: collections, uploads, search, answers) |
 | `src/app/schema/` | Pydantic request, response, and provider payload models (`models.py`) |
 | `src/app/config/` | Settings loaded from environment variables and `.env` (`settings.py`) |
@@ -14,18 +16,21 @@ Build a private workspace that ingests documents, answers with verifiable citati
 | `src/app/db/` | PostgreSQL migration runner (`migrate.py`) |
 | `src/app/rag/storage/document_storage.py` | Original-file storage adapters (local folder now, cloud later) |
 | `src/app/rag/` | Extraction and chunking (`services/pipeline.py`), indexing (`ingestion/`), retrieval (`retrieval/`) |
-| `src/app/api/question_router.py`, `src/app/rag/routing/` | Follow-up rewriter (`rewriter.py`), router (`classifier.py`), summary route, plan-and-execute (`planner.py`, `executor.py`) |
-| `src/app/rag/structured/` | Typed tables and child tables at ingest, per-collection access, SQL guard and table SQL, table facts for summaries |
+| `src/app/api/question_router.py`, `src/app/rag/routing/` | Follow-up rewriter (`rewriter.py`), router (`classifier.py`), summary route and stored generic summaries (`summary.py`, `summary_cache.py`), plan-and-execute (`planner.py`, `executor.py`) |
+| `src/app/rag/structured/` | Typed tables and child tables at ingest, table cards for search, SQL guard and table SQL |
+| `src/app/rag/graph/`, `src/app/rag/storage/graph_store.py` | Neo4j knowledge graph: build, retrieval branch, collection communities for the broad route |
+| `src/app/guardrails/` | NeMo Guardrails question, answer, and document rails; injection scan; leak check |
+| `src/app/mcp/` | Local stdio MCP server over the HTTP API |
 | `src/app/utils/eval_checks.py` | Deterministic eval checks: route, expected values, not-found answers |
 | `src/app/workers/tasks.py` | Celery tasks: heartbeat and the per-document indexing job |
 | `src/app/rag/storage/vectorstore.py` | OpenSearch chunk index: LlamaIndex vector store on the native client |
 | `src/app/rag/providers/embedder.py` | Jina embedding client (reranking uses LlamaIndex's Jina package in `retrieval.py`) |
-| `src/app/observability/` | Structured JSON logging |
+| `src/app/observability/` | JSON logs, metrics, stage timings, `llm_usage` cost logging, Langfuse tracing |
 | `src/app/db/migrations/` | PostgreSQL schema and migrations (run by `db/migrate.py`) |
 | `src/tests/` | Unit and integration fixtures, including synthetic PDFs and spreadsheets |
-| `evals/` | Versioned datasets, metric runners, reports, and regression thresholds |
-| `ops/` | Docker Compose, Kubernetes manifests, collector settings, and dashboard definitions |
-| `infra/terraform/` | Cloud resources, with separate staging and production environments |
+| `evals/` | Versioned datasets (`v2`, `v3`, `v4`) and reports; runners are in `ops/` (`rag_eval.py`, `sql_eval.py`, `v4_eval.py`) |
+| `ops/` | Docker Compose, the API Dockerfile, Prometheus and Grafana config, eval and backfill scripts; Kubernetes manifests *planned* |
+| `infra/terraform/` | *Planned:* cloud resources, with separate staging and production environments |
 
 ## 1. Prove the local document workflow
 
@@ -40,10 +45,14 @@ Build a private workspace that ingests documents, answers with verifiable citati
 ## 2. Make ingestion repeatable and private
 
 - [ ] Add production authentication, workspace membership checks, and consistent authorization for uploads, jobs, chat, datasets, and citations.
+  - Status: partly built. The API verifies a Google ID token in `Authorization: Bearer` and maps it to a user (`api/google_identity.py`, `api/auth.py`); without a token it acts as the dev user only when `ALLOW_DEV_USER` is on and not in cloud mode. Every collection route calls `authorize_collection` (unknown and unauthorized both return 404; writes need `owner` or `editor`). Not built: sign-in in the web app.
 - [ ] Implement resumable Cloud Storage uploads, quota reservations, and pinned object generations. Allow a browser to skip a duplicate upload only when the caller can read an existing source containing those bytes and can add documents to the destination collection. Otherwise use the normal upload and verification flow. Add deletion with reference-aware cleanup.
 - [ ] Scope recent-turn Redis memory to the authorized conversation, expire it with a TTL, and rebuild it from committed PostgreSQL messages on a miss. Recheck access before returning history or using cached turns.
+  - Status: conversation memory runs from PostgreSQL (`ChatSummaryMemoryBuffer` over `conversation_memory`, reseeded from the transcript). The Redis turn cache is not built; Redis is only the Celery broker.
 - [ ] Add `POST /collections/{collection_id}/documents/{document_id}/reingest` and a UI action for reprocessing a stored document, for example after a transcript correction or a chunking change. Read the pinned original by document ID. Persist extraction, enrichment, and embedding cache keys so the worker can reuse valid results. Instrument external dependency calls so tests can count them.
+  - Status: partly built. `POST .../reingest` and `POST .../retry` exist, and the chat page's Documents panel has a reindex button. Reingest clears the old chunks and runs the full pipeline again; extraction and embedding caches are not built, so it repeats the provider calls.
 - [ ] Implement staged runs, durable outbox dispatch, bounded retries, and fenced activation. Claim each missing artifact with a renewable database lease before calling a provider. Reconcile expired claims and check for committed results before retrying. Reuse provider idempotency keys where supported and record attempts for the crash window between provider success and local commit.
+  - Status: the job and outbox row are written in one transaction (`db/jobs.py`); the `artifacts` table and lease columns exist in migration 0001. Not built: the lease protocol, a separate outbox publisher, the reconciler, and fenced activation.
 - [ ] Add a collection settings action to migrate embedding profiles. Stage vectors of the target dimensions separately, reconcile uploads, edits, and deletions during the build, then atomically activate the matching query profile and index.
 - [ ] **Acceptance** — Repeat the same upload through the browser as an authorized reader and verify zero file bytes transferred. A user with access only to a different collection in the same workspace gets the ordinary upload flow and cannot infer a hash match, link the protected source, or read its contents. Repeat with a second workspace. Reingest an already indexed document and verify zero new embedding calls.
 - [ ] **Recovery checks** — Deliver overlapping jobs for the same missing artifact and verify one calculation while the lease is valid. Kill a worker before its provider call and after provider success but before commit. Verify lease recovery, bounded retries, a single published artifact, and observable potentially repeated charges when provider idempotency is unavailable.
@@ -58,7 +67,7 @@ Build a private workspace that ingests documents, answers with verifiable citati
 - [ ] Add a handwriting option and page selection. Route marked pages to Document AI, preserve confidence and bounding boxes where available, and support corrected transcripts through reingestion.
 - [ ] Compare the baseline with question-enriched chunks on the frozen milestone 1 cases, using identical retrieval settings. Add independently labeled scan cases before tuning OCR. Adopt one enrichment only if the held-out benchmark shows a gain worth its cost. Consider parent expansion when missed answers require more section context.
 - [ ] Add a summary route for one document at a time. Route `summary` summarizes the document the router names, answering with LlamaIndex `SummaryIndex` + `tree_summarize` over every chunk of the document at question time (2026-12-07; the ingest-time `TreeIndex` was removed). Title the answer with the document name, and say when chunks were left out. Parts are read in document order. Count its LLM calls in tests, record its cost, and note the re-upload limit for chunks indexed before `chunk_index`. Before production, decide whether to cache summaries per question and document.
-  - Status: built. The summary route is kept only when the same router call says the user wants a whole document summarized (`whole_document` ≥ 0.5); otherwise the question uses `hybrid`. Summary calls are not counted in the cost metrics yet.
+  - Status: built. The router picks `summary` with its route label (the `whole_document` score was removed on 2026-12-07) and names the document; table files are never summarized. A plain "summarize X" question is served from a stored generic summary per document (`summary_cache.py`, migration 0012; identity = chunk texts + model + `SUMMARY_VERSION`), so caching is decided for generic questions; focused questions still run `tree_summarize` each time. A failed summary returns HTTP 502 (no hybrid fallback). Summary calls are logged in `llm_usage` (stages `summary`, `summary_focus`).
 - [ ] **Small-collection full-text mode** (owner's idea, 2026-12-06; planned, not built). When all of a collection's ready documents fit in the model's context window, skip search and rerank and give the answer model every chunk, in document order.
   - Why: retrieval is where multihop and "list everything" questions lose evidence. Whole-document context removes that failure for small collections.
   - Ingestion stays. Chunks are what citations point at, tables still go to SQL, and a collection that grows past the limit falls back to hybrid search with no re-ingest.
@@ -69,9 +78,9 @@ Build a private workspace that ingests documents, answers with verifiable citati
   - Eval: rerun v4 on the two small collections only (the novel is about 490 chunks, about 400k characters, so it sits at the edge; test it with the limit raised). Compare pass rate, latency and cost per question with hybrid. Keep the mode only if multihop and "list all" items improve without a latency regression.
   - Risks: long-context models drop details in the middle of a very long prompt, citations can point at the wrong chunk when many are near-duplicates, and latency rises with prompt size. The eval decides.
 - [ ] Route every question (`/ask` and chat) with one router call to exactly one of `hybrid` (document search), `sql` (one table), `summary` (one whole document), or `multistep` (plan-and-execute over tables, documents, or both). Fall back to `hybrid` on any unknown or failed route, and return the route in the `/ask` response. Measure route accuracy on a labeled eval set.
-  - Status: built (2026-12-04). Router check on the demo collection: 14 of 15 routes as expected. Route accuracy on `evals/v2/questions.json` is measured by `make eval-run`.
+  - Status: built (2026-12-04). Since 2026-12-07 an unknown route still falls back to `hybrid`, but a failed table query, plan, or summary returns HTTP 502 instead (owner's decision). Router check on the demo collection: 14 of 15 routes as expected. Route accuracy on `evals/v2/questions.json` is measured by `make eval-run`.
 - [ ] Graph RAG (owner lifted the deferral, 2026-12-06; no `graph` route): Neo4j holds the knowledge graph only; chunks, vectors, BM25 and tables stay in OpenSearch and PostgreSQL.
-  - Status: built, pilot on the v4 novel only; not committed. Ingest-time graph build (`rag/graph/build.py`: small-model entity paths, entity names embedded, chunk-to-entity links, identity cache, `GRAPH_ENABLED`, `make graph`). Graph is a third branch in `fused_search` (`RETRIEVAL_GRAPH_WEIGHT` 0 = off; the router's `multihop` flag uses `RETRIEVAL_GRAPH_MULTIHOP_WEIGHT` and more candidates). Per-document community summaries are built; GraphRAG global search over them was removed on 2026-12-07 (unused).
+  - Status: built and committed, pilot on the v4 novel only. A trial `broad` route over collection-wide community reports is built behind `GRAPH_BROAD_ROUTE` (off by default, not measured yet). Ingest-time graph build (`rag/graph/build.py`: small-model entity paths, entity names embedded, chunk-to-entity links, identity cache, `GRAPH_ENABLED`, `make graph`). Graph is a third branch in `fused_search` (`RETRIEVAL_GRAPH_WEIGHT` 0 = off; the router's `multihop` flag uses `RETRIEVAL_GRAPH_MULTIHOP_WEIGHT` and more candidates). Per-document community summaries and GraphRAG global search over them were removed on 2026-12-07 (unused).
   - Eval so far: novel_multihop 20/28 (71%, was 36%), novel_hard 9/10; summary 3/7, equal to the fixed tree, with lower claim coverage (0.62 vs 0.78). Multihop latency p50 16-22 s is over the 9.3 s budget. No graph-off control yet.
   - Next: graph-off control; fewer or timed parallel map calls (Vertex 504s); add the document's last chunks to the merge step; graphs for the IRS PDF and CSV; similarity cutoff for seed entities; later, decide on replacing OpenSearch with Neo4j.
 - [ ] Add a bounded vision path for retrieved charts or ambiguous handwriting. Trial ColPali only if visual pages frequently miss candidate retrieval.
@@ -84,9 +93,9 @@ Build a private workspace that ingests documents, answers with verifiable citati
 ## 4. Compute exact spreadsheet answers
 
 - [ ] Parse CSV and XLSX into versioned typed tables with dataset schema, units, source rows, and import warnings. Add dataset descriptions to scoped retrieval.
-  - Status: CSV and XLSX are parsed into typed `dataset_tables` (migration `0007`, `rag/structured/parse.py`). Not found: dataset versioning, units or currency, and dataset descriptions in scoped retrieval.
+  - Status: CSV, XLSX, XLS, and JSON are parsed into typed `dataset_tables` (migration `0007`, `rag/structured/parse.py`), with child tables for nested list and record cells. Each sheet gets a table card in the search index (columns, types, value lists, sample rows; never the rows), which serves as the dataset description in scoped retrieval (2026-12-07). Not built: dataset versioning, units or currency.
 - [ ] Pin the analysis request, SQL execution, chart, and citations to one authorized dataset version. Validate aggregates, filters, groups, and period comparisons and translate them to bounded read-only SQL. Preserve duplicates unless the request defines a deduplication rule. Count missing numeric cells separately and preserve zeroes. Ask for clarification before aggregating mixed currencies. Flag missing or known-stale formula values and request a recalculated value before computing an affected result.
-  - Status (2026-12-05): table questions run model-written SQL on PostgreSQL, checked by a sqlglot guard and run under a per-collection read-only role with bound parameters, a time limit, and a row cap (CLAUDE.md). Model-written SQL is the accepted design. Not done: dataset version pinning, and the missing-value, currency, and formula rules.
+  - Status (2026-12-05): table questions run model-written SQL on PostgreSQL, checked by a sqlglot guard and run under a per-collection read-only role with bound parameters, a time limit, and a row cap (CLAUDE.md). Model-written SQL is the accepted design. Since 2026-12-07 a failed table query returns HTTP 502 instead of a document-search answer. Not done: dataset version pinning, and the missing-value, currency, and formula rules.
 - [ ] Return computed results with provenance and filters. Render charts from the computed data. Add a combined path that uses computed results to find explanatory passages.
   - Status: the combined path is the `multistep` route (plan-and-execute; table values feed later steps as SQL parameters). Not done: provenance, applied filters, and charts in the response.
 - [ ] **Acceptance** — Calculate monthly spend by department and identify the largest month-over-month increase. Verify exact amounts, the displayed chart, and citation provenance. Cover missing values, duplicates, ambiguous periods, mixed currencies, and cross-workspace access. Ask a mixed question and verify independent citations for the calculation and explanation.
@@ -99,10 +108,12 @@ Build a private workspace that ingests documents, answers with verifiable citati
 - [ ] Add a small Ragas CI run and a scheduled full run. Pin models and experiment settings, establish a human-reviewed baseline, and publish results per document slice. Keep deterministic citation and numeric tests in the regular suite.
   - Status: `make eval-run` scores labeled sets with deterministic checks (route, values, not-found) plus Ragas on document, summary, and multistep answers. Not done: the CI run, the scheduled run, and a reviewed baseline.
 - [ ] Add Prometheus scraping and Grafana dashboards for API and workers, covering request, error, latency, queue age, retry, and cache-hit metrics. Keep Flower private. Add OpenTelemetry tracing with trace IDs attached to structlog output. Add Langfuse for LLM and retrieval traces with raw question, passage, and answer text (owner's decision, 2026-12-05; credentials and embeddings excluded).
-  - Status: metrics are built. OpenTelemetry instruments in `observability/metrics.py` export to Prometheus when `APP_MODE=local` (API on port 9464, each worker child on 9464 plus its pool index) and to Cloud Monitoring otherwise. Prometheus and Grafana run in Compose; the dashboard is `ops/grafana/dashboards/rag-overview.json`. Scrape-time gauges cover queue depth, documents by status, and index freshness. Not built: the Cloud Monitoring path has not run against GCP, embedding cache hit rate, embedding drift, feedback signals, and LangSmith or Langfuse. OpenTelemetry tracing and structured logs also exist (`observability/tracing.py`, `observability/logs.py`).
+  - Status: metrics are built. OpenTelemetry instruments in `observability/metrics.py` export to Prometheus when `APP_MODE=local` (API on port 9464, each worker child on 9464 plus its pool index) and to Cloud Monitoring otherwise. Prometheus and Grafana run in Compose; the dashboard is `ops/grafana/dashboards/rag-overview.json`. Scrape-time gauges cover queue depth, documents by status, and index freshness. Langfuse tracing is built and opt-in (`LANGFUSE_TRACING_ENABLED`; `observability/langfuse_tracing.py`), and every model call is logged as `llm_usage` with tokens and cost. Not built: the Cloud Monitoring path has not run against GCP, embedding cache hit rate, embedding drift, and feedback signals. OpenTelemetry tracing and structured logs also exist (`observability/tracing.py`, `observability/logs.py`).
 - [ ] **Acceptance** — Force an ingestion failure and follow it from the UI job state to worker and API telemetry. Verify that Grafana displays application and span-derived metrics, including cache hits. Inspect hosted traces for private data and demonstrate how evaluation identifies extraction, retrieval, and answer failures.
 
 ## 6. Deploy and verify on Google Cloud
+
+Status: not started. There is no `infra/terraform/` or Kubernetes manifests yet. The code already has the cloud seams: `APP_MODE=cloud` (`Settings.is_cloud`), a Cloud Storage adapter, Vertex AI for Gemini (`GEMINI_VERTEX`), and Cloud Monitoring export for metrics.
 
 - [ ] Use Terraform to provision VPC, GKE, Cloud SQL for PostgreSQL, separate Redis broker and cache capacity, private buckets, Artifact Registry, Secret Manager, workload identities, and alert policies. Keep state remote and environments separate.
 - [ ] Add deployment manifests for UI, API, Celery workers, outbox publisher and reconciler, collector, and Flower. Set `APP_MODE=cloud` on GKE and configure OpenTelemetry export to Cloud Monitoring, Cloud Logging, and Cloud Trace. Define Cloud Monitoring alerts for queue age, worker loss, API errors, and saturation. Configure resource limits, readiness, graceful job shutdown, and private operational access.
@@ -114,5 +125,14 @@ Build a private workspace that ingests documents, answers with verifiable citati
 ## 7. Expand supported sources
 
 - [ ] Add PPTX and expand table or layout extraction based on evaluation. Add URL ingestion with public URL restrictions, redirect and destination validation, limits, and source tracking.
+  - Status: PPTX, DOCX, HTML, EPUB, Markdown, TXT, and images are accepted (`ALLOWED_EXTENSIONS`) and parsed by Docling or the plain reader. URL ingestion is not built.
 - [ ] Add Google Drive, OneDrive, and SharePoint connectors. Specify whether each flow imports a snapshot or synchronizes changes. Test token expiry, source deletion, and authorization revocation for synchronized files.
 - [ ] **Acceptance** — Import each supported source, show provenance, and confirm edits or access changes propagate according to the selected connector behavior.
+
+## Built outside the milestones
+
+These were added at the owner's request and are documented in [architecture.md](architecture.md).
+
+- Prompt-injection guard rails with NeMo Guardrails: question rail, `/ask` answer rail, ingest-time document scan, deterministic leak check (2026-12-06).
+- Local stdio MCP server (`src/app/mcp/`, `make mcp-install`) that exposes search, ask, list, and ingest tools to Claude Code and Claude Desktop through the HTTP API (2026-12-07).
+- Golden-SQL eval (`make eval-sql`) and the v4 eval (`make eval-v4-run`, novel + finance + scans) with an LLM judge and token and cost reports.

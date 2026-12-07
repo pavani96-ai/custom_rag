@@ -25,12 +25,20 @@ def test_each_stage_model_overrides_plan_model(monkeypatch: pytest.MonkeyPatch) 
     built: list[Any] = []
     monkeypatch.setattr(llm, "build_llm", lambda settings, **kwargs: built.append(kwargs))
     settings = _settings(plan_model="gemini-lite", table_sql_model="gemini-pro")
-    llm.build_plan_llm(settings, "low", settings.table_sql_model)
+    llm.build_plan_llm(settings, "low", settings.table_sql_model, 90_000)
     llm.build_plan_llm(settings, "minimal", settings.plan_synthesis_model)
     assert built == [
-        {"model": "gemini-pro", "thinking_level": "low"},
-        {"model": "gemini-lite", "thinking_level": "minimal"},
+        {"model": "gemini-pro", "thinking_level": "low", "timeout_ms": 90_000},
+        {"model": "gemini-lite", "thinking_level": "minimal", "timeout_ms": 60_000},
     ]
+
+
+def test_stage_timeouts_default_to_sixty_seconds() -> None:
+    """Planner, table SQL, and synthesis calls get 60 s, not the 30 s generation default."""
+    settings = _settings()
+    assert settings.plan_timeout_ms == 60_000
+    assert settings.table_sql_model_timeout_ms == 60_000
+    assert settings.synthesis_timeout_ms == 60_000
 
 
 class _FakeGemini:

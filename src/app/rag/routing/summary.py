@@ -4,8 +4,9 @@ Summary questions need the whole document, not the top few passages. Every chunk
 document is loaded in document order (no cap) and LlamaIndex's SummaryIndex answers with
 tree_summarize: the chunks are packed into as few prompts as the model's context window allows,
 each prompt carries the question, and the partial answers are merged until one is left. When the
-whole document fits in one prompt (usual with Gemini), that is a single model call. Nothing is
-written ahead of time. answer_summary returns the text; stream_summary streams the last call.
+whole document fits in one prompt (usual with Gemini), that is a single model call. A plain
+"summarize X" question is served from a stored generic summary (summary_cache.py). answer_summary
+returns the text; stream_summary streams the last call.
 """
 
 from collections.abc import Iterator
@@ -87,10 +88,15 @@ def _stream_text(response: object) -> Iterator[str]:
     yield str(response)
 
 
+def summary_model(settings: Settings) -> str:
+    """Return the model that writes summary answers."""
+    return settings.summary_answer_model or settings.gemini_model
+
+
 def _summary_llm(settings: Settings) -> LLM:
     """Return the summary model with its own, longer timeout."""
     return build_llm(
-        settings, model=settings.summary_answer_model or settings.gemini_model,
+        settings, model=summary_model(settings),
         thinking_level=settings.summary_thinking_level,
         timeout_ms=settings.summary_answer_timeout_ms,
     )

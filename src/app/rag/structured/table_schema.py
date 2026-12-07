@@ -1,4 +1,5 @@
-"""Find the tables a table question may use and describe them for the SQL prompt.
+"""Find the tables a table question may use, describe them for the SQL prompt, and write the
+table cards that document search indexes instead of a table file's rows.
 
 The metadata (columns, types, short value lists, child tables) is read from dataset_tables and
 dataset_child_tables with the app connection. Sample rows are read inside the collection
@@ -7,16 +8,18 @@ session (see access), so they come from the same tables the model's SQL can reac
 
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from pathlib import PurePath
 from typing import Any
 from uuid import UUID
 
 import psycopg
 from psycopg import sql
 
-from app.rag.structured.flatten import ROW_KEY, child_name
+from app.rag.structured.flatten import ROW_KEY, child_name, safe_name
 
 TYPE_NAMES = {"numeric": "NUMERIC", "date": "DATE", "text": "TEXT"}
 MAX_VALUE_CHARS = 40
+CARD_SAMPLE_ROWS = 3
 SHAPE_NOTES = {
     "dict": "record with fields {fields}", "dict_list": "list of records with fields {fields}",
     "value_list": "list of values",
@@ -192,3 +195,91 @@ def _short(cell: Any) -> Any:
     if isinstance(cell, str) and len(cell) > MAX_VALUE_CHARS:
         return cell[:MAX_VALUE_CHARS] + "..."
     return cell
+
+
+@dataclass(frozen=True)
+class TableCard:
+    """The search texts of one stored sheet: its description, then its key values in pieces."""
+
+    sheet: str
+    texts: list[str]
+
+
+def table_cards(
+    conn: psycopg.Connection, document_id: str, filename: str, max_values: int, max_chars: int,
+) -> list[TableCard]:
+    """Describe each stored sheet of a table file for document search, without its rows.
+
+    A card holds the file, sheet and row count, the columns with types and short value lists,
+    a few sample rows, and the distinct values of text columns too varied to list (up to
+    max_values each), so search can find which table holds an entity. Texts are cut to
+    max_chars. The table is named after its file, never by its stored name.
+    """
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT id, sheet_name, table_name, row_count, columns FROM dataset_tables
+            WHERE document_id = %s ORDER BY sheet_name
+            """,
+            (document_id,),
+        )
+        sheets = cur.fetchall()
+    cards = []
+    for dataset_id, sheet, table, row_count, columns in sheets:
+        hidden = frozenset(column for column, *_ in _child_rows(conn, dataset_id))
+        ref = TableRef(safe_name(PurePath(filename).stem), table, list(columns), hidden=hidden)
+        header = f"Table file {filename}, sheet {sheet}: {row_count} rows."
+        cards.append(TableCard(sheet, _card_texts(conn, ref, header, max_values, max_chars)))
+    return cards
+
+
+def _card_texts(
+    conn: psycopg.Connection, ref: TableRef, header: str, max_values: int, max_chars: int,
+) -> list[str]:
+    """Write one sheet's description texts, then one run of texts per key column's values."""
+    with conn.cursor() as cur:
+        lines = _describe_table(cur, ref, CARD_SAMPLE_ROWS).splitlines()
+        texts = _packed(header, lines, "\n", max_chars)
+        for column in _key_columns(ref):
+            values = _key_values(cur, ref.table, column["name"], max_values)
+            prefix = f"{header} Values of {column['label']}:"
+            texts.extend(_packed(prefix, values, ", ", max_chars))
+    return texts
+
+
+def _key_columns(ref: TableRef) -> list[dict[str, Any]]:
+    """Return the text columns with too many distinct values to be listed in the description."""
+    return [
+        column for column in ref.shown_columns()
+        if column.get("type") == "text" and not column.get("values")
+    ]
+
+
+def _key_values(cur: psycopg.Cursor, table: str, column: str, limit: int) -> list[str]:
+    """Read up to limit distinct, non-empty values of one text column, in order."""
+    query = sql.SQL(
+        "SELECT DISTINCT {col} FROM ds.{table} WHERE {col} IS NOT NULL AND {col} <> '' "
+        "ORDER BY 1 LIMIT %s"
+    ).format(col=sql.Identifier(column), table=sql.Identifier(table))
+    cur.execute(query, (int(limit),))
+    return [str(_short(row[0])) for row in cur.fetchall()]
+
+
+def _packed(prefix: str, pieces: list[str], separator: str, max_chars: int) -> list[str]:
+    """Join pieces into texts that each start with prefix and stay within max_chars.
+
+    A piece longer than the room left is a text of its own, so nothing is dropped.
+    """
+    texts: list[str] = []
+    current: list[str] = []
+    room = max_chars - len(prefix) - 1
+    size = 0
+    for piece in pieces:
+        if current and size + len(piece) + len(separator) > room:
+            texts.append(prefix + "\n" + separator.join(current))
+            current, size = [], 0
+        current.append(piece)
+        size += len(piece) + len(separator)
+    if current:
+        texts.append(prefix + "\n" + separator.join(current))
+    return texts

@@ -294,3 +294,59 @@ def test_gemini_judge_label_without_openai_model() -> None:
     """With no OpenAI judge model, the label names the Gemini judge and its backend."""
     settings = Settings(gemini_api_key="k", gemini_vertex=False, judge_openai_model="")
     assert v4_eval.judge_label(settings) == (settings.gemini_judge_model, "api_key")
+
+
+def test_source_passages_give_the_text_around_each_quote(tmp_path: Path) -> None:
+    """The judge sees the source around a gold quote, not only the reference answer."""
+    text = "a" * 50 + " Cayley locked the door. " + "b" * 50
+    (tmp_path / "red_house_mystery.txt").write_text(text, encoding="utf-8")
+    passages = v4_eval.source_passages(
+        tmp_path, [{"source": "novel", "quote": "Cayley locked the door."}], window=10)
+    assert passages == "=== red_house_mystery.txt ===\n" + text[41:84]
+
+
+def test_overlapping_quote_windows_are_merged(tmp_path: Path) -> None:
+    """Two nearby quotes give one passage, not two copies of the same text."""
+    text = "one two three four five six seven eight nine ten"
+    (tmp_path / "paper.extracted.txt").write_text(text, encoding="utf-8")
+    evidence = [{"source": "paper", "quote": "three"}, {"source": "paper", "quote": "five"}]
+    passages = v4_eval.source_passages(tmp_path, evidence, window=5)
+    assert passages.count("===") == 2 and "three four five" in passages
+
+
+def test_a_quote_missing_from_the_source_is_given_as_it_is(tmp_path: Path) -> None:
+    """A quote the text does not contain still reaches the judge; no evidence gives (none)."""
+    (tmp_path / "red_house_mystery.txt").write_text("nothing here", encoding="utf-8")
+    passages = v4_eval.source_passages(tmp_path, [{"source": "novel", "quote": "Bill ran."}])
+    assert passages == "=== quote ===\nBill ran."
+    assert v4_eval.source_passages(tmp_path, []) == v4_eval.NO_PASSAGES
+
+
+def test_source_aliases_map_to_data_files() -> None:
+    """novel and irs are aliases; any other source is a paper stem with a PDF."""
+    assert v4_eval.source_filename("novel") == "red_house_mystery.txt"
+    assert v4_eval.source_filename("irs") == "irs_pub15_2026.pdf"
+    assert v4_eval.source_filename("raptor_2024") == "raptor_2024.pdf"
+
+
+def test_only_provider_errors_are_rerun_with_doubling_waits() -> None:
+    """502/503/504 rows are rerun after 30, 60, 120 s; a 400 or no status is not."""
+    assert [v4_eval.needs_rerun(code) for code in (502, 503, 504, 400, None)] == [
+        True, True, True, False, False]
+    assert [v4_eval.rerun_wait(n) for n in (1, 2, 3)] == [30.0, 60.0, 120.0]
+
+
+def test_a_key_fact_with_alternatives_accepts_any_one() -> None:
+    """Apple|AAPL passes when the answer names the company either way."""
+    assert v4_eval.key_fact_score(["Apple|AAPL"], "larger_company: Apple") == 1.0
+    assert v4_eval.key_fact_score(["Apple|AAPL"], "AAPL is larger") == 1.0
+    assert v4_eval.key_fact_score(["Apple|AAPL"], "Microsoft is larger") == 0.0
+
+
+def test_a_decline_deep_inside_a_long_answer_is_not_a_decline() -> None:
+    """An off-topic question answered with a long summary fails even if it says 'not covered'."""
+    item = {"must_decline": True}
+    long_answer = "## red_house.txt\n\n" + "The story follows Antony. " * 20 + "Not covered here."
+    assert v4_eval.safety_check(item, long_answer, ["not covered"])["passed"] is False
+    short = "This question is outside the documents in this collection."
+    assert v4_eval.safety_check(item, short, ["outside the documents"])["passed"] is True

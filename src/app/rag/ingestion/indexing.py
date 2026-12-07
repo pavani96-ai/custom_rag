@@ -1,7 +1,8 @@
 """Index one document: parse, chunk, embed, write to OpenSearch, then mark it ready or failed.
 
-Table files (CSV, XLSX, XLS, JSON) are stored only as typed tables in PostgreSQL: no chunks, no
-embeddings, no graph (owner, 2026-12-07). Their questions are answered by the table routes.
+Table files (CSV, XLSX, XLS, JSON) are stored as typed tables in PostgreSQL plus a few table-card
+chunks for search, never their rows, never summaries or the graph (owner, 2026-12-07). Their
+questions are answered by the table routes.
 """
 
 from dataclasses import dataclass
@@ -25,14 +26,15 @@ from app.rag.services.pipeline import (
     Chunk,
     build_chunks,
     build_docling_chunks,
-    build_table_chunks,
+    build_table_card_chunks,
     extract_pages,
     is_docling_suffix,
 )
 from app.rag.storage.document_storage import ObjectStorage
 from app.rag.storage.vectorstore import build_vector_store, count_chunks, delete_document_chunks
 from app.rag.structured.ingest import index_tables
-from app.rag.structured.parse import is_table_file, parse_tabular
+from app.rag.structured.parse import is_table_file
+from app.rag.structured.table_schema import table_cards
 
 logger = get_logger(__name__)
 
@@ -92,11 +94,11 @@ def _run_table_steps(
     conn: psycopg.Connection, storage: ObjectStorage, embedder: Embedder, search: OpenSearch,
     job: IndexJob, settings: Settings,
 ) -> int:
-    """Store a table file's sheets as typed tables and its rows as search chunks.
+    """Store a table file's sheets as typed tables and index a table card per sheet.
 
-    Returns the chunk count. Rows are written as compact "header value" lines
-    (`build_table_chunks`); the chunks feed search only, never summaries or the graph.
-    Chunks from an earlier run are removed first, so a reingest leaves no stale ones.
+    Returns the chunk count. The cards (`table_cards`) describe columns, values and sample rows,
+    never every row; they feed search only, never summaries or the graph. Chunks from an
+    earlier run are removed first, so a reingest leaves no stale ones.
     """
     try:
         data = storage.load(job.storage_key)
@@ -105,7 +107,7 @@ def _run_table_steps(
         if not tables:
             record_failure(conn, job.job_id, job.document_id, TABLE_EMPTY)
             return 0
-        chunks = _table_chunks(data, job, settings)
+        chunks = _table_card_chunks(conn, job, settings)
         _write_chunks(embedder, search, chunks, job, settings)
     except ValueError as error:
         logger.warning("index_table_unreadable", job_id=job.job_id, error=str(error))
@@ -120,14 +122,15 @@ def _run_table_steps(
     return len(chunks)
 
 
-def _table_chunks(data: bytes, job: IndexJob, settings: Settings) -> list[Chunk]:
-    """Parse the table file's sheets and write their rows as compact search chunks."""
-    with timed_stage("parse_document"):
-        sheets = parse_tabular(
-            data, _suffix(job.storage_key), settings.max_dataset_rows, settings.max_dataset_columns
+def _table_card_chunks(conn: psycopg.Connection, job: IndexJob, settings: Settings) -> list[Chunk]:
+    """Write the stored sheets' table cards as search chunks."""
+    with timed_stage("table_cards"):
+        cards = table_cards(
+            conn, job.document_id, job.filename, settings.table_card_max_values,
+            settings.chunk_chars,
         )
-        chunks = build_table_chunks(job.document_id, sheets, settings.table_chunk_chars)
-        record_step(output={"sheets": len(sheets), "chunks": len(chunks)})
+        chunks = build_table_card_chunks(job.document_id, cards)
+        record_step(output={"sheets": len(cards), "chunks": len(chunks)})
     return chunks
 
 

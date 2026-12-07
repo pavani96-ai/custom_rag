@@ -58,13 +58,18 @@ def thinking_config(level: ThinkingLevel | None) -> types.GenerateContentConfig 
     )
 
 
-def build_plan_llm(settings: Settings, thinking_level: ThinkingLevel, stage_model: str = "") -> LLM:
+def build_plan_llm(
+    settings: Settings, thinking_level: ThinkingLevel, stage_model: str = "",
+    timeout_ms: int | None = None,
+) -> LLM:
     """Return the model for a plan-and-execute call: the stage's own model, else PLAN_MODEL.
 
-    Both empty means GEMINI_MODEL.
+    Both empty means GEMINI_MODEL. timeout_ms is the stage's timeout; None means
+    PLAN_TIMEOUT_MS.
     """
     model = stage_model or settings.plan_model or None
-    return build_llm(settings, model=model, thinking_level=thinking_level)
+    timeout = timeout_ms or settings.plan_timeout_ms
+    return build_llm(settings, model=model, thinking_level=thinking_level, timeout_ms=timeout)
 
 
 def json_chat(llm: LLM, prompt: str, schema: type[BaseModel]) -> str:

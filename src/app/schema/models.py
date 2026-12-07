@@ -275,6 +275,13 @@ class PlanStep(BaseModel):
     )
 
 
+class SummaryFocus(BaseModel):
+    """Whether a summary question is about the document, and asks only for a general summary."""
+
+    about_document: bool
+    generic: bool
+
+
 class QueryPlan(BaseModel):
     """The sub-questions that together answer one user question."""
 

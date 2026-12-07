@@ -35,8 +35,8 @@ def test_plan_llm_uses_plan_model_and_level(monkeypatch: pytest.MonkeyPatch) -> 
     llm.build_plan_llm(Settings(plan_model="gemini-lite"), "minimal")
     llm.build_plan_llm(Settings(plan_model=""), "low")
     assert calls == [
-        {"model": "gemini-lite", "thinking_level": "minimal"},
-        {"model": None, "thinking_level": "low"},
+        {"model": "gemini-lite", "thinking_level": "minimal", "timeout_ms": 60_000},
+        {"model": None, "thinking_level": "low", "timeout_ms": 60_000},
     ]
 
 
@@ -101,7 +101,7 @@ def test_table_sql_uses_the_table_level(monkeypatch: pytest.MonkeyPatch) -> None
     """The SQL-writing model is built with TABLE_SQL_THINKING_LEVEL."""
     levels: list[str] = []
     monkeypatch.setattr(
-        question_router, "build_plan_llm", lambda settings, level, model="": levels.append(level)
+        question_router, "build_plan_llm", lambda settings, level, *rest: levels.append(level)
     )
     monkeypatch.setattr(question_router, "answer_from_dataset", lambda **kwargs: None)
     settings = Settings(table_sql_thinking_level="minimal")

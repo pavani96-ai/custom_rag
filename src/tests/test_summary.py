@@ -92,7 +92,7 @@ def test_whole_document_that_fits_is_one_call(monkeypatch: Any) -> None:
 
 def test_long_document_is_read_in_several_calls_then_merged(monkeypatch: Any) -> None:
     """When the chunks do not fit one prompt, every chunk is still read and the parts merged."""
-    llm = use_llm(monkeypatch, window=700)
+    llm = use_llm(monkeypatch, window=1000)
     chunks = [f"Chunk {number} " + "word " * 120 for number in range(12)]
     text = summary.answer_summary(get_settings(), "Summarize it", chunks)
     assert len(llm.prompts) > 2
@@ -105,7 +105,7 @@ def test_long_document_is_read_in_several_calls_then_merged(monkeypatch: Any) ->
 
 def test_summary_calls_are_labeled_with_the_summary_stage(monkeypatch: Any) -> None:
     """Every summary call runs inside llm_stage("summary"), so llm_usage is labeled."""
-    llm = use_llm(monkeypatch, window=700)
+    llm = use_llm(monkeypatch, window=1000)
     chunks = [f"Chunk {number} " + "word " * 120 for number in range(12)]
     summary.answer_summary(get_settings(), "Summarize it", chunks)
     assert len(llm.stages) > 2
@@ -174,6 +174,7 @@ def call_router(
     monkeypatch.setattr(question_router, "ready_documents", lambda conn, cid: DOCUMENTS)
     monkeypatch.setattr(question_router, "load_document_texts", load)
     monkeypatch.setattr(question_router, "answer_summary", summarize)
+    monkeypatch.setattr(question_router, "summary_focus", lambda settings, q, name: "focused")
     monkeypatch.setattr(
         question_router,
         "answer_documents",
@@ -247,9 +248,8 @@ def test_other_routes_do_not_use_the_summary_pipeline(monkeypatch: Any) -> None:
     def unused(settings: Any, question: str, texts: Any) -> str:
         raise AssertionError("summary must not run for this route")
 
-    for route in ("hybrid", "sql"):
-        answer = call_router(monkeypatch, RouteDecision(route=route), TEXTS, unused)  # type: ignore
-        assert answer.answer == "docs"
+    answer = call_router(monkeypatch, RouteDecision(route="hybrid"), TEXTS, unused)
+    assert answer.answer == "docs"
 
 
 def test_summary_llm_uses_the_summary_answer_model_when_set(monkeypatch: Any) -> None:

@@ -7,6 +7,9 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock
 from uuid import uuid4
 
+import pytest
+from fastapi import HTTPException
+
 from app.api import answer_pipeline, question_router, routes
 from app.observability.timing import StageClock
 from app.rag.routing.executor import StepResult
@@ -81,7 +84,7 @@ def test_routed_chat_answer_streams_progress_then_the_multistep_answer(monkeypat
     outcomes = {1: "ok", 2: "not_found"}
     seen: list = []
     _no_database(monkeypatch)
-    monkeypatch.setattr(question_router, "build_plan_llm", lambda settings, level, model="": "llm")
+    monkeypatch.setattr(question_router, "build_plan_llm", lambda *args: "llm")
 
     def stream(llm, question, step_results):
         """Record the step results and stream two pieces."""
@@ -97,24 +100,30 @@ def test_routed_chat_answer_streams_progress_then_the_multistep_answer(monkeypat
     pieces = list(result.deltas)
     notes = [piece.text for piece in pieces if isinstance(piece, ChatStatus)]
     assert notes[0] == "Planning the steps"
-    assert sorted(notes[1:3]) == ["Step 1 of 2 done", "Step 2 of 2 found nothing"]
+    # Steps run at the same time, so either may finish first.
+    assert sorted(note.split(" of 2 ")[1] for note in notes[1:3]) == ["done", "found nothing"]
     assert notes[3] == "Writing the answer"
     assert pieces[-2:] == ["com", "bined"]
     assert seen == [[1, 2]]
 
 
-def test_failed_plan_answers_from_the_documents_inside_the_stream(monkeypatch) -> None:
-    """When planning fails, the multistep stream answers from document search instead."""
+def _no_documents(*args) -> Answer:
+    """Document search must not run for a table question."""
+    raise AssertionError("document search ran")
+
+
+def test_failed_plan_raises_inside_the_stream_without_document_search(monkeypatch) -> None:
+    """When planning fails, the multistep stream raises a 502; documents are not searched."""
     decision = SimpleNamespace(route="multistep", dataset_number=None, multihop=False)
     _no_database(monkeypatch)
-    answer = Answer(answer="From the policy [1].", sources=[], retrieved_contexts=None)
     result = _route_chat(
-        monkeypatch, decision, _plan=lambda *args: None, answer_documents=lambda *args: answer,
+        monkeypatch, decision, _plan=lambda *args: None, answer_documents=_no_documents,
     )
-    assert list(result.deltas) == [
-        ChatStatus("Planning the steps"), ChatStatus("Searching the documents"),
-        "From the policy [1].",
-    ]
+    deltas = iter(result.deltas)
+    assert next(deltas) == ChatStatus("Planning the steps")
+    with pytest.raises(HTTPException) as caught:
+        next(deltas)
+    assert caught.value.status_code == 502
 
 
 def test_status_notes_become_status_events_and_are_not_answer_text() -> None:
@@ -157,9 +166,56 @@ def test_routed_chat_answer_says_when_the_document_has_no_text(monkeypatch) -> N
     assert "".join(result.deltas) == "No text was found in policy.pdf to summarize."
 
 
-def test_routed_chat_answer_returns_none_when_table_fails(monkeypatch) -> None:
-    """If the table query fails, the caller falls back to documents."""
-    assert _route_chat(monkeypatch, _table_decision(), _answer_table=lambda *args: None) is None
+def _failing_summary(*args) -> str:
+    """A summary model call that fails."""
+    raise TimeoutError("summary timed out")
+
+
+@pytest.mark.parametrize("generic", [True, False])
+def test_failed_chat_summary_streams_a_502_not_the_document_path(monkeypatch, generic) -> None:
+    """A failed generic or focused summary call becomes a 502 inside the stream."""
+    decision = SimpleNamespace(route="summary", document_number=1, multihop=False)
+    document = SimpleNamespace(document_id="doc-1", filename="policy.pdf")
+    monkeypatch.setattr(question_router, "document_for", lambda d, docs: document)
+    result = _route_chat(
+        monkeypatch, decision, load_document_texts=lambda settings, doc: ["part 1"],
+        summary_focus=lambda settings, question, name: "generic" if generic else "focused",
+        generic_summary=_failing_summary, stream_summary=_failing_summary,
+        answer_documents=_no_documents,
+    )
+    assert result is not None and result.route == "summary"
+    with pytest.raises(HTTPException) as caught:
+        list(result.deltas)
+    assert caught.value.status_code == 502
+    assert "policy.pdf" in caught.value.detail and "TimeoutError" in caught.value.detail
+
+
+def test_failed_table_streams_an_error_not_the_document_path(monkeypatch) -> None:
+    """If the table query fails, chat gets a stream that raises the 502, never None."""
+
+    def broken(*args) -> Answer:
+        raise HTTPException(status_code=502, detail="The query on sales.csv failed.")
+
+    result = _route_chat(monkeypatch, _table_decision(), _answer_table=broken)
+    assert result is not None and result.route == "sql"
+    with pytest.raises(HTTPException):
+        list(result.deltas)
+
+
+def test_a_routed_502_becomes_an_error_event_and_no_saved_turn(monkeypatch) -> None:
+    """A failed table query or plan is sent as an error event with its detail."""
+    saved = _patch_turn(monkeypatch, uuid4())
+
+    def failing():
+        raise HTTPException(status_code=502, detail="Planning the steps failed.")
+        yield ""
+
+    body = SimpleNamespace(query="How many?", conversation_id=None)
+    events = list(
+        answer_pipeline.routed_chat_events(Mock(), uuid4(), "ws", body, Mock(), uuid4(), failing())
+    )
+    assert events[-1] == 'event: error\ndata: {"detail": "Planning the steps failed."}\n\n'
+    assert saved == {}
 
 
 def test_routed_chat_events_opens_turn_before_streaming(monkeypatch) -> None:

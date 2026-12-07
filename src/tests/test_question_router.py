@@ -8,6 +8,9 @@ from typing import Any
 from unittest.mock import Mock
 from uuid import uuid4
 
+import pytest
+from fastapi import HTTPException
+
 from app.api import question_router
 from app.config.settings import get_settings
 from app.rag.routing.datasets import table_aliases
@@ -75,7 +78,9 @@ class _PlanLLM:
     levels: list[str] = []
 
     @classmethod
-    def build(cls, settings: Any, level: str, model: str = "") -> "_PlanLLM":
+    def build(
+        cls, settings: Any, level: str, model: str = "", timeout_ms: int | None = None
+    ) -> "_PlanLLM":
         """Record the level and return a model that echoes a fixed reply."""
         cls.levels.append(level)
         return cls()
@@ -108,15 +113,44 @@ def test_sql_route_uses_the_table_answer(monkeypatch: Any) -> None:
     assert answer.route == "sql"
 
 
-def test_failed_table_falls_back_to_documents(monkeypatch: Any) -> None:
-    """If the table query fails, the question is answered from the documents."""
+def _no_documents(*args: Any) -> Answer:
+    """Document search must not run for a table question."""
+    raise AssertionError("document search ran")
+
+
+def test_failed_table_is_a_502_never_a_document_answer(monkeypatch: Any) -> None:
+    """If the table query fails, /ask reports a 502 naming the file; documents are not searched."""
 
     def broken(**kwargs: Any) -> None:
         raise RuntimeError("code failed")
 
-    answer = call_router(monkeypatch, RouteDecision(route="sql", dataset_number=1), table=broken)
-    assert answer.answer == "docs: Total revenue?"
-    assert answer.route == "hybrid"
+    decision = RouteDecision(route="sql", dataset_number=1)
+    with pytest.raises(HTTPException) as caught:
+        call_router(monkeypatch, decision, table=broken, documents=_no_documents)
+    assert caught.value.status_code == 502
+    assert "sales.xlsx" in str(caught.value.detail)
+    assert "d_aaa" not in str(caught.value.detail)
+
+
+def test_sql_route_with_no_table_named_uses_the_only_table(monkeypatch: Any) -> None:
+    """With one table in the collection, a sql decision without a table number uses it."""
+    answer = call_router(monkeypatch, RouteDecision(route="sql"), documents=_no_documents)
+    assert answer.answer == "12 from the table"
+    assert answer.route == "sql"
+
+
+def test_sql_route_with_no_table_named_asks_which_table(monkeypatch: Any) -> None:
+    """With several tables and none named, the answer lists them by file, not stored name."""
+    second = DatasetSummary(
+        table_name="d_bbb", sheet_name="Feb", filename="costs.csv", columns=["item", "cost"]
+    )
+    answer = call_router(
+        monkeypatch, RouteDecision(route="sql"), datasets=[*DATASETS, second],
+        documents=_no_documents,
+    )
+    assert answer.answer.startswith(question_router.NAME_A_TABLE)
+    assert "1. sales.xlsx (Jan)" in answer.answer and "2. costs.csv (Feb)" in answer.answer
+    assert "d_aaa" not in answer.answer
 
 
 def test_multistep_route_uses_the_multistep_pipeline(monkeypatch: Any) -> None:
@@ -252,15 +286,17 @@ def test_multistep_returns_each_document_step_passage_once(monkeypatch: Any) -> 
     assert answer.retrieved_contexts == shared.sources
 
 
-def test_failed_plan_falls_back_to_documents(monkeypatch: Any) -> None:
-    """If planning fails, the question is answered from the documents."""
+def test_failed_plan_is_a_502_never_a_document_answer(monkeypatch: Any) -> None:
+    """If planning fails, /ask reports a 502; the documents are not searched."""
 
     def broken(*args: Any) -> QueryPlan:
         raise RuntimeError("down")
 
     monkeypatch.setattr(question_router, "plan_question", broken)
-    answer = call_router(monkeypatch, RouteDecision(route="multistep"))
-    assert answer.answer == "docs: Total revenue?"
+    with pytest.raises(HTTPException) as caught:
+        call_router(monkeypatch, RouteDecision(route="multistep"), documents=_no_documents)
+    assert caught.value.status_code == 502
+    assert caught.value.detail == question_router.PLAN_FAILED
 
 
 def test_missing_key_uses_documents(monkeypatch: Any) -> None:
@@ -362,7 +398,7 @@ def test_joined_table_step_loads_every_table(monkeypatch) -> None:
         return SimpleNamespace(answer="Tents", value="Tents")
 
     monkeypatch.setattr(question_router, "answer_from_datasets", fake)
-    monkeypatch.setattr(question_router, "build_plan_llm", lambda settings, level, model="": Mock())
+    monkeypatch.setattr(question_router, "build_plan_llm", lambda *args: Mock())
     step = PlanStep(id=1, question="Top category?", source="table", table_number=1, join_tables=[2])
     result = question_router._table_step(Mock(), Mock(), uuid4(), step, {}, datasets)
     assert result.status == "ok"
