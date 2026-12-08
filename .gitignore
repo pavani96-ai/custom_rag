@@ -11,4 +11,3 @@ data/
 .playwright-mcp/
 src/tests
 evals/
-.venv-mcp/

@@ -44,6 +44,7 @@ from app.rag.prompts.prompts import (
     GENERATION_UNAVAILABLE,
     INVALID_CITED_ANSWER,
     SAVE_FAILED,
+    STATUS_WRITING_FROM_PASSAGES,
     STREAM_INSTRUCTION,
     with_style,
 )
@@ -125,6 +126,8 @@ def turn_events(
     """Stream one answer as server-sent events, then save the turn only if its citations hold."""
     clock = clock or StageClock()
     yield sse_frame("conversation", {"conversation_id": str(conversation_id)})
+    if sources:
+        yield sse_frame("status", {"text": writing_status(sources)})
     try:
         raw = yield from _stream_deltas(llm, contents, sources, instruction, clock)
     except (errors.APIError, GoogleAuthError, RequestError) as caught:
@@ -133,6 +136,20 @@ def turn_events(
         return
     _log_chat_timing(conversation_id, clock, "hybrid")
     yield from _finish_turn(settings, conversation_id, question, raw, sources)
+
+
+def writing_status(sources: list[CitedPassage]) -> str:
+    """Name how many passages from how many documents the answer is written from."""
+    documents = len({source.passage.document_id for source in sources})
+    return STATUS_WRITING_FROM_PASSAGES.format(
+        passages=_counted_noun(len(sources), "passage"),
+        documents=_counted_noun(documents, "document"),
+    )
+
+
+def _counted_noun(count: int, noun: str) -> str:
+    """Return "1 passage" or "3 passages"."""
+    return f"{count} {noun}" if count == 1 else f"{count} {noun}s"
 
 
 def _log_chat_timing(conversation_id: UUID, clock: StageClock, route: str) -> None:

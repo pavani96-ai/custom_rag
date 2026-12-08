@@ -10,10 +10,11 @@ import httpx
 import pytest
 from mcp.shared.memory import create_connected_server_and_client_session
 from mcp.types import CallToolResult
+from starlette.testclient import TestClient
 
 from app.config.settings import Settings
 from app.mcp.client import RagApiClient, build_http_client
-from app.mcp.server import build_server, resolve_upload_path
+from app.mcp.server import allowed_hosts, build_server, resolve_upload_path
 
 COLLECTION = str(uuid4())
 DOCUMENT = str(uuid4())
@@ -131,6 +132,57 @@ def test_api_error_detail_reaches_the_client() -> None:
     result = _call(FakeApi({}), "get_job", {"collection_id": COLLECTION, "job_id": JOB})
     assert result.isError
     assert "Unknown collection." in result.content[0].text
+
+
+@pytest.mark.parametrize(
+    ("response", "expected"),
+    [
+        (httpx.Response(503, json={"detail": "The question router is busy."}),
+         "The question router is busy."),
+        (httpx.Response(422, json={"detail": [{"msg": "field required"}, {"msg": "too long"}]}),
+         "field required; too long"),
+        (httpx.Response(502, json=["not", "an", "object"]), "502 Bad Gateway"),
+        (httpx.Response(502, text="<html>Bad gateway</html>"), "502 Bad Gateway"),
+    ],
+)
+def test_any_error_body_becomes_a_readable_tool_error(
+    response: httpx.Response, expected: str,
+) -> None:
+    """A router 503, a validation list, a JSON list, or an HTML page each give a clear message."""
+    fake = FakeApi({("GET", f"/collections/{COLLECTION}/jobs/{JOB}"): response})
+    result = _call(fake, "get_job", {"collection_id": COLLECTION, "job_id": JOB})
+    assert result.isError
+    assert expected in result.content[0].text
+
+
+def test_allowed_hosts_are_read_from_a_comma_list() -> None:
+    """MCP_ALLOWED_HOSTS is split on commas, with blanks and spaces dropped."""
+    settings = _settings(mcp_allowed_hosts=" mcp:8765, ,127.0.0.1:8765 ")
+    assert allowed_hosts(settings) == ["mcp:8765", "127.0.0.1:8765"]
+
+
+def _http_initialize(host: str) -> int:
+    """POST an MCP initialize to the HTTP app with the given Host header; return the status."""
+    settings = _settings(mcp_allowed_hosts="mcp:8765")
+    app = build_server(_client(FakeApi({}), settings), settings).streamable_http_app()
+    message = {
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {"protocolVersion": "2025-06-18", "capabilities": {},
+                   "clientInfo": {"name": "querymesh", "version": "1"}},
+    }
+    headers = {"host": host, "accept": "application/json, text/event-stream"}
+    with TestClient(app, base_url=f"http://{host}") as http:
+        return http.post("/mcp", json=message, headers=headers).status_code
+
+
+def test_http_server_answers_an_allowed_host() -> None:
+    """Over streamable HTTP, an agent on the rag-mcp network (Host mcp:8765) can initialize."""
+    assert _http_initialize("mcp:8765") == 200
+
+
+def test_http_server_refuses_another_host() -> None:
+    """A Host outside MCP_ALLOWED_HOSTS is refused (DNS rebinding protection)."""
+    assert _http_initialize("evil.example:8765") == 421
 
 
 def test_ingest_file_uploads_then_queues(tmp_path: Path) -> None:

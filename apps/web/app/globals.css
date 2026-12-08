@@ -496,9 +496,11 @@ textarea {
 
 /* ---------- Chat shell ---------- */
 
+/* One row the height of the window: the sidebar and the messages scroll inside it, never the page. */
 .chat-shell {
   display: grid;
   grid-template-columns: 19rem minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
   height: 100vh;
 }
 
@@ -516,6 +518,11 @@ textarea {
   gap: 0.75rem;
   background: var(--surface);
   border-right: 1px solid var(--rule);
+}
+
+/* Items keep their own height; without this a long list squeezes the collection name to zero. */
+.chat-sidebar > * {
+  flex-shrink: 0;
 }
 
 .chat-sidebar .brand {
@@ -555,8 +562,102 @@ textarea {
   padding: 0;
 }
 
-/* One line per conversation: long titles end in an ellipsis instead of spilling out. */
-.conversation-list button {
+/* One row per conversation: the title, then Download and Delete for that chat. */
+.conversation-row {
+  position: relative;
+  border-radius: 0 var(--radius-small) var(--radius-small) 0;
+}
+
+.conversation-row:hover,
+.conversation-row[aria-current="true"] {
+  background: var(--accent-soft);
+}
+
+/* The actions sit over the end of the title, so hidden ones take no width. They show on hover,
+   on keyboard focus, on the open chat, and always on touch screens. */
+.conversation-actions {
+  position: absolute;
+  top: 50%;
+  right: 0.25rem;
+  display: flex;
+  gap: 0.1rem;
+  transform: translateY(-50%);
+  background: var(--accent-soft);
+  opacity: 0;
+}
+
+.conversation-row:hover .conversation-open,
+.conversation-row:focus-within .conversation-open,
+.conversation-row[aria-current="true"] .conversation-open {
+  padding-right: 4.25rem;
+}
+
+.conversation-row:hover .conversation-actions,
+.conversation-row:focus-within .conversation-actions,
+.conversation-row[aria-current="true"] .conversation-actions {
+  opacity: 1;
+}
+
+@media (hover: none) {
+  .conversation-actions {
+    opacity: 1;
+  }
+
+  .conversation-open {
+    padding-right: 4.25rem;
+  }
+}
+
+.icon-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 1.75rem;
+  height: 1.75rem;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-small);
+  background: none;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.icon-button:hover:not(:disabled),
+.icon-button:focus-visible {
+  background: var(--paper);
+  color: var(--ink);
+}
+
+.icon-button.danger:hover:not(:disabled),
+.icon-button.danger:focus-visible {
+  color: var(--danger);
+}
+
+.sidebar-heading-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.link-button {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--accent);
+  font-size: 0.85rem;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+.link-button:disabled {
+  color: var(--muted);
+  text-decoration: none;
+  cursor: default;
+}
+
+/* Long titles end in an ellipsis instead of spilling out. */
+.conversation-open {
   display: block;
   width: 100%;
   overflow: hidden;
@@ -572,13 +673,8 @@ textarea {
   font-size: 0.95rem;
 }
 
-.conversation-list button:hover:not(:disabled) {
-  background: var(--accent-soft);
-}
-
-.conversation-list button[aria-current="true"] {
+.conversation-open[aria-current="true"] {
   border-left-color: var(--accent);
-  background: var(--accent-soft);
   font-weight: 600;
 }
 
@@ -776,10 +872,48 @@ textarea {
   padding-left: 1.25rem;
 }
 
+/* Shown from the moment a question is sent until its first words arrive. */
 .progress {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
   color: var(--muted);
   font-style: italic;
   margin: 0;
+}
+
+.progress-dots {
+  display: inline-flex;
+  gap: 0.25rem;
+}
+
+.progress-dots span {
+  width: 0.4rem;
+  height: 0.4rem;
+  border-radius: 50%;
+  background: var(--accent);
+  animation: progress-bounce 1.2s ease-in-out infinite;
+}
+
+.progress-dots span:nth-child(2) {
+  animation-delay: 0.15s;
+}
+
+.progress-dots span:nth-child(3) {
+  animation-delay: 0.3s;
+}
+
+@keyframes progress-bounce {
+  0%,
+  60%,
+  100% {
+    opacity: 0.3;
+    transform: translateY(0);
+  }
+  30% {
+    opacity: 1;
+    transform: translateY(-0.2rem);
+  }
 }
 
 /* The memorable mark: citations read as highlighter strokes on the answer. */

@@ -47,11 +47,18 @@ def build_http_client(
 
 
 def _error_detail(response: httpx.Response) -> str:
-    """Return the API's error detail, or the status line when the body has none."""
+    """Return the API's error detail, or the status line when the body has none.
+
+    A proxy or gateway may answer with HTML or a JSON list, so only a JSON object's detail is
+    read; FastAPI's validation errors (a list of {"msg": ...}) become their joined messages.
+    """
     try:
-        detail = response.json().get("detail")
+        body = response.json()
     except ValueError:
-        detail = None
+        body = None
+    detail = body.get("detail") if isinstance(body, dict) else None
+    if isinstance(detail, list):
+        detail = "; ".join(str(item.get("msg", item)) for item in detail if item)
     if detail:
         return str(detail)
     return f"{response.status_code} {response.reason_phrase}"

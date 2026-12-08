@@ -37,11 +37,19 @@ import {
   statusLabel,
 } from "../../lib/documents";
 import { answerLines, splitCitations, splitEmphasis } from "../../lib/citations";
-import { conversationMarkdown, exportFileName } from "../../lib/chat-export";
+import {
+  allChatsMarkdown,
+  conversationMarkdown,
+  exportFileName,
+  mapWithLimit,
+} from "../../lib/chat-export";
 import { streamChat, withMessage } from "../../lib/chat-stream";
+import { progressLabel } from "../../lib/progress";
 
 const PENDING_USER = "pending-user";
 const PENDING_ASSISTANT = "pending-assistant";
+// Saved chats loaded at once by "Export all", so a long history does not flood the API.
+const EXPORT_CONCURRENCY = 6;
 
 /** Read the collection ID from the page URL, or an empty string when it is missing. */
 function collectionFromUrl(): string {
@@ -233,7 +241,7 @@ function DocumentsPanel({ base, collectionId }: { base: string; collectionId: st
   }
 
   return (
-    <details className="documents" open>
+    <details className="documents">
       <summary>Documents ({documents.length})</summary>
       <label className={adding ? "add-files busy" : "add-files"}>
         <input
@@ -277,15 +285,66 @@ function DocumentsPanel({ base, collectionId }: { base: string; collectionId: st
   );
 }
 
-/** Save the conversation as a Markdown file through a temporary download link. */
-function downloadConversation(title: string, messages: ChatMessage[]): void {
-  const blob = new Blob([conversationMarkdown(title, messages)], { type: "text/markdown" });
+/** Save Markdown text as a file through a temporary download link. */
+function saveMarkdown(text: string, fileName: string): void {
+  const blob = new Blob([text], { type: "text/markdown" });
   const url = URL.createObjectURL(blob);
   const link = document.createElement("a");
   link.href = url;
-  link.download = exportFileName(title);
+  link.download = fileName;
   link.click();
   URL.revokeObjectURL(url);
+}
+
+/** Save one conversation as a Markdown file named after its title. */
+function downloadConversation(title: string, messages: ChatMessage[]): void {
+  saveMarkdown(conversationMarkdown(title, messages), exportFileName(title));
+}
+
+/** A small downward arrow into a tray, for "download". */
+function DownloadIcon() {
+  return (
+    <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+      <path
+        d="M8 2v8m0 0L5 7m3 3 3-3M3 13h10"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.6"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
+/** A small trash can, for "delete". */
+function DeleteIcon() {
+  return (
+    <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+      <path
+        d="M3 4.5h10M6.5 4.5V3h3v1.5M4.5 4.5l.6 8.5h5.8l.6-8.5M7 7v4m2-4v4"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.4"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
+/** Milliseconds since `startedAt`, updated twice a second while `startedAt` is set. */
+function useElapsed(startedAt: number | null): number {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (startedAt === null) {
+      return undefined;
+    }
+    setNow(Date.now());
+    const timer = setInterval(() => setNow(Date.now()), 500);
+    return () => clearInterval(timer);
+  }, [startedAt]);
+  return startedAt === null ? 0 : Math.max(0, now - startedAt);
 }
 
 /** Send on Enter; Shift+Enter keeps its usual new line. */
@@ -306,8 +365,13 @@ export default function ChatPage() {
   const [draft, setDraft] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  // The latest progress note of a multistep answer, shown until its first words arrive.
+  // "Export all" progress: chats loaded so far, or null when no export is running.
+  const [exported, setExported] = useState<number | null>(null);
+  // The server's latest progress note, shown until the answer's first words arrive.
   const [progress, setProgress] = useState<string | null>(null);
+  // When the pending question was sent, so the waiting label can advance; null when idle.
+  const [sentAt, setSentAt] = useState<number | null>(null);
+  const waited = useElapsed(sentAt);
 
   const base = apiBase();
 
@@ -363,17 +427,56 @@ export default function ChatPage() {
     setError(null);
   }
 
-  /** Delete the open conversation after the user confirms, then show an empty chat. */
-  async function removeActiveConversation(): Promise<void> {
-    if (!activeId || !window.confirm("Delete this chat? This cannot be undone.")) {
+  /** Delete one conversation after the user confirms; an open one clears to an empty chat. */
+  async function removeConversation(conversationId: string, title: string): Promise<void> {
+    if (!window.confirm(`Delete the chat "${title}"? Your documents stay. This cannot be undone.`)) {
       return;
     }
     try {
-      await deleteConversation(base, collectionId, activeId);
-      startNewChat();
+      await deleteConversation(base, collectionId, conversationId);
+      if (conversationId === activeId) {
+        startNewChat();
+      }
       await refreshList();
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : "The chat could not be deleted.");
+    }
+  }
+
+  /** Download one saved conversation; the open one is saved from what is on screen. */
+  async function downloadSaved(conversationId: string, title: string): Promise<void> {
+    setError(null);
+    try {
+      const saved =
+        conversationId === activeId
+          ? messages
+          : (await getConversation(base, collectionId, conversationId)).messages;
+      downloadConversation(title, saved);
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "The chat could not be downloaded.");
+    }
+  }
+
+  /** Download every saved chat in this collection as one Markdown file. */
+  async function exportAllChats(): Promise<void> {
+    setError(null);
+    setExported(0);
+    try {
+      const chats = await mapWithLimit(
+        conversations,
+        EXPORT_CONCURRENCY,
+        async (conversation) => ({
+          title: conversation.title,
+          messages: (await getConversation(base, collectionId, conversation.id)).messages,
+        }),
+        setExported,
+      );
+      const name = collectionTitle || "collection";
+      saveMarkdown(allChatsMarkdown(name, chats), exportFileName(`${name} all chats`));
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "The chats could not be exported.");
+    } finally {
+      setExported(null);
     }
   }
 
@@ -388,6 +491,7 @@ export default function ChatPage() {
       return;
     }
     const now = new Date().toISOString();
+    setSentAt(Date.now());
     setBusy(true);
     setError(null);
     setDraft("");
@@ -439,6 +543,7 @@ export default function ChatPage() {
       setError(caught instanceof Error ? caught.message : "The answer could not be completed.");
     } finally {
       setProgress(null);
+      setSentAt(null);
       setBusy(false);
     }
   }
@@ -478,13 +583,32 @@ export default function ChatPage() {
         >
           New chat
         </button>
-        <h2 className="sidebar-heading">Conversations</h2>
+        <DocumentsPanel base={base} collectionId={collectionId} />
+        <div className="sidebar-heading-row">
+          <h2 className="sidebar-heading">Conversations</h2>
+          {conversations.length > 0 ? (
+            <button
+              type="button"
+              className="link-button"
+              onClick={() => void exportAllChats()}
+              disabled={busy || exported !== null}
+              title="Download every chat in this collection as one Markdown file"
+            >
+              {exported === null ? "Export all" : `Exporting ${exported}/${conversations.length}`}
+            </button>
+          ) : null}
+        </div>
         <ul className="conversation-list">
           {conversations.length === 0 ? <li className="empty">No conversations yet.</li> : null}
           {conversations.map((conversation) => (
-            <li key={conversation.id}>
+            <li
+              key={conversation.id}
+              className="conversation-row"
+              aria-current={conversation.id === activeId ? "true" : undefined}
+            >
               <button
                 type="button"
+                className="conversation-open"
                 title={conversation.title}
                 aria-current={conversation.id === activeId ? "true" : undefined}
                 onClick={() => openConversation(conversation.id)}
@@ -492,10 +616,31 @@ export default function ChatPage() {
               >
                 {conversation.title}
               </button>
+              <span className="conversation-actions">
+                <button
+                  type="button"
+                  className="icon-button"
+                  aria-label={`Download chat: ${conversation.title}`}
+                  title="Download chat"
+                  onClick={() => void downloadSaved(conversation.id, conversation.title)}
+                  disabled={busy}
+                >
+                  <DownloadIcon />
+                </button>
+                <button
+                  type="button"
+                  className="icon-button danger"
+                  aria-label={`Delete chat: ${conversation.title}`}
+                  title="Delete chat"
+                  onClick={() => void removeConversation(conversation.id, conversation.title)}
+                  disabled={busy}
+                >
+                  <DeleteIcon />
+                </button>
+              </span>
             </li>
           ))}
         </ul>
-        <DocumentsPanel base={base} collectionId={collectionId} />
       </nav>
 
       <main className="chat-main">
@@ -509,16 +654,18 @@ export default function ChatPage() {
               className="button-secondary"
               onClick={() => downloadConversation(activeTitle, messages)}
               disabled={busy}
+              title="Save this chat as a Markdown file"
             >
-              Download
+              Download chat
             </button>
             <button
               type="button"
               className="button-danger"
-              onClick={() => void removeActiveConversation()}
+              onClick={() => activeId && void removeConversation(activeId, activeTitle)}
               disabled={busy}
+              title="Delete this chat. Your documents stay."
             >
-              Delete
+              Delete chat
             </button>
           </div>
         ) : null}
@@ -538,8 +685,13 @@ export default function ChatPage() {
                 {message.role === "user" ? "You asked" : "Answer"}
               </h2>
               {message.id === PENDING_ASSISTANT && !message.content ? (
-                <p className="progress" role="status">
-                  {progress ?? "Reading the documents"}…
+                <p className="progress" role="status" aria-live="polite">
+                  <span className="progress-dots" aria-hidden="true">
+                    <span />
+                    <span />
+                    <span />
+                  </span>
+                  {progressLabel(progress, waited)}…
                 </p>
               ) : message.role === "assistant" ? (
                 <AnswerText message={message} onSelect={setSelected} />

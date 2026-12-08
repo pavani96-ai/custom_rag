@@ -14,6 +14,16 @@ FORMAT_RULE = (
 INSUFFICIENT_EVIDENCE = "The retrieved passages do not provide enough evidence to answer."
 # Off-topic questions are never answered from general knowledge (owner, 2026-12-07).
 OFF_TOPIC_REPLY = "This question is outside the documents in this collection."
+# Polite fixed replies to a message that is only small talk; nothing is searched (owner,
+# 2026-12-08: "hi" was refused as off topic).
+SMALL_TALK_REPLIES = {
+    "greeting": (
+        "Hello! Ask me anything about the documents and tables in this collection, and I'll "
+        "answer from them."
+    ),
+    "thanks": "You're welcome! Ask another question whenever you like.",
+    "goodbye": "Goodbye! Your chats stay saved here for next time.",
+}
 OFF_TOPIC_RULE = (
     "If the question is not about the content of these documents or tables (general knowledge, "
     "news, advice, or any other topic), reply with exactly: " + OFF_TOPIC_REPLY + " Never "
@@ -374,5 +384,13 @@ TITLE_COMBINE_PROMPT = (
 # Error messages returned to the user when a stage fails.
 GENERATION_UNAVAILABLE = "Gemini generation is unavailable."
 SEARCH_UNAVAILABLE = "Search service unavailable."
+# Progress notes chat shows while an answer is prepared (status events, never answer text), so
+# the screen is not idle until the first words arrive (owner, 2026-12-08).
+STATUS_WRITING_FROM_PASSAGES = "Found {passages} in {documents} · writing the answer"
+STATUS_SUMMARIZING = "Writing the summary of {filename}"
+ROUTER_UNAVAILABLE = (
+    "The question router is busy or unavailable right now. Please try again in a minute."
+)
+ROUTER_INVALID = "The question router gave an answer that could not be used. Please try again."
 SAVE_FAILED = "The answer could not be saved."
 INVALID_CITED_ANSWER = "Gemini returned an invalid cited answer."

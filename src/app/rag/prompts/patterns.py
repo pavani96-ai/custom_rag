@@ -15,3 +15,20 @@ FILE_SIGNATURES: dict[str, tuple[bytes, ...]] = {
 WRITE_ROLES = frozenset({"owner", "editor"})
 # The Authorization header scheme for Google ID tokens.
 BEARER_PREFIX = "Bearer "
+
+# A whole message that is only small talk, after trimming and lowercasing: a greeting, thanks,
+# or goodbye, with optional "there"/"everyone" and trailing punctuation. A message with anything
+# more ("hi, what is RAG?") is a question and goes to the router.
+_TAIL = r"[\s!.,?:)]*"
+SMALL_TALK_PATTERNS: dict[str, re.Pattern[str]] = {
+    "greeting": re.compile(
+        r"^(?:(?:hi|hello|hey|hiya|howdy|greetings|yo|namaste|good (?:morning|afternoon|evening))"
+        r"(?: there| all| everyone| team)?" + _TAIL + r")+"
+        r"(?:how are you(?: doing)?|how's it going|how are things)?" + _TAIL + r"$"
+    ),
+    "thanks": re.compile(
+        r"^(?:ok(?:ay)?[\s,]+)?(?:thanks|thank you|thx|ty|cheers|much appreciated)"
+        r"(?: so much| a lot| very much)?" + _TAIL + r"$"
+    ),
+    "goodbye": re.compile(r"^(?:bye|goodbye|bye bye|see you|see ya|good night)" + _TAIL + r"$"),
+}
