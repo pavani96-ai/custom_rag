@@ -152,6 +152,33 @@ services:
       opensearch:
         condition: service_healthy
 
+  # The RAG tools over streamable HTTP for other agents (QueryMesh), at http://mcp:8765/mcp on
+  # the rag-mcp network (QueryMesh's Compose joins it as an external network) and at
+  # http://127.0.0.1:8765/mcp on the host. It calls the API like any client. It has no sign-in
+  # of its own, so it is reachable only from this machine and the rag-mcp network.
+  mcp:
+    build:
+      context: ../src
+      dockerfile: ../ops/api.Dockerfile
+      target: mcp
+    image: rag-mcp:local
+    environment:
+      MCP_TRANSPORT: streamable-http
+      MCP_HOST: 0.0.0.0
+      MCP_PORT: "8765"
+      MCP_API_URL: http://api:8000
+      MCP_API_TOKEN: ${MCP_API_TOKEN:-}
+      MCP_WORKSPACE_ID: ${MCP_WORKSPACE_ID:-00000000-0000-4000-8000-000000000002}
+      MCP_ALLOWED_HOSTS: ${MCP_ALLOWED_HOSTS:-127.0.0.1:8765,localhost:8765,mcp:8765}
+      MCP_TIMEOUT_SECONDS: ${MCP_TIMEOUT_SECONDS:-300}
+    ports:
+      - "127.0.0.1:8765:8765"
+    networks:
+      - default
+      - rag-mcp
+    depends_on:
+      - api
+
   eval:
     profiles: ["eval"]
     build:
@@ -259,6 +286,11 @@ services:
       - "127.0.0.1:3001:3000"
     depends_on:
       - prometheus
+
+# Shared with QueryMesh: its agents reach the mcp service here and nothing else of this stack.
+networks:
+  rag-mcp:
+    name: rag-mcp
 
 volumes:
   postgres-data:

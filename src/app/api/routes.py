@@ -63,6 +63,7 @@ from app.observability.tracing import (
     start_request_trace,
 )
 from app.rag.providers.embedder import Embedder, get_embedder
+from app.rag.routing.classifier import small_talk_reply
 from app.rag.routing.rewriter import rewrite_question
 from app.rag.services.hybrid_pipeline import search_reranked
 from app.rag.storage.document_storage import ObjectStorage, get_storage
@@ -224,6 +225,9 @@ def ask_collection(
     """
     authorize_collection(db, collection_id, user_id)
     trace = _trace("answer-question", body.query, collection_id, user_id, body.conversation_id)
+    reply = small_talk_reply(body.query)
+    if reply is not None:
+        return _small_talk_answer(trace, reply)
     with _ended_on_error(trace), trace.active():
         verdict = start_question_check(settings, body.query)
         history, summary = ask_history(db, settings, body, collection_id, user_id)
@@ -251,6 +255,14 @@ def ask_collection(
     if question == body.query:
         return answer
     return answer.model_copy(update={"standalone_question": question})
+
+
+def _small_talk_answer(trace: RequestTrace, reply: str) -> Answer:
+    """Answer a greeting, thanks, or goodbye politely: no rail, rewrite, router, or search."""
+    logger.info("question_small_talk")
+    _record_outcome(trace, "small_talk", answer_outcome(reply))
+    trace.end(reply, metadata={"route": "small_talk"})
+    return Answer(answer=reply, sources=[], route="small_talk")
 
 
 def _checked_answer(settings: Settings, question: str, answer: Answer) -> Answer:
@@ -334,8 +346,13 @@ def _route_turn(
     """Check and rewrite the question, then route it: (question, search, routed answer).
 
     The question rail runs while the follow-up is rewritten; a blocked question gets the fixed
-    refusal. A None routed answer means the document chat path answers.
+    refusal. A message that is only small talk gets its polite fixed reply with no model call.
+    A None routed answer means the document chat path answers.
     """
+    reply = small_talk_reply(body.query)
+    if reply is not None:
+        logger.info("question_small_talk")
+        return body.query, SearchIn(query=body.query), RoutedChat("small_talk", iter([reply]))
     verdict = start_question_check(settings, body.query)
     catalog = collection_catalog(db, collection_id, settings)
     question = rewrite_question(settings, body.query, turn.history, turn.summary, catalog)

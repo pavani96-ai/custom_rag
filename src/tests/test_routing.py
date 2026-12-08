@@ -1,4 +1,4 @@
-"""Tests for the decision-model router: route labels, table and document numbers, fallbacks.
+"""Tests for the decision-model router: route labels, table and document numbers, failures.
 
 The TypeSafe client is a fake. No provider calls are made.
 """
@@ -13,7 +13,12 @@ from app.config.settings import get_settings
 from app.rag.prompts.prompts import ROUTE_CRITERIA
 from app.rag.providers import typesafe
 from app.rag.routing import classifier
-from app.rag.routing.classifier import classify_question, table_for
+from app.rag.routing.classifier import (
+    RouterAnswerInvalid,
+    RouterUnavailable,
+    classify_question,
+    table_for,
+)
 from app.schema.models import (
     DatasetSummary,
     DocumentSummary,
@@ -115,11 +120,13 @@ def test_multistep_route_passes_through() -> None:
 
 
 @pytest.mark.parametrize("removed", ["graph", "mixed"])
-def test_removed_routes_fall_back_to_hybrid(monkeypatch: pytest.MonkeyPatch, removed: str) -> None:
-    """graph and mixed are no longer routes, so either choice falls back to hybrid and is logged."""
+def test_removed_routes_are_an_invalid_answer(
+    monkeypatch: pytest.MonkeyPatch, removed: str,
+) -> None:
+    """graph and mixed are no longer routes: either choice raises, logged, never hybrid search."""
     events = capture_warnings(monkeypatch)
-    decision = classify_question(FakeClient(query_type=removed), "m", "Q?", DATASETS)
-    assert decision.route == "hybrid"
+    with pytest.raises(RouterAnswerInvalid):
+        classify_question(FakeClient(query_type=removed), "m", "Q?", DATASETS)
     assert events == [("router_route_unknown", {"choice": removed})]
 
 
@@ -131,38 +138,38 @@ def test_sql_route_takes_the_chosen_table() -> None:
     assert table_for(decision, DATASETS) == "d_bbb"
 
 
-def test_sql_with_unknown_table_falls_back_and_logs(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A table number outside the list falls back to hybrid, and the log says why."""
+def test_sql_with_unknown_table_raises_and_logs(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A table number outside the list is an invalid answer, and the log says why."""
     events = capture_warnings(monkeypatch)
-    decision = classify_question(FakeClient(query_type="sql", dataset="9"), "m", "Ages?", DATASETS)
-    assert decision.route == "hybrid"
+    with pytest.raises(RouterAnswerInvalid):
+        classify_question(FakeClient(query_type="sql", dataset="9"), "m", "Ages?", DATASETS)
     assert events == [("router_table_unknown", {"dataset_count": 2, "choice": "9"})]
 
 
-def test_sql_without_table_answer_falls_back(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A sql choice with no table answer falls back to hybrid."""
+def test_sql_without_table_answer_raises(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A sql choice with no table answer is an invalid answer."""
     events = capture_warnings(monkeypatch)
-    decision = classify_question(FakeClient(query_type="sql"), "m", "Ages?", DATASETS)
-    assert decision.route == "hybrid"
+    with pytest.raises(RouterAnswerInvalid):
+        classify_question(FakeClient(query_type="sql"), "m", "Ages?", DATASETS)
     assert events == [("router_table_unknown", {"dataset_count": 2, "choice": None})]
 
 
-def test_unknown_query_type_falls_back_and_logs(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A label outside the offered routes falls back to hybrid, and the log names the label."""
+def test_unknown_query_type_raises_and_logs(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A label outside the offered routes is an invalid answer, and the log names the label."""
     events = capture_warnings(monkeypatch)
-    decision = classify_question(FakeClient(query_type="multiquery"), "m", "Q?", DATASETS)
-    assert decision.route == "hybrid"
+    with pytest.raises(RouterAnswerInvalid):
+        classify_question(FakeClient(query_type="multiquery"), "m", "Q?", DATASETS)
     assert events == [("router_route_unknown", {"choice": "multiquery"})]
 
 
-def test_model_error_falls_back_to_hybrid() -> None:
-    """A failing model call falls back to hybrid search instead of failing the turn."""
-    decision = classify_question(FakeClient(error=RuntimeError("down")), "m", "Q?", DATASETS)
-    assert decision.route == "hybrid"
+def test_model_error_raises_router_unavailable() -> None:
+    """A call that still fails after the SDK's retries raises; it is never hybrid search."""
+    with pytest.raises(RouterUnavailable):
+        classify_question(FakeClient(error=RuntimeError("down")), "m", "Q?", DATASETS)
 
 
 def test_decision_model_needs_a_key() -> None:
-    """Without an API key no client is built, so routing falls back to hybrid."""
+    """Without an API key no client is built (the question then fails with 503)."""
     settings = get_settings().model_copy(update={"typesafe_api_key": SecretStr("")})
     assert typesafe.build_decision_client(settings) is None
 
@@ -173,6 +180,22 @@ def test_decision_model_client_is_built_with_a_key() -> None:
         update={"typesafe_api_key": SecretStr("test-key"), "typesafe_router_model": "jev-latest"}
     )
     assert typesafe.build_decision_client(settings) is not None
+
+
+def test_decision_client_retries_a_busy_router_from_settings(monkeypatch) -> None:
+    """The client's retry policy takes its retries and backoff from settings."""
+    seen: dict[str, Any] = {}
+    monkeypatch.setattr(typesafe, "TypeSafeClient", lambda **kwargs: seen.update(kwargs))
+    settings = get_settings().model_copy(
+        update={
+            "typesafe_api_key": SecretStr("test-key"), "router_max_retries": 4,
+            "router_backoff_initial_s": 1.0, "router_backoff_max_s": 8.0,
+        }
+    )
+    typesafe.build_decision_client(settings)
+    retry = seen["retry"]
+    assert (retry.max_retries, retry.backoff_initial, retry.backoff_max) == (4, 1.0, 8.0)
+    assert {429, 503}.issubset(retry.http_statuses)
 
 
 def test_route_decision_has_no_query_text() -> None:
@@ -271,10 +294,11 @@ def test_no_document_choice_names_none_and_no_section_choice_is_asked() -> None:
     assert decision.document_number == 2
 
 
-def test_validation_error_falls_back_to_hybrid() -> None:
-    """A response that does not match RouteAnswers raises in the SDK; routing uses hybrid."""
+def test_validation_error_raises_router_unavailable() -> None:
+    """A response that does not match RouteAnswers raises in the SDK, and the routing fails."""
     error = ValueError("answers.query_type: field required")
-    assert classify_question(FakeClient(error=error), "m", "Q?", DATASETS).route == "hybrid"
+    with pytest.raises(RouterUnavailable):
+        classify_question(FakeClient(error=error), "m", "Q?", DATASETS)
 
 
 def test_request_sends_typed_choices_and_the_response_model() -> None:
@@ -309,11 +333,11 @@ def test_multihop_flag_is_set_only_by_yes_on_hybrid(label: str, answer: str) -> 
     assert classify_question(client, "m", "Q?", DATASETS, DOCUMENTS).multihop is False
 
 
-def test_old_multihop_label_falls_back_to_hybrid(monkeypatch: pytest.MonkeyPatch) -> None:
-    """multihop is no longer a route label: the choice is unknown and logged."""
+def test_old_multihop_label_is_an_invalid_answer(monkeypatch: pytest.MonkeyPatch) -> None:
+    """multihop is no longer a route label: the choice is unknown, logged, and raised."""
     events = capture_warnings(monkeypatch)
-    decision = classify_question(FakeClient(query_type="multihop"), "m", "Q?", [], DOCUMENTS)
-    assert decision.route == "hybrid"
+    with pytest.raises(RouterAnswerInvalid):
+        classify_question(FakeClient(query_type="multihop"), "m", "Q?", [], DOCUMENTS)
     assert events == [("router_route_unknown", {"choice": "multihop"})]
 
 

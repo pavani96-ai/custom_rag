@@ -1,9 +1,0 @@
-{
-  "mcpServers": {
-    "rag": {
-      "command": ".venv-mcp/bin/python",
-      "args": ["-m", "app.mcp.server"],
-      "env": { "PYTHONPATH": "src" }
-    }
-  }
-}

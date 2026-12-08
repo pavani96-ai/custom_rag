@@ -135,5 +135,5 @@ Status: not started. There is no `infra/terraform/` or Kubernetes manifests yet.
 These were added at the owner's request and are documented in [architecture.md](architecture.md).
 
 - Prompt-injection guard rails with NeMo Guardrails: question rail, `/ask` answer rail, ingest-time document scan, deterministic leak check (2026-12-06).
-- Local stdio MCP server (`src/app/mcp/`, `make mcp-install`) that exposes search, ask, list, and ingest tools to Claude Code and Claude Desktop through the HTTP API (2026-12-07).
+- MCP server (`src/app/mcp/`) that exposes search, ask, list, and ingest tools through the HTTP API: stdio for Claude Code (2026-12-07), then streamable HTTP for QueryMesh as the `mcp` Compose service (2026-12-08).
 - Golden-SQL eval (`make eval-sql`) and the v4 eval (`make eval-v4-run`, novel + finance + scans) with an LLM judge and token and cost reports.

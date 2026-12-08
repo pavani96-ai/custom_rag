@@ -1,8 +1,12 @@
-"""MCP server over stdio that exposes the RAG API to Claude Code and Claude Desktop.
+"""MCP server that exposes the RAG API's tools to other agents (QueryMesh) over streamable HTTP.
 
-Run from src/ with `python -m app.mcp.server`. Configuration comes from the MCP_* settings.
-Tools call the HTTP API (app.mcp.client), never the database or providers directly. FastMCP
-reports any exception a tool raises (including RagApiError) to the client as a tool error.
+Run from src/ with `python -m app.mcp.server`, or as the `mcp` Compose service; tools are at
+http://<MCP_HOST>:<MCP_PORT>/mcp. MCP_TRANSPORT=stdio serves a local Claude Code or Desktop
+instead. Tools call the HTTP API (app.mcp.client), never the database or providers directly, so
+sign-in, collection access, guard rails, and llm_usage apply as for the web app. The HTTP mode
+is stateless with JSON responses, and checks the Host header against MCP_ALLOWED_HOSTS. It has
+no sign-in of its own: reach it only from the local network (owner, 2026-12-08). FastMCP reports
+any exception a tool raises (including RagApiError) to the client as a tool error.
 """
 
 from pathlib import Path
@@ -11,6 +15,7 @@ from uuid import UUID
 
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
+from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
 from pydantic import Field
 
@@ -122,18 +127,34 @@ def _register_write_tools(mcp: FastMCP, api: RagApiClient, settings: Settings) -
         return api.reindex(collection_id, document_id, replace=True)
 
 
+def allowed_hosts(settings: Settings) -> list[str]:
+    """Return the Host header values the HTTP server accepts, from MCP_ALLOWED_HOSTS."""
+    return [host.strip() for host in settings.mcp_allowed_hosts.split(",") if host.strip()]
+
+
 def build_server(api: RagApiClient, settings: Settings) -> FastMCP:
-    """Return the MCP server with every tool bound to the given API client."""
-    mcp = FastMCP("production-grade-rag", instructions=INSTRUCTIONS)
+    """Return the MCP server with every tool bound to the given API client.
+
+    Stateless HTTP with JSON responses lets any replica answer any request; Host headers
+    outside MCP_ALLOWED_HOSTS are refused.
+    """
+    security = TransportSecuritySettings(
+        enable_dns_rebinding_protection=True, allowed_hosts=allowed_hosts(settings),
+    )
+    mcp = FastMCP(
+        "production-grade-rag", instructions=INSTRUCTIONS, host=settings.mcp_host,
+        port=settings.mcp_port, stateless_http=True, json_response=True,
+        transport_security=security,
+    )
     _register_read_tools(mcp, api, settings)
     _register_write_tools(mcp, api, settings)
     return mcp
 
 
 def main() -> None:
-    """Start the server on stdio with settings from the environment and .env."""
+    """Start the server on MCP_TRANSPORT with settings from the environment and .env."""
     settings = get_settings()
-    build_server(RagApiClient(build_http_client(settings)), settings).run("stdio")
+    build_server(RagApiClient(build_http_client(settings)), settings).run(settings.mcp_transport)
 
 
 if __name__ == "__main__":

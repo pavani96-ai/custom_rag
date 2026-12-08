@@ -4,6 +4,7 @@ Routers, databases, and models are fakes.
 """
 
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock, Mock
 from uuid import uuid4
 
@@ -15,7 +16,14 @@ from app.api import answer_pipeline, question_router, routes
 from app.observability.tracing import StageClock
 from app.rag.services import summary_pipeline
 from app.rag.services.multistep_pipeline import StepResult
-from app.schema.models import Answer, PlanStep, QueryPlan, RouteDecision
+from app.schema.models import (
+    Answer,
+    CitedPassage,
+    Passage,
+    PlanStep,
+    QueryPlan,
+    RouteDecision,
+)
 from app.utils.chat_stream import ChatStatus
 
 
@@ -158,7 +166,10 @@ def test_routed_chat_answer_streams_the_summary(monkeypatch) -> None:
         stream_summary=lambda settings, question, texts: iter(["Returns ", "30 days."]),
     )
     assert result.route == "summary"
-    assert list(result.deltas) == ["## policy.pdf\n\n", "Returns ", "30 days."]
+    assert list(result.deltas) == [
+        ChatStatus("Writing the summary of policy.pdf"),
+        "## policy.pdf\n\n", "Returns ", "30 days.",
+    ]
 
 
 def test_routed_chat_answer_says_when_the_document_has_no_text(monkeypatch) -> None:
@@ -169,7 +180,8 @@ def test_routed_chat_answer_says_when_the_document_has_no_text(monkeypatch) -> N
     result = _route_chat(
         monkeypatch, decision, load_document_texts=lambda settings, doc: [],
     )
-    assert "".join(result.deltas) == "No text was found in policy.pdf to summarize."
+    text = [item for item in result.deltas if not isinstance(item, ChatStatus)]
+    assert "".join(text) == "No text was found in policy.pdf to summarize."
 
 
 def _failing_summary(*args) -> str:
@@ -464,3 +476,42 @@ def test_summary_document_list_leaves_out_table_files() -> None:
     ]
     text = summary_pipeline._document_prompt(documents)
     assert "paper.pdf" in text and "annual.csv" not in text
+
+
+def test_document_chat_sends_a_writing_status_before_the_answer(monkeypatch) -> None:
+    """The document chat stream names its passages and documents before the first words."""
+    monkeypatch.setattr(answer_pipeline, "answer_deltas", lambda *args: iter(["Yes [1]."]))
+    monkeypatch.setattr(answer_pipeline, "persist_turn", lambda *args: "m1")
+    sources = [_cited(1, "a"), _cited(2, "a"), _cited(3, "b")]
+    frames = list(answer_pipeline.turn_events(
+        llm=Mock(), settings=Mock(), conversation_id=uuid4(), question="Q?",
+        contents="", sources=sources, instruction="",
+    ))
+    assert frames[1].startswith("event: status")
+    assert "Found 3 passages in 2 documents" in frames[1]
+    assert frames[2].startswith("event: delta")
+
+
+def test_writing_status_uses_singular_nouns() -> None:
+    """One passage from one document reads in the singular."""
+    text = answer_pipeline.writing_status([_cited(1, "a")])
+    assert text.startswith("Found 1 passage in 1 document ·")
+
+
+def test_summary_stream_starts_with_a_status_naming_the_file(monkeypatch) -> None:
+    """A routed summary sends "Writing the summary of <file>" before its text."""
+    document = SimpleNamespace(filename="raptor_2024.pdf", document_id="d1")
+    decision = RouteDecision(route="summary", document_number=1)
+    deltas = question_router._summary_status(decision, [document], iter(["## raptor", "text"]))
+    items = list(deltas)
+    assert items[0] == ChatStatus("Writing the summary of raptor_2024.pdf")
+    assert items[1:] == ["## raptor", "text"]
+
+
+def _cited(source_id: int, document: str) -> Any:
+    """A cited passage from the named document (its ID is derived from the name)."""
+    document_id = {"a": "00000000-0000-4000-8000-0000000000aa",
+                   "b": "00000000-0000-4000-8000-0000000000bb"}[document]
+    passage = Passage(chunk_id=uuid4(), document_id=document_id, filename=f"{document}.pdf",
+                      page=1, text="t", score=1.0)
+    return CitedPassage(source_id=source_id, passage=passage, rerank_score=1.0)

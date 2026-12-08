@@ -6,13 +6,15 @@ steps that depend on them. sql goes to one table. summary goes to the SummaryInd
 tree_summarize pipeline. hybrid uses document search. off_topic (about nothing in the
 collection) gets the fixed refusal with no search (owner, 2026-12-08). A failed table answer,
 a failed plan, and a failed summary return a 502 error, never a document-search answer:
-document search cannot answer a table question (owner's decisions 2026-12-07). Routing
-failures never fail the turn. In chat, the final call of multistep and summary answers streams;
-everything before it runs first.
+document search cannot answer a table question (owner's decisions 2026-12-07). A router that is
+still busy after its retries fails the question with 503, and an unusable router answer with
+502; neither falls back to document search (owner, 2026-12-08). In chat, the final call of
+multistep and summary answers streams; everything before it runs first.
 """
 
 from collections.abc import Iterator
 from dataclasses import dataclass
+from itertools import chain
 from uuid import UUID
 
 from fastapi import HTTPException
@@ -23,12 +25,20 @@ from app.db.database import Db
 from app.observability import get_logger
 from app.observability.metrics import record_query_route
 from app.observability.tracing import timed_stage
-from app.rag.prompts.prompts import OFF_TOPIC_REPLY
+from app.rag.prompts.prompts import (
+    OFF_TOPIC_REPLY,
+    ROUTER_INVALID,
+    ROUTER_UNAVAILABLE,
+    STATUS_SUMMARIZING,
+)
 from app.rag.providers.embedder import Embedder
 from app.rag.providers.typesafe import build_decision_client
 from app.rag.routing.classifier import (
     NO_TABLES_REASON,
+    RouterAnswerInvalid,
+    RouterUnavailable,
     classify_question,
+    document_for,
 )
 from app.rag.routing.datasets import list_datasets
 from app.rag.routing.rewriter import catalog_text
@@ -54,8 +64,6 @@ from app.utils.chat_stream import ChatStatus, raise_in_stream
 
 logger = get_logger(__name__)
 
-ROUTING_FAILED = "Routing failed, so the question uses document search."
-NOT_CONFIGURED = "The decision model is not configured, so the question uses document search."
 
 
 @dataclass(frozen=True)
@@ -76,17 +84,19 @@ def routed_chat_answer(
     """Return a routed answer with its route, or None for the document chat path.
 
     Returns None for the hybrid route, so the caller uses its document path; a failed table
-    answer or plan is streamed as an error, never answered from the documents; search then
-    carries the router's search options (multihop, spread, named document) so that path searches
-    the same way /ask does. For summary and table answers every database read happens before
-    this returns. Multistep plans and
-    runs its steps while the response streams, on its own connection, sending ChatStatus notes
-    as it goes; a failed plan is raised inside that stream as an error. Multistep answers have
-    no passage citations in chat.
+    answer, plan, or routing is streamed as an error, never answered from the documents. search
+    then carries the router's search options (multihop, spread, named document) so that path
+    searches the same way /ask does. For summary and table answers every database read happens
+    before this returns. Multistep plans and runs its steps while the response streams, on its
+    own connection, sending ChatStatus notes as it goes; a failed plan is raised inside that
+    stream as an error. Multistep answers have no passage citations in chat.
     """
     datasets = list_datasets(db, collection_id)
     documents = ready_documents(db, collection_id)
-    decision = _decide(settings, query, datasets, documents)
+    try:
+        decision = _decide(settings, query, datasets, documents)
+    except HTTPException as error:
+        return RoutedChat("unrouted", raise_in_stream(error))
     options = search_options(decision, documents, query)
     body = SearchIn(query=query, **options)
     if search is not None:
@@ -99,7 +109,7 @@ def routed_chat_answer(
         return RoutedChat("multistep", deltas)
     if decision.route == "summary":
         deltas = stream_summary_route(db, settings, collection_id, decision, documents, query)
-        return _routed("summary", deltas)
+        return _routed("summary", _summary_status(decision, documents, deltas))
     if decision.route != "sql":
         return None
     try:
@@ -109,13 +119,23 @@ def routed_chat_answer(
     return RoutedChat("sql", iter([answer.answer]))
 
 
+def _summary_status(
+    decision: RouteDecision, documents: list[DocumentSummary], deltas: Iterator[str] | None,
+) -> Iterator[str | ChatStatus] | None:
+    """Put a "Writing the summary of <file>" note before the summary's text, when it has one."""
+    document = document_for(decision, documents)
+    if deltas is None or document is None:
+        return deltas
+    return chain([ChatStatus(STATUS_SUMMARIZING.format(filename=document.filename))], deltas)
+
+
 def _refused_off_topic() -> str:
     """Log an off-topic refusal and return the fixed reply; nothing is searched."""
     logger.info("question_off_topic")
     return OFF_TOPIC_REPLY
 
 
-def _routed(route: str, deltas: Iterator[str] | None) -> RoutedChat | None:
+def _routed(route: str, deltas: Iterator[str | ChatStatus] | None) -> RoutedChat | None:
     """Label a routed stream with its route, or return None when the route gave no stream."""
     return None if deltas is None else RoutedChat(route, deltas)
 
@@ -155,23 +175,29 @@ def _decide(
     settings: Settings, question: str, datasets: list[DatasetSummary],
     documents: list[DocumentSummary],
 ) -> RouteDecision:
-    """Ask the decision model for the route. Any failure means hybrid document search."""
+    """Ask the decision model for the route; a router that stays down raises HTTP 503.
+
+    A busy router is retried by the SDK (ROUTER_MAX_RETRIES). A router that is still down, has
+    no API key, or gives an answer that cannot be used fails the question (503 or 502); it is
+    never answered by document search instead (owner, 2026-12-08). Only an empty collection
+    (no tables, no documents) goes to document search, with nothing to route.
+    """
     if not datasets and not documents:
         return RouteDecision(route="hybrid", reason=NO_TABLES_REASON)
+    client = build_decision_client(settings)
+    if client is None:
+        logger.error("router_not_configured")
+        raise HTTPException(status_code=503, detail=ROUTER_UNAVAILABLE)
     try:
-        client = build_decision_client(settings)
-        if client is None:
-            logger.warning("router_not_configured")
-            return RouteDecision(route="hybrid", reason=NOT_CONFIGURED)
         with timed_stage("route_decision"):
-            decision = classify_question(
+            return classify_question(
                 client, settings.typesafe_router_model, question, datasets, documents,
                 off_topic_min_confidence=settings.router_off_topic_min_confidence,
             )
-    except Exception:
-        logger.exception("route_decision_failed")
-        return RouteDecision(route="hybrid", reason=ROUTING_FAILED)
-    return decision
+    except RouterUnavailable:
+        raise HTTPException(status_code=503, detail=ROUTER_UNAVAILABLE) from None
+    except RouterAnswerInvalid:
+        raise HTTPException(status_code=502, detail=ROUTER_INVALID) from None
 
 
 def _routed_answer(

@@ -64,8 +64,22 @@ class Settings(BaseSettings):
     google_oauth_client_id: str = Field("", validation_alias="GOOGLE_OAUTH_CLIENT_ID")
 
     # ---------------------------------------------------------------------------------------
-    # MCP server (app/mcp): a local stdio client of this API for Claude Code and Desktop
+    # MCP server (app/mcp): serves the RAG tools over streamable HTTP to other agents
+    # (QueryMesh) and calls this API with the client in app/mcp/client.py (owner, 2026-12-08)
     # ---------------------------------------------------------------------------------------
+    # "streamable-http" for agents on the network; "stdio" for a local Claude Code or Desktop.
+    mcp_transport: Literal["streamable-http", "stdio"] = Field(
+        "streamable-http", validation_alias="MCP_TRANSPORT"
+    )
+    # Address the HTTP server listens on; tools are at http://<host>:<port>/mcp. Compose sets
+    # 0.0.0.0 inside the container and publishes the port on 127.0.0.1 only.
+    mcp_host: str = Field("127.0.0.1", validation_alias="MCP_HOST")
+    mcp_port: int = Field(8765, ge=1, le=65535, validation_alias="MCP_PORT")
+    # Comma-separated Host header values the HTTP server accepts (DNS rebinding protection).
+    # "mcp:8765" is the Compose service name other containers use on the rag-mcp network.
+    mcp_allowed_hosts: str = Field(
+        "127.0.0.1:8765,localhost:8765,mcp:8765", validation_alias="MCP_ALLOWED_HOSTS"
+    )
     mcp_api_url: str = Field("http://127.0.0.1:8000", validation_alias="MCP_API_URL")
     # Google ID token sent as a bearer token. Empty: requests act as the local dev user.
     mcp_api_token: SecretStr = Field(SecretStr(""), validation_alias="MCP_API_TOKEN")
@@ -291,6 +305,15 @@ class Settings(BaseSettings):
     router_off_topic_min_confidence: float = Field(
         0.9, ge=0, le=1, validation_alias="ROUTER_OFF_TOPIC_MIN_CONFIDENCE"
     )
+    # A busy router (429, 5xx, timeout, lost connection) is retried with doubling backoff, and a
+    # Retry-After header is honored. When it is still down the question fails with 503; it is
+    # never sent to document search instead (owner, 2026-12-08). 4 retries from 1 s, capped at
+    # 8 s, wait at most about 15 s.
+    router_max_retries: int = Field(4, ge=0, le=8, validation_alias="ROUTER_MAX_RETRIES")
+    router_backoff_initial_s: float = Field(
+        1.0, gt=0, le=30, validation_alias="ROUTER_BACKOFF_INITIAL_S"
+    )
+    router_backoff_max_s: float = Field(8.0, gt=0, le=60, validation_alias="ROUTER_BACKOFF_MAX_S")
     # Celery ingest tasks: retries after a transient failure, and the first backoff in seconds.
     worker_task_retries: int = Field(2, ge=0, le=10, validation_alias="WORKER_TASK_RETRIES")
     worker_retry_backoff_s: int = Field(30, ge=1, validation_alias="WORKER_RETRY_BACKOFF_S")

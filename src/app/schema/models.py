@@ -158,7 +158,9 @@ class Answer(BaseModel):
     answer: str
     sources: list[CitedPassage]
     retrieved_contexts: list[CitedPassage] | None = None
-    route: Literal["hybrid", "sql", "summary", "multistep", "off_topic"] | None = None
+    route: Literal[
+        "hybrid", "sql", "summary", "multistep", "off_topic", "small_talk"
+    ] | None = None
     standalone_question: str | None = None
     executed_sql: list[ExecutedQuery] | None = None
 

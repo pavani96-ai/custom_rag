@@ -7,7 +7,12 @@ import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 
 import { deleteConversation, type ChatMessage } from "../lib/api";
-import { conversationMarkdown, exportFileName } from "../lib/chat-export";
+import {
+  allChatsMarkdown,
+  conversationMarkdown,
+  exportFileName,
+  mapWithLimit,
+} from "../lib/chat-export";
 
 const realFetch = globalThis.fetch;
 
@@ -50,6 +55,43 @@ test("conversationMarkdown lists questions, answers, and each answer's sources",
     "# Tax rates\n\n## Question\n\nWhat is the rate?\n\n## Answer\n\nIt is 6.2% [1]." +
       "\n\n**Sources**\n\n- [1] pub15.pdf, page 4\n",
   );
+});
+
+test("allChatsMarkdown puts every chat under the collection title, one level down", () => {
+  assert.equal(
+    allChatsMarkdown("Tax", [
+      { title: "Rates", messages: [question, answer] },
+      { title: " ", messages: [question] },
+    ]),
+    "# Tax: all chats\n\n## Rates\n\n### Question\n\nWhat is the rate?\n\n### Answer\n\n" +
+      "It is 6.2% [1].\n\n**Sources**\n\n- [1] pub15.pdf, page 4\n\n" +
+      "## Conversation\n\n### Question\n\nWhat is the rate?\n",
+  );
+});
+
+test("mapWithLimit keeps input order, never runs more than the limit, and reports progress", async () => {
+  let running = 0;
+  let peak = 0;
+  const progress: number[] = [];
+  const results = await mapWithLimit(
+    [30, 10, 20, 5, 15],
+    2,
+    async (delay) => {
+      running += 1;
+      peak = Math.max(peak, running);
+      await new Promise((resolve) => setTimeout(resolve, delay));
+      running -= 1;
+      return delay * 2;
+    },
+    (finished) => progress.push(finished),
+  );
+  assert.deepEqual(results, [60, 20, 40, 10, 30]);
+  assert.equal(peak, 2);
+  assert.deepEqual(progress, [1, 2, 3, 4, 5]);
+});
+
+test("mapWithLimit on an empty list returns an empty list", async () => {
+  assert.deepEqual(await mapWithLimit([], 6, async (item: number) => item), []);
 });
 
 test("exportFileName makes a safe slug and falls back when the title is empty", () => {

@@ -29,6 +29,22 @@ RUN pip install -r requirements-dev.txt
 COPY tests ./tests
 RUN ruff check app tests && pytest -q -p no:cacheprovider
 
+# MCP server: the RAG tools over streamable HTTP for other agents (QueryMesh). It only calls the
+# API, so the image holds the MCP SDK and its HTTP client, no model or database stack.
+FROM python:3.12-slim AS mcp
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1
+WORKDIR /app
+COPY requirements-mcp.txt ./
+RUN pip install -r requirements-mcp.txt
+COPY app ./app
+RUN useradd --create-home --uid 10001 app
+USER app
+EXPOSE 8765
+CMD ["python", "-m", "app.mcp.server"]
+
 # Offline evaluation tooling is kept out of the API and worker image.
 FROM runtime AS eval
 USER root

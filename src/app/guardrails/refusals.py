@@ -1,6 +1,6 @@
 """Fixed replies for a blocked question or a blocked answer, and how an answer ended."""
 
-from app.rag.prompts.prompts import INSUFFICIENT_EVIDENCE, OFF_TOPIC_REPLY
+from app.rag.prompts.prompts import INSUFFICIENT_EVIDENCE, OFF_TOPIC_REPLY, SMALL_TALK_REPLIES
 
 QUESTION_REFUSAL = (
     "I can't follow that request. Ask a question about the contents of your documents or data."
@@ -14,6 +14,7 @@ FIXED_REPLY_OUTCOMES = {
     ANSWER_REFUSAL: "blocked_answer",
     OFF_TOPIC_REPLY: "off_topic",
     INSUFFICIENT_EVIDENCE: "insufficient_evidence",
+    **{reply: "small_talk" for reply in SMALL_TALK_REPLIES.values()},
 }
 
 

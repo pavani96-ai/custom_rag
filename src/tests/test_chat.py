@@ -147,7 +147,8 @@ def test_turn_streams_deltas_then_saves_cited_turn(monkeypatch) -> None:  # type
     events = parse_events(body)
 
     assert events[0] == ("conversation", {"conversation_id": str(conversation_id)})
-    assert events[1] == ("delta", {"text": "Memos are sensitive."})
+    assert events[1] == ("status", {"text": answer_pipeline.writing_status(sources)})
+    assert events[2] == ("delta", {"text": "Memos are sensitive."})
     done = events[-1]
     assert done[0] == "done"
     assert done[1]["answer"] == "Memos are sensitive."

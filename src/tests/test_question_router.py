@@ -14,6 +14,7 @@ from route_patches import patch_routes
 
 from app.api import question_router
 from app.config.settings import get_settings
+from app.rag.routing.classifier import RouterAnswerInvalid, RouterUnavailable
 from app.rag.routing.datasets import table_aliases
 from app.rag.services import multistep_pipeline, sql_pipeline
 from app.schema.models import (
@@ -295,10 +296,59 @@ def test_failed_plan_is_a_502_never_a_document_answer(monkeypatch: Any) -> None:
     assert caught.value.detail == multistep_pipeline.PLAN_FAILED
 
 
-def test_missing_key_uses_documents(monkeypatch: Any) -> None:
-    """With no API key, routing is skipped and the question uses document search."""
-    answer = call_router(monkeypatch, RouteDecision(route="sql", dataset_number=1), client=None)
-    assert answer.answer == "docs: Total revenue?"
+def test_missing_key_fails_with_503_not_documents(monkeypatch: Any) -> None:
+    """With no API key the question fails with 503; it is never sent to document search."""
+    with pytest.raises(HTTPException) as caught:
+        call_router(monkeypatch, RouteDecision(route="sql", dataset_number=1), client=None,
+                    documents=_no_documents)
+    assert caught.value.status_code == 503
+    assert caught.value.detail == question_router.ROUTER_UNAVAILABLE
+
+
+@pytest.mark.parametrize(
+    ("error", "status", "detail"),
+    [
+        (RouterUnavailable("TypeSafeRateLimitError"), 503, question_router.ROUTER_UNAVAILABLE),
+        (RouterAnswerInvalid("router_table_unknown"), 502, question_router.ROUTER_INVALID),
+    ],
+)
+def test_router_failure_fails_the_question_not_documents(
+    monkeypatch: Any, error: Exception, status: int, detail: str,
+) -> None:
+    """A router still busy after retries (503) or an unusable answer (502) never searches."""
+    def failing(*args: Any, **kwargs: Any) -> RouteDecision:
+        """Raise the router failure."""
+        raise error
+
+    patch_routes(monkeypatch, "list_datasets", lambda conn, cid: DATASETS)
+    patch_routes(monkeypatch, "ready_documents", lambda conn, cid: [])
+    patch_routes(monkeypatch, "build_decision_client", lambda settings: object())
+    patch_routes(monkeypatch, "classify_question", failing)
+    patch_routes(monkeypatch, "answer_documents", _no_documents)
+    with pytest.raises(HTTPException) as caught:
+        question_router.answer_routed(
+            None, None, uuid4(), SearchIn(query="Q?"), False, Mock(),  # type: ignore[arg-type]
+        )
+    assert (caught.value.status_code, caught.value.detail) == (status, detail)
+
+
+def test_chat_router_failure_streams_an_error_not_documents(monkeypatch: Any) -> None:
+    """Chat: a router that stays down becomes an error event, not the document path."""
+    def failing(*args: Any, **kwargs: Any) -> RouteDecision:
+        """Raise a router that is still busy after its retries."""
+        raise RouterUnavailable("TypeSafeAPITimeoutError")
+
+    patch_routes(monkeypatch, "list_datasets", lambda conn, cid: DATASETS)
+    patch_routes(monkeypatch, "ready_documents", lambda conn, cid: [])
+    patch_routes(monkeypatch, "build_decision_client", lambda settings: object())
+    patch_routes(monkeypatch, "classify_question", failing)
+    routed = question_router.routed_chat_answer(
+        None, None, uuid4(), "Q?", Mock(),  # type: ignore[arg-type]
+    )
+    assert routed is not None
+    with pytest.raises(HTTPException) as caught:
+        list(routed.deltas)
+    assert caught.value.status_code == 503
 
 
 def test_no_tables_skips_the_decision_model(monkeypatch: Any) -> None:

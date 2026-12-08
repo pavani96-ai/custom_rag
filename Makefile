@@ -9,7 +9,7 @@ export QUERY TOP_K COLLECTION_ID
 export EVAL_UID := $(shell id -u)
 export EVAL_GID := $(shell id -g)
 
-.PHONY: env up down prune-old migrate logs document-status demo-ingest demo-search demo-ask eval-build eval-sql eval-v4-novel eval-v4-run eval-v4-ragas eval-v4-compare graph injection-scan metadata-backfill mcp-install check metrics metrics-targets metrics-raw
+.PHONY: env up down prune-old migrate logs document-status demo-ingest demo-search demo-ask eval-build eval-sql eval-v4-novel eval-v4-run eval-v4-ragas eval-v4-compare graph injection-scan metadata-backfill check metrics metrics-targets metrics-raw
 
 # Create .env from the template once, then edit the placeholder values.
 env:
@@ -101,12 +101,6 @@ metrics-targets:
 SERVICE ?= api
 metrics-raw:
 	$(COMPOSE) exec -T $(SERVICE) python -c "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:9464/metrics', timeout=5).read().decode())"
-
-# Local MCP server: a venv with only its client dependencies. Claude Code starts it from
-# .mcp.json in the repo root; it reads the MCP_* settings from .env.
-mcp-install:
-	python3 -m venv .venv-mcp
-	.venv-mcp/bin/pip install -r src/requirements-mcp.txt
 
 # Runs lint and tests for the API and the web type check and build, all in Docker.
 check:

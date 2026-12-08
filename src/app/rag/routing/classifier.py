@@ -15,10 +15,14 @@ typed `RouteAnswers` model. Routes:
   spread search (the community-report route was removed, owner 2026-12-08).
 - off_topic: about nothing in the collection; refused with no search when the router is at
   least `off_topic_min_confidence` sure, otherwise hybrid (owner, 2026-12-08).
+A message that is only small talk (a greeting, thanks, goodbye) never reaches the router:
+`small_talk_reply` answers it politely with no model call (owner, 2026-12-08).
 The document choice also has "0" (no single document). The section choice (cited works or not)
 was removed with the reference-list search filter (owner, 2026-12-08).
-The model never writes query text. Any error or odd answer falls back to hybrid search, and the
-reason is logged. Dataset table names are internal IDs, so the model sees numbered tables.
+The model never writes query text. A call that still fails after the SDK's retries raises
+RouterUnavailable, and an odd answer raises RouterAnswerInvalid; neither falls back to document
+search (owner, 2026-12-08), and the reason is logged. Dataset table names are internal IDs, so
+the model sees numbered tables.
 Prompt text lives in rag/prompts/prompts.py.
 """
 
@@ -30,6 +34,7 @@ from typesafe_sdk import Choice, ChoiceAnswer
 from app.observability import get_logger
 from app.observability.metrics import record_call
 from app.observability.tracing import generation
+from app.rag.prompts.patterns import SMALL_TALK_PATTERNS
 from app.rag.prompts.prompts import (
     DATASET_INSTRUCTIONS,
     DOCUMENT_INSTRUCTIONS,
@@ -40,13 +45,13 @@ from app.rag.prompts.prompts import (
     NO_JOIN_CRITERION,
     ROUTE_CRITERIA,
     ROUTE_INSTRUCTIONS,
+    SMALL_TALK_REPLIES,
 )
 from app.rag.structured.table_ingest import is_table_file
 from app.schema.models import DatasetSummary, DocumentSummary, RouteAnswers, RouteDecision
 
 logger = get_logger(__name__)
 
-FALLBACK_REASON = "Routing was unavailable, so the question uses document search."
 NO_TABLES_REASON = "The collection has no tables, so the question uses document search."
 TYPE_QUESTION = "query_type"
 DATASET_QUESTION = "dataset"
@@ -62,11 +67,19 @@ MAX_DOCUMENT_LIST_CHARS = 1500
 TABLE_LABELS = ("sql", "multistep")
 
 
+class RouterUnavailable(Exception):
+    """The router call failed after the SDK's retries (busy, down, or misconfigured)."""
+
+
+class RouterAnswerInvalid(Exception):
+    """The router answered with a route or table that is not on offer."""
+
+
 def classify_question(
     client: Any, model: str, question: str, datasets: list[DatasetSummary],
     documents: list[DocumentSummary] | None = None, off_topic_min_confidence: float = 0.9,
 ) -> RouteDecision:
-    """Return the route for a question. Failures and odd answers become hybrid search.
+    """Return the route for a question. Raises RouterUnavailable or RouterAnswerInvalid.
 
     A broad choice becomes hybrid with spread search. An off_topic choice below
     off_topic_min_confidence becomes hybrid, so only a confident one is refused unsearched.
@@ -84,7 +97,7 @@ def classify_question(
         except Exception as error:
             logger.exception("route_classifier_failed")
             call.fail(type(error).__name__)
-            return RouteDecision(route="hybrid", reason=FALLBACK_REASON)
+            raise RouterUnavailable(type(error).__name__) from error
         tokens = _record_usage(response, model, (time.perf_counter() - started) * 1000)
         probabilities = dict(response.query_type.probabilities)
         decision = _validated(response, datasets, documents, off_topic_min_confidence)
@@ -236,16 +249,16 @@ def _number(answer: ChoiceAnswer | None, count: int) -> int | None:
 
 
 def _fallback(event: str, **details: Any) -> RouteDecision:
-    """Log why the model's answer was not used, then send the question to hybrid search."""
+    """Log why the model's answer cannot be used, then raise RouterAnswerInvalid."""
     logger.warning(event, **details)
-    return RouteDecision(route="hybrid", reason=FALLBACK_REASON)
+    raise RouterAnswerInvalid(event)
 
 
 def _validated(
     response: RouteAnswers, datasets: list[DatasetSummary], documents: list[DocumentSummary],
     off_topic_min_confidence: float = 0.9,
 ) -> RouteDecision:
-    """Turn the typed answers into a decision. Anything odd becomes hybrid search."""
+    """Turn the typed answers into a decision. Anything odd raises RouterAnswerInvalid."""
     label = response.query_type.choice
     confidence = response.query_type.confidence
     if label not in _route_criteria(datasets, _text_documents(documents)):
@@ -308,3 +321,12 @@ def _summary_decision(
     return RouteDecision(
         route="summary", document_number=number, confidence=confidence, reason=reason
     )
+
+
+def small_talk_reply(message: str) -> str | None:
+    """Return the polite fixed reply when the whole message is small talk, else None."""
+    text = " ".join(message.lower().split())
+    for kind, pattern in SMALL_TALK_PATTERNS.items():
+        if pattern.match(text):
+            return SMALL_TALK_REPLIES[kind]
+    return None
