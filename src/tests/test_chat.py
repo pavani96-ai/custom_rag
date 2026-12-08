@@ -13,18 +13,20 @@ import pytest
 from fastapi.testclient import TestClient
 from google.auth.exceptions import GoogleAuthError
 from pydantic import ValidationError
+from route_patches import patch_routes
 
 from app.api import answer_pipeline, auth, routes
 from app.api.main import app
 from app.rag.prompts.prompts import (
     FORMAT_RULE,
+    GENERATION_UNAVAILABLE,
     STREAM_INSTRUCTION,
     SYSTEM_INSTRUCTION,
     with_style,
 )
 from app.rag.storage.document_storage import LocalStorage
 from app.schema.models import CitedPassage, CollectionIn, Passage
-from app.utils.chat import (
+from app.utils.chat_stream import (
     CitationMarkerFilter,
     build_contents,
     citations_are_valid,
@@ -100,7 +102,19 @@ def test_build_contents_keeps_passages_and_history_as_data() -> None:
     payload = json.loads(build_contents("Are memos sensitive?", history, sources))
     assert payload["question"] == "Are memos sensitive?"
     assert payload["history"] == history
-    assert payload["passages"] == [{"source_id": 1, "text": "Memos are sensitive."}]
+    assert payload["passages"] == [
+        {"source_id": 1, "document": "guide.pdf", "text": "Memos are sensitive."}
+    ]
+
+
+def test_passages_name_their_document_by_title_and_file() -> None:
+    """BRD05, BRD16 (2026-12-08): the model must see which paper each passage comes from."""
+    source = passage(1, "RAPTOR builds a tree.")
+    source.passage.document_title = "RAPTOR: Recursive Abstractive Processing"
+    payload = json.loads(build_contents("How?", [], [source]))
+    assert payload["passages"][0]["document"] == (
+        "RAPTOR: Recursive Abstractive Processing (guide.pdf)"
+    )
 
 
 def test_sse_frame_is_one_event_with_json_data() -> None:
@@ -122,7 +136,7 @@ def test_turn_streams_deltas_then_saves_cited_turn(monkeypatch) -> None:  # type
         saved.update(question=question, answer=answer, citations=citations)
         return "message-id"
 
-    monkeypatch.setattr(answer_pipeline, "persist_turn", fake_persist)
+    patch_routes(monkeypatch, "persist_turn", fake_persist)
     conversation_id = uuid4()
     body = "".join(
         answer_pipeline.turn_events(
@@ -146,7 +160,7 @@ def test_turn_with_invalid_citation_reports_error_and_saves_nothing(monkeypatch)
     client = Mock()
     client.stream_chat.return_value = chunks("Wrong source [5].")
     persist = Mock()
-    monkeypatch.setattr(answer_pipeline, "persist_turn", persist)
+    patch_routes(monkeypatch, "persist_turn", persist)
     body = "".join(
         answer_pipeline.turn_events(
             llm=client, settings=Mock(), conversation_id=uuid4(), question="q", contents="{}",
@@ -160,7 +174,7 @@ def test_turn_with_invalid_citation_reports_error_and_saves_nothing(monkeypatch)
 def test_turn_without_passages_abstains_without_calling_gemini(monkeypatch) -> None:  # type: ignore[no-untyped-def]
     """No retrieved passages means no model call, an abstention answer, and a saved turn."""
     persist = Mock(return_value="message-id")
-    monkeypatch.setattr(answer_pipeline, "persist_turn", persist)
+    patch_routes(monkeypatch, "persist_turn", persist)
     body = "".join(
         answer_pipeline.turn_events(
             llm=None, settings=Mock(), conversation_id=uuid4(), question="q", contents="{}",
@@ -179,14 +193,14 @@ def test_gemini_failure_reports_error_without_saving(monkeypatch) -> None:  # ty
     client = Mock()
     client.stream_chat.side_effect = GoogleAuthError("no credentials")
     persist = Mock()
-    monkeypatch.setattr(answer_pipeline, "persist_turn", persist)
+    patch_routes(monkeypatch, "persist_turn", persist)
     body = "".join(
         answer_pipeline.turn_events(
             llm=client, settings=Mock(), conversation_id=uuid4(), question="q", contents="{}",
             instruction="rules", sources=[passage(1, "text")],
         )
     )
-    assert parse_events(body)[-1] == ("error", {"detail": answer_pipeline.GENERATION_UNAVAILABLE})
+    assert parse_events(body)[-1] == ("error", {"detail": GENERATION_UNAVAILABLE})
     persist.assert_not_called()
 
 
@@ -218,12 +232,11 @@ def test_chat_stream_rejects_empty_question(client: TestClient) -> None:
 def test_chat_stream_creates_conversation_for_first_turn(client: TestClient, monkeypatch) -> None:  # type: ignore[no-untyped-def]
     """A first turn creates the conversation with a title from the question."""
     created = {}
-    monkeypatch.setattr(
-        answer_pipeline, "create_conversation", lambda conn, **kw: created.update(kw)
+    patch_routes(monkeypatch, "create_conversation", lambda conn, **kw: created.update(kw)
     )
-    monkeypatch.setattr(answer_pipeline, "retrieve_for_question", lambda *args: [])
-    monkeypatch.setattr(answer_pipeline, "collection_prompt_settings", lambda conn, cid: {})
-    monkeypatch.setattr(answer_pipeline, "persist_turn", lambda *args: "message-id")
+    patch_routes(monkeypatch, "retrieve_for_question", lambda *args: [])
+    patch_routes(monkeypatch, "collection_prompt_settings", lambda conn, cid: {})
+    patch_routes(monkeypatch, "persist_turn", lambda *args: "message-id")
     monkeypatch.setattr(routes, "routed_chat_answer", lambda *args: None)
     monkeypatch.setattr(routes, "collection_catalog", lambda *args: "")
     response = client.post(
@@ -240,7 +253,7 @@ def test_chat_stream_creates_conversation_for_first_turn(client: TestClient, mon
 
 def test_chat_stream_rejects_other_collection_conversation(client: TestClient, monkeypatch) -> None:  # type: ignore[no-untyped-def]
     """A follow-up naming a conversation that is not in this collection gets 404."""
-    monkeypatch.setattr(answer_pipeline, "conversation_title", lambda *args: None)
+    patch_routes(monkeypatch, "conversation_title", lambda *args: None)
     monkeypatch.setattr(routes, "routed_chat_answer", lambda *args: None)
     monkeypatch.setattr(routes, "collection_catalog", lambda *args: "")
     response = client.post(
@@ -339,10 +352,10 @@ def test_answer_instructions_ask_for_light_markdown() -> None:
 
 
 def test_every_answer_prompt_carries_the_format_rule() -> None:
-    """Summary, multistep synthesis and broad answers format the same way as document answers."""
-    from app.rag.prompts.prompts import REDUCE_PROMPT, SUMMARY_INSTRUCTIONS, SYNTHESIS_PROMPT
+    """Summary and multistep synthesis answers format the same way as document answers."""
+    from app.rag.prompts.prompts import SUMMARY_INSTRUCTIONS, SYNTHESIS_PROMPT
 
-    for prompt in (SUMMARY_INSTRUCTIONS, SYNTHESIS_PROMPT, REDUCE_PROMPT):
+    for prompt in (SUMMARY_INSTRUCTIONS, SYNTHESIS_PROMPT):
         assert FORMAT_RULE in prompt
 
 

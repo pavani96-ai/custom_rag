@@ -1,6 +1,5 @@
 """Original-file storage for uploads: local folder in local mode, Cloud Storage otherwise."""
 
-import re
 from pathlib import Path, PurePosixPath
 from typing import Protocol
 from uuid import UUID
@@ -9,29 +8,21 @@ from fastapi import Depends
 
 from app.config.settings import Settings, get_settings
 from app.exception_handling.exceptions import OriginalNotStoredError, StorageError
+from app.rag.prompts.patterns import FILE_SIGNATURES, FILE_SUFFIX_PATTERN
 from app.schema.models import UploadResult
 from app.utils.fingerprint import fingerprint
-
-_SUFFIX_PATTERN = re.compile(r"^\.[a-z0-9]{1,10}$")
 
 
 def file_suffix(filename: str) -> str:
     """Return the lowercase extension with its dot, such as '.docx', or '' if it is unsafe."""
     suffix = PurePosixPath(filename).suffix.lower()
-    return suffix if _SUFFIX_PATTERN.match(suffix) else ""
+    return suffix if FILE_SUFFIX_PATTERN.match(suffix) else ""
 
 
 def allowed_suffixes(settings: Settings) -> set[str]:
     """Return the accepted extensions with dots, such as {'.pdf', '.docx'}."""
     names = (part.strip().lower().lstrip(".") for part in settings.allowed_extensions.split(","))
     return {f".{name}" for name in names if name}
-
-
-# Leading bytes that every file of this type starts with. Checked before storing.
-FILE_SIGNATURES: dict[str, tuple[bytes, ...]] = {
-    ".pdf": (b"%PDF",), ".png": (b"\x89PNG\r\n\x1a\n",), ".jpg": (b"\xff\xd8\xff",),
-    ".jpeg": (b"\xff\xd8\xff",),
-}
 
 
 def validate_upload(filename: str, data: bytes, settings: Settings) -> str | None:

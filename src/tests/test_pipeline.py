@@ -11,8 +11,8 @@ from llama_index.core.schema import TextNode
 from pypdf import PdfWriter
 
 from app.config.settings import get_settings
-from app.rag.services import pipeline
-from app.rag.services.pipeline import (
+from app.rag.services import ingest_pipeline
+from app.rag.services.ingest_pipeline import (
     MarkdownTableProvider,
     _docling_chunks,
     _docling_page_count,
@@ -22,6 +22,8 @@ from app.rag.services.pipeline import (
     chunk_id_for,
     extract_pages,
     is_docling_suffix,
+    tidy_text,
+    uses_docling,
 )
 
 
@@ -33,6 +35,25 @@ def test_split_text_respects_size_and_sentence_boundaries() -> None:
     for chunk in chunks:
         assert chunk.text.startswith(sentence)
         assert chunk.text.endswith(sentence)
+
+
+def test_tidy_text_keeps_line_and_paragraph_breaks() -> None:
+    """Spaces collapse inside a line; lines stay apart and blank-line runs become one."""
+    text = "Contents\n\n  CHAPTER I.   Mrs. Stevens\n CHAPTER II. Mr. Gill\n\n\n\n\u201cHi,\u201d"
+    expected = "Contents\n\nCHAPTER I. Mrs. Stevens\nCHAPTER II. Mr. Gill\n\n\u201cHi,\u201d"
+    assert tidy_text(text) == expected
+
+
+def test_plain_text_chunks_keep_their_line_breaks() -> None:
+    """H06 (2026-12-08): table-of-contents lines stay on their own lines inside a chunk."""
+    text = "Contents\n\nCHAPTER XXI. Mr. Beverley\nCHAPTER XXII. Mr. Beverley Moves On"
+    chunks = build_chunks("doc-1", [text], get_settings())
+    assert chunks[0].text == text
+
+
+def test_chunk_ids_ignore_line_breaks() -> None:
+    """IDs hash the normalized text, so a chunk keeps its ID whether its breaks are kept."""
+    assert chunk_id_for("d", 1, 0, "a\n\nb c") == chunk_id_for("d", 1, 0, "a b c")
 
 
 def test_empty_pages_produce_no_chunks() -> None:
@@ -98,18 +119,31 @@ def _docling_node(text: str, page: int, headings: list[str] | None = None) -> Te
     return TextNode(text=text, metadata=metadata)
 
 
-def test_docling_suffixes_are_case_insensitive() -> None:
-    """Layout-rich types route to Docling; plain text stays on the simple reader."""
-    assert is_docling_suffix(".PDF")
-    assert is_docling_suffix(".docx")
-    assert is_docling_suffix(".png")
-    assert is_docling_suffix(".JPG")
-    assert is_docling_suffix(".CSV")
-    assert is_docling_suffix(".xls")
-    assert is_docling_suffix(".md")
-    assert not is_docling_suffix(".txt")
+def test_every_type_docling_reads_goes_to_docling() -> None:
+    """Docling reads plain text and EPUB too; only types it cannot read use the plain reader."""
+    for suffix in (".PDF", ".docx", ".png", ".JPG", ".CSV", ".xls", ".md", ".txt", ".epub"):
+        assert is_docling_suffix(suffix), suffix
     assert not is_docling_suffix(".json")
-    assert not is_docling_suffix(".epub")
+    assert not is_docling_suffix(".xyz")
+
+
+@pytest.mark.parametrize(
+    ("suffix", "text", "expected"),
+    [
+        (".txt", b"# Title\nbody\n## Section\nbody", True),
+        (".TXT", b"#\tTitle\n\n### Part\nbody", True),
+        (".txt", b"# Only one heading\nbody", False),
+        (".txt", b"CHAPTER I.\nTitle\n\nbody\nCHAPTER II.\nbody", False),
+        (".txt", b"#hashtag\n#another\nnot headings", False),
+        (".md", b"no headings at all", True),
+        (".pdf", b"", True),
+        (".xyz", b"# A\n# B", False),
+    ],
+)
+def test_txt_uses_docling_only_with_markdown_headings(suffix: str, text: bytes,
+                                                      expected: bool) -> None:
+    """Owner, 2026-12-08: a .txt goes to Docling only when it has two or more Markdown headings."""
+    assert uses_docling(suffix, text) is expected
 
 
 def test_docling_chunks_keep_page_numbers_headings_and_stable_ids() -> None:
@@ -167,8 +201,8 @@ def test_build_docling_chunks_reads_then_chunks_and_counts_pages(
         seen["documents"] = len(documents)
         return [_docling_node("First page.", 1), _docling_node("Third page.", 3)]
 
-    monkeypatch.setattr(pipeline, "_load_docling_documents", fake_load)
-    monkeypatch.setattr(pipeline, "_parse_docling_nodes", fake_parse)
+    monkeypatch.setattr(ingest_pipeline, "_load_docling_documents", fake_load)
+    monkeypatch.setattr(ingest_pipeline, "_parse_docling_nodes", fake_parse)
 
     pages, chunks = build_docling_chunks("doc-1", b"%PDF", ".PDF", get_settings())
 
@@ -217,20 +251,20 @@ def test_tables_are_chunked_as_markdown_with_their_header_row() -> None:
 def test_hybrid_chunker_uses_the_markdown_table_serializer(monkeypatch: pytest.MonkeyPatch) -> None:
     """The chunker gets the Markdown provider and repeats a split table's header."""
     captured: dict = {}
-    monkeypatch.setattr(pipeline, "HybridChunker", lambda **kwargs: captured.update(kwargs))
-    pipeline._hybrid_chunker.cache_clear()
-    pipeline._hybrid_chunker("tok", 99)
-    pipeline._hybrid_chunker.cache_clear()
+    monkeypatch.setattr(ingest_pipeline, "HybridChunker", lambda **kwargs: captured.update(kwargs))
+    ingest_pipeline._hybrid_chunker.cache_clear()
+    ingest_pipeline._hybrid_chunker("tok", 99)
+    ingest_pipeline._hybrid_chunker.cache_clear()
     assert isinstance(captured["serializer_provider"], MarkdownTableProvider)
     assert captured["repeat_table_header"] is True
 
 
 def test_table_cards_become_chunks_one_page_per_sheet() -> None:
     """Each sheet's card texts become chunks on that sheet's page, headed by the sheet name."""
-    from app.rag.structured.table_schema import TableCard
+    from app.rag.structured.table_query import TableCard
 
     cards = [TableCard("annual", ["card a", "values a"]), TableCard("q1", ["card b"])]
-    chunks = pipeline.build_table_card_chunks("doc-1", cards)
+    chunks = ingest_pipeline.build_table_card_chunks("doc-1", cards)
     assert [(c.page, c.text, c.headings) for c in chunks] == [
         (1, "card a", "annual"), (1, "values a", "annual"), (2, "card b", "q1"),
     ]

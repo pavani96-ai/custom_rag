@@ -32,6 +32,6 @@ RUN ruff check app tests && pytest -q -p no:cacheprovider
 # Offline evaluation tooling is kept out of the API and worker image.
 FROM runtime AS eval
 USER root
-# rapidfuzz: RAGAS testset generation (entity overlap between chunks).
+# rapidfuzz: partial text match for the RAGAS context scores (ops/ragas_scores.py).
 RUN pip install ragas==0.4.4 rapidfuzz==3.14.7
 USER app

@@ -22,8 +22,9 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
-from app.utils.v4_eval import item_changes, rescore_row, summarize
 from v4_eval import NOT_FOUND_PHRASES
+
+from app.utils.eval_answers import item_changes, rescore_row, summarize
 
 # Prices per million tokens (input, output). Gemini 3.5 Flash from the 2026-12-05 changelog.
 DEFAULT_PRICES = {"gemini-3.5-flash": (1.50, 9.00)}

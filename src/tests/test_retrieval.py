@@ -9,12 +9,15 @@ import pytest
 from fastapi import HTTPException
 from llama_index.core.schema import TextNode
 from llama_index.core.vector_stores.utils import node_to_metadata_dict
+from pydantic import SecretStr
+from route_patches import patch_routes
 
 from app.api import answer_pipeline, auth
 from app.api import routes as retrieval
 from app.api.main import app
-from app.config.settings import get_settings
+from app.config.settings import Settings, get_settings
 from app.exception_handling.exceptions import RerankError
+from app.rag.services import hybrid_pipeline
 from app.rag.storage import vectorstore
 from app.schema.models import CitedPassage, Passage
 
@@ -50,7 +53,7 @@ def test_search_returns_ranked_passages(monkeypatch) -> None:
     embedder = Mock()
     embedder.dimension = 512
     embedder.embed.return_value = [[0.5, 0.5]]
-    monkeypatch.setattr(answer_pipeline, "ready_document_ids", lambda conn, cid: [document_id])
+    patch_routes(monkeypatch, "ready_document_ids", lambda conn, cid: [document_id])
 
     client = Mock()
     client.info.return_value = {"version": {"number": "2.18.0"}}
@@ -70,7 +73,7 @@ def test_search_returns_ranked_passages(monkeypatch) -> None:
 
     client.search.side_effect = search
     monkeypatch.setattr(vectorstore, "OpenSearch", lambda *args, **kwargs: client)
-    monkeypatch.setattr(answer_pipeline, "rerank_sources", fake_rerank)
+    patch_routes(monkeypatch, "rerank_sources", fake_rerank)
     assert "post" in app.openapi()["paths"]["/collections/{collection_id}/search"]
 
     response = retrieval.search_collection(
@@ -90,10 +93,17 @@ def test_search_returns_ranked_passages(monkeypatch) -> None:
     embedder.embed.assert_called_with(["A question?"])
 
 
+def test_keyword_search_outweighs_vector_search_by_default() -> None:
+    """Fusion weights default to vector 0.3 and keyword 0.7 (rechecked by the owner, 2026-12-08)."""
+    fields = Settings.model_fields
+    assert fields["retrieval_vector_weight"].default == 0.3
+    assert fields["retrieval_keyword_weight"].default == 0.7
+
+
 def test_empty_collection_skips_embedding(monkeypatch) -> None:
     """A collection with no ready documents returns nothing and never calls the embedder."""
     embedder = Mock()
-    monkeypatch.setattr(answer_pipeline, "ready_document_ids", lambda conn, cid: [])
+    patch_routes(monkeypatch, "ready_document_ids", lambda conn, cid: [])
     response = retrieval.search_collection(
         uuid4(), retrieval.SearchIn(query="question"), Mock(), embedder, get_settings()
     )
@@ -101,7 +111,9 @@ def test_empty_collection_skips_embedding(monkeypatch) -> None:
     embedder.embed.assert_not_called()
 
 
-def fake_rerank(passages, query, top_n, settings):  # type: ignore[no-untyped-def]
+def fake_rerank(  # type: ignore[no-untyped-def]
+    passages, query, top_n, settings, multihop=False, spread=False
+):
     """Stand in for Jina reranking: keep the given order and cite each passage."""
     return [
         CitedPassage(source_id=i + 1, passage=p, rerank_score=p.score)
@@ -119,7 +131,10 @@ def test_search_reranks_forty_candidates_to_top_k(monkeypatch: pytest.MonkeyPatc
         fetched.append(body.top_k)
         return candidates
 
-    def reversing_rerank(passages: list, query: str, top_n: int, settings: Any) -> list:
+    def reversing_rerank(
+        passages: list, query: str, top_n: int, settings: Any, multihop: bool = False,
+        spread: bool = False,
+    ) -> list:
         reranked.append(top_n)
         ordered = list(reversed(passages))[:top_n]
         return [
@@ -127,9 +142,9 @@ def test_search_reranks_forty_candidates_to_top_k(monkeypatch: pytest.MonkeyPatc
             for i, p in enumerate(ordered)
         ]
 
-    monkeypatch.setattr(answer_pipeline, "search_passages", fake_search)
-    monkeypatch.setattr(answer_pipeline, "rerank_sources", reversing_rerank)
-    result = answer_pipeline.search_reranked(
+    patch_routes(monkeypatch, "search_passages", fake_search)
+    patch_routes(monkeypatch, "rerank_sources", reversing_rerank)
+    result = hybrid_pipeline.search_reranked(
         Mock(), uuid4(), retrieval.SearchIn(query="question", top_k=3), Mock(), get_settings()
     )
     assert fetched == [40]
@@ -140,8 +155,8 @@ def test_search_reranks_forty_candidates_to_top_k(monkeypatch: pytest.MonkeyPatc
 
 def test_search_with_no_passages_returns_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
     """No candidates means no reranking call and an empty result."""
-    monkeypatch.setattr(answer_pipeline, "search_passages", lambda *args: [])
-    result = answer_pipeline.search_reranked(
+    patch_routes(monkeypatch, "search_passages", lambda *args: [])
+    result = hybrid_pipeline.search_reranked(
         Mock(), uuid4(), retrieval.SearchIn(query="question"), Mock(), get_settings()
     )
     assert result == []
@@ -163,8 +178,8 @@ def test_chat_retrieval_request_accepts_rerank_candidates(monkeypatch: pytest.Mo
         fetched.append(body.top_k)
         return []
 
-    monkeypatch.setattr(answer_pipeline, "search_passages", fake_search)
-    monkeypatch.setattr(answer_pipeline, "rerank_sources", lambda *args: [])
+    patch_routes(monkeypatch, "search_passages", fake_search)
+    patch_routes(monkeypatch, "rerank_sources", lambda *args: [])
     settings = get_settings()
     answer_pipeline.retrieve_for_question(Mock(), Mock(), uuid4(), "question", settings)
     assert fetched == [settings.rerank_candidates]
@@ -174,15 +189,64 @@ def test_rerank_failure_logs_the_provider_error(monkeypatch: pytest.MonkeyPatch)
     """A 503 from reranking is logged with its stage and the provider's own error."""
     logged: list[tuple[str, dict[str, Any]]] = []
     monkeypatch.setattr(
-        answer_pipeline.logger, "error", lambda event, **kw: logged.append((event, kw))
+        hybrid_pipeline.logger, "error", lambda event, **kw: logged.append((event, kw))
     )
 
     def failing(*args: Any) -> list:
         raise RerankError("rerank failed") from RuntimeError("429 rate limit")
 
-    monkeypatch.setattr(answer_pipeline, "rerank_passages", failing)
+    patch_routes(monkeypatch, "rerank_passages", failing)
     with pytest.raises(HTTPException):
-        answer_pipeline.rerank_sources([passage_at(1)], "q", 3, get_settings())
+        hybrid_pipeline.rerank_sources([passage_at(1)], "q", 3, get_settings())
     assert logged[0][0] == "provider_failed"
     assert logged[0][1]["stage"] == "rerank"
     assert "429 rate limit" in logged[0][1]["error"]
+
+
+class RateLimitedRerank:
+    """Stands in for JinaRerank: fails with Jina's rate-limit error a set number of times."""
+
+    calls = 0
+    failures = 0
+
+    def __init__(self, **kwargs: Any) -> None:
+        """Accept the reranker's settings."""
+
+    def postprocess_nodes(self, nodes: list, query_str: str) -> list:
+        """Raise the rate-limit error until the failures are used up, then keep the order."""
+        RateLimitedRerank.calls += 1
+        if RateLimitedRerank.calls <= RateLimitedRerank.failures:
+            raise RuntimeError("Rate limit exceeded")
+        return nodes
+
+
+def run_rerank_with(monkeypatch: pytest.MonkeyPatch, failures: int) -> list:
+    """Rerank two nodes with the rate-limited fake; no waiting between attempts."""
+    from llama_index.core.schema import NodeWithScore
+
+    from app.rag.retrieval import retrieval as search
+
+    RateLimitedRerank.calls, RateLimitedRerank.failures = 0, failures
+    monkeypatch.setattr(search, "JinaRerank", RateLimitedRerank)
+    settings = get_settings().model_copy(
+        update={
+            "rerank_retry_attempts": 3, "rerank_retry_base_s": 0.0,
+            "jina_api_key": SecretStr("test-key"),
+        }
+    )
+    nodes = [NodeWithScore(node=TextNode(id_=i, text=i), score=1.0) for i in ("a", "b")]
+    return search._run_rerank(nodes, "q", 2, settings)
+
+
+def test_rerank_waits_out_a_jina_rate_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    """2026-12-08: a 429 from Jina is retried instead of failing the question."""
+    ranked = run_rerank_with(monkeypatch, failures=2)
+    assert [n.node.node_id for n in ranked] == ["a", "b"]
+    assert RateLimitedRerank.calls == 3
+
+
+def test_rerank_gives_up_after_the_last_attempt(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A rate limit that outlasts every attempt is a RerankError, as before."""
+    with pytest.raises(RerankError):
+        run_rerank_with(monkeypatch, failures=5)
+    assert RateLimitedRerank.calls == 3

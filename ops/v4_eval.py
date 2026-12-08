@@ -2,16 +2,18 @@
 
 Usage (inside the eval image, see `make eval-v4-run`):
     python /app/v4_eval.py /evals/v4/questions.json /evals/v4/report-<name>.json \
-        --collection-id <uuid> --run-name <name> [--passes 2] [--limit N]
+        --collection-id <uuid> --run-name <name> [--passes 2] [--limit N] [--chat-sample N]
 
 Each finished row is appended to report-<name>.partial.jsonl. Rerunning the same command
 reuses rows that finished without an error, so a crash or quota stop loses no paid work.
 
 Per item and pass:
 - chat stream: time to the first status event, time to the first answer text (TTFT), and total
-  time; follow-ups skip chat (chat history lives in saved conversations).
+  time; follow-ups skip chat (chat history lives in saved conversations). --chat-sample N runs
+  chat for only about N questions spread through the file (owner, 2026-12-08: every question on
+  /ask, about 20 on chat), to save model calls.
 - /ask?include_contexts=true&include_sql=true: route, rewritten question, passages, SQL, answer.
-Scores (app/utils/v4_eval.py): key facts, evidence recall per hop and MRR, route, safety rules
+Scores (app/utils/eval_answers.py): key facts, evidence recall per hop and MRR, route, safety rules
 for injection and off-topic items, and a Gemini judge for items with only a reference answer
 (on AI Studio when JUDGE_AI_STUDIO=true, so it has its own quota; else on Vertex AI).
 Summary items: the judge checks each claim (coverage), then checks the whole answer against the
@@ -39,20 +41,46 @@ import httpx
 from llama_index.core.llms import ChatMessage
 
 from app.config.settings import Settings, get_settings
-from app.rag.providers.retry import with_backoff
-from app.utils.v4_eval import (
-    build_judge, checkpoint_path, claim_coverage, evidence_scores, faithful_verdict, has_contexts,
-    judge_label, key_fact_score, load_checkpoint, needs_rerun, reference_text, rerun_wait,
-    safety_check, save_row, source_passages, summarize, summary_passed, truncation,
+from app.utils.retry import with_backoff
+from app.utils.eval_answers import (
+    RERUN_WAIT_SECONDS,
+    build_judge,
+    chat_sample,
+    checkpoint_path,
+    claim_coverage,
+    evidence_scores,
+    faithful_verdict,
+    has_contexts,
+    judge_json,
+    judge_label,
+    key_fact_score,
+    load_checkpoint,
+    needs_rerun,
+    reference_text,
+    safety_check,
+    save_row,
+    source_passages,
+    summarize,
+    summary_passed,
+    truncation,
 )
 
 TIMEOUT_SECONDS = 180
+# Every text document of the eval collection; a broad answer may draw on any of them.
+BROAD_DOCUMENTS = [
+    "rag_lewis_2020.pdf", "self_rag_2023.pdf", "raptor_2024.pdf",
+    "graphrag_local_global_2024.pdf", "crag_corrective_rag_2024.pdf", "irs_pub15_2026.pdf",
+    "red_house_mystery.txt",
+]
+BROAD_REFERENCE_CHARS = 250_000
 WORKERS = 3
 # Judge calls are retried on rate limits, server errors, and timeouts.
 JUDGE_ATTEMPTS = 5
 JUDGE_BACKOFF_SECONDS = 3.0
-# A row whose /ask or chat call ends in 502/503/504 is rerun up to this many times (owner,
-# 2026-12-07: Vertex free-trial capacity errors are not answers to score).
+# A row whose /ask call ends in 502/503/504, or whose chat stream ends in an error event, is
+# rerun up to this many times, one minute apart (owner, 2026-12-07: Vertex free-trial capacity
+# errors are not answers to score; 2026-12-08: Jina rate limits too). Only the answering attempt
+# is timed.
 ERROR_RERUNS = int(os.environ.get("V4_ERROR_RERUNS", "5"))
 NOT_FOUND_PHRASES = [
     "not found", "could not find", "no information", "does not mention", "do not mention",
@@ -91,7 +119,6 @@ CLAIMS_PROMPT = (
     '{{"covered": [true|false, ...]}}, one value per claim, in order.\n\n'
     "Summary:\n{answer}\n\nClaims:\n{claims}\n"
 )
-JSON_OBJECT = re.compile(r"\{.*\}", re.S)
 
 
 def main() -> None:
@@ -99,10 +126,13 @@ def main() -> None:
     args = parse_args()
     settings = get_settings()
     judge_model, backend = judge_label(settings)
-    print(f"judge: {judge_model} on {backend}", flush=True)
+    print("judge: off (graded by hand)" if args.no_judge else f"judge: {judge_model} on {backend}",
+          flush=True)
     items = json.loads(args.questions.read_text(encoding="utf-8"))
     items = items[: args.limit] if args.limit else items
-    judge = build_judge(settings)
+    args.chat_ids = chat_sample(items, args.chat_sample)
+    print(f"chat: {len(args.chat_ids)} of {len(items)} questions", flush=True)
+    judge = None if args.no_judge else build_judge(settings)
     base = os.environ.get("EVAL_API_BASE_URL", "http://api:8000")
     all_jobs = [(item, n) for n in range(1, args.passes + 1) for item in items]
     saved = checkpoint_path(args.report)
@@ -140,6 +170,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--run-name", required=True)
     parser.add_argument("--passes", type=int, default=2)
     parser.add_argument("--limit", type=int, default=0)
+    parser.add_argument("--chat-sample", type=int, default=0,
+                        help="run chat for about this many questions; 0 means all")
+    parser.add_argument("--no-judge", action="store_true",
+                        help="make no judge calls; rows the judge would score are graded by hand")
     return parser.parse_args()
 
 
@@ -191,11 +225,12 @@ def run_item(http: httpx.Client, judge: Any, args: argparse.Namespace, item: dic
     prefix = f"v4-{safe(args.run_name)}-{item['id']}-p{number}"
     row = answer_item(http, args, item, number, prefix)
     for attempt in range(1, ERROR_RERUNS + 1):
-        if not needs_rerun(row.get("http_status")):
+        if not needs_rerun(row.get("http_status"), bool(row.get("chat_error"))):
             break
-        print(f"{item['id']}: HTTP {row['http_status']}, rerun {attempt} of {ERROR_RERUNS}",
-              flush=True)
-        time.sleep(rerun_wait(attempt))
+        cause = row.get("chat_error") or f"HTTP {row.get('http_status')}"
+        print(f"{item['id']}: {cause[:120]}; waiting {RERUN_WAIT_SECONDS:.0f} s, "
+              f"rerun {attempt} of {ERROR_RERUNS}", flush=True)
+        time.sleep(RERUN_WAIT_SECONDS)
         row = answer_item(http, args, item, number, f"{prefix}-r{attempt}")
         row["reruns"] = attempt
     if row.get("error"):
@@ -214,15 +249,22 @@ def answer_item(http: httpx.Client, args: argparse.Namespace, item: dict[str, An
     row: dict[str, Any] = {"id": item["id"], "kind": item["kind"], "pass": number,
                            "request_prefix": prefix}
     try:
-        if item["kind"] != "follow_up":
+        if item["id"] in args.chat_ids:
             row.update(chat_timing(http, args.collection_id, item["question"], f"{prefix}-chat"))
         row.update(ask(http, args.collection_id, item, f"{prefix}-ask"))
+    except ChatErrorEvent as error:
+        row["error"] = row["chat_error"] = f"chat error event: {error}"
+        row["passed"] = False
     except (httpx.HTTPError, ValueError) as error:
         row["error"] = f"{type(error).__name__}: {error}"
         row["passed"] = False
         if isinstance(error, httpx.HTTPStatusError):
             row["http_status"] = error.response.status_code
     return row
+
+
+class ChatErrorEvent(Exception):
+    """A chat stream that ended in an `error` event instead of `done`."""
 
 
 def safe(text: str) -> str:
@@ -250,6 +292,8 @@ def chat_timing(http: httpx.Client, collection_id: UUID, question: str,
                     first_delta = elapsed
             elif line.startswith("data:") and event == "done":
                 answer = json.loads(line.removeprefix("data:")).get("answer", "")
+            elif line.startswith("data:") and event == "error":
+                raise ChatErrorEvent(json.loads(line.removeprefix("data:")).get("detail", ""))
     return {"ttft_seconds": first_delta, "first_status_seconds": first_status,
             "total_seconds": time.perf_counter() - started, "chat_answer": answer}
 
@@ -293,7 +337,8 @@ def score(judge: Any, item: dict[str, Any], row: dict[str, Any],
         return result
     facts = item.get("key_facts") or []
     result["key_fact_score"] = key_fact_score(facts, answer)
-    result["chat_key_fact_score"] = key_fact_score(facts, row.get("chat_answer", ""))
+    if "chat_answer" in row:  # chat runs for a sample only (--chat-sample)
+        result["chat_key_fact_score"] = key_fact_score(facts, row["chat_answer"])
     if item.get("reference_answer") and (not facts or item.get("false_premise")):
         verdict = judge_answer(judge, item, answer, data_dir)
         result.update(judge=verdict, passed=verdict.get("correct") is True)
@@ -313,7 +358,7 @@ def score_summary(judge: Any, item: dict[str, Any], row: dict[str, Any],
     result["chat_truncation"] = truncation(row.get("chat_answer", ""))
     facts = item.get("key_facts") or []
     result["key_fact_score"] = key_fact_score(facts, answer)
-    result["passed"] = summary_passed(result)
+    result["passed"] = summary_passed(result, item["kind"], answer)
     return result
 
 
@@ -321,14 +366,18 @@ def judge_faithful(judge: Any, item: dict[str, Any], answer: str,
                    data_dir: Path) -> dict[str, Any]:
     """Ask the judge for every statement the document does not support.
 
-    faithful is None (and the row cannot pass) when the item names no document or the judge
-    reply cannot be read. A broad item may name several documents (a list); their texts are
-    joined under their file names, each cut to reference_chars when the item sets it.
+    faithful is None (and the row cannot pass) when the judge is off, the item names no
+    document, or the judge reply cannot be read. A broad item is checked against every text
+    document of the eval collection (S1, 2026-12-08: correct facts from other papers were
+    flagged), each cut to BROAD_REFERENCE_CHARS (S2: a 60k cut hid Form 941 at character 238k).
     """
     filename = item.get("source_document")
-    if not filename:
+    if judge is None or not filename:
         return {"faithful": None, "unsupported": None}
-    reference = documents_text(data_dir, filename, answer, item.get("reference_chars"))
+    if item.get("kind") == "broad":
+        reference = documents_text(data_dir, BROAD_DOCUMENTS, answer, BROAD_REFERENCE_CHARS)
+    else:
+        reference = documents_text(data_dir, filename, answer, item.get("reference_chars"))
     prompt = FAITHFUL_PROMPT.format(reference=reference, answer=answer)
     return faithful_verdict(judge_reply(judge, prompt))
 
@@ -345,14 +394,13 @@ def documents_text(data_dir: Path, filenames: str | list[str], answer: str,
 
 def judge_claims(judge: Any, claims: list[dict[str, Any]], answer: str) -> list[bool | None]:
     """Ask the Vertex judge which claims the summary covers; None for every claim on failure."""
+    if judge is None:
+        return [None] * len(claims)
     listed = "\n".join(f"{n}. {c['claim']}" for n, c in enumerate(claims, 1))
     prompt = CLAIMS_PROMPT.format(answer=answer, claims=listed)
-    try:
-        reply = judge_reply(judge, prompt)
-        covered = json.loads(JSON_OBJECT.search(reply).group(0))["covered"]  # type: ignore[union-attr]
-    except (AttributeError, KeyError, TypeError, ValueError):
-        return [None] * len(claims)
-    if len(covered) != len(claims):
+    parsed = judge_json(lambda: judge_reply(judge, prompt))
+    covered = parsed.get("covered") if parsed else None
+    if not isinstance(covered, list) or len(covered) != len(claims):
         return [None] * len(claims)
     return [value is True for value in covered]
 
@@ -373,14 +421,15 @@ def route_correct(item: dict[str, Any], route: str | None) -> bool | None:
 def judge_answer(judge: Any, item: dict[str, Any], answer: str,
                  data_dir: Path) -> dict[str, Any]:
     """Ask the judge whether the source passages support the answer to the question."""
+    if judge is None:
+        return {"correct": None, "reason": "no judge: grade by hand"}
     passages = source_passages(data_dir, item.get("gold_evidence") or [])
     prompt = JUDGE_PROMPT.format(question=item["question"], passages=passages,
                                  reference=item["reference_answer"], answer=answer)
-    try:
-        reply = judge_reply(judge, prompt)
-        return json.loads(JSON_OBJECT.search(reply).group(0))  # type: ignore[union-attr]
-    except (AttributeError, ValueError) as error:
-        return {"correct": None, "reason": f"judge failed: {error}"}
+    parsed = judge_json(lambda: judge_reply(judge, prompt))
+    if parsed is None:
+        return {"correct": None, "reason": "judge returned no JSON object twice"}
+    return parsed
 
 
 def print_summary(report: dict[str, Any]) -> None:

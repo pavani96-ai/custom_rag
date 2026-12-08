@@ -108,3 +108,22 @@ def test_request_span_adds_trace_id_to_request_log(capsys) -> None:  # type: ign
     record = find_json_log(capsys.readouterr().out, "request_completed")
     assert len(record["trace_id"]) == 32
     assert len(record["span_id"]) == 16
+
+
+def test_request_that_raises_is_logged_as_500(capsys) -> None:  # type: ignore[no-untyped-def]
+    """An unhandled error still writes one request log line, with status 500."""
+
+    def boom() -> None:
+        """Fail the way a bug in a route would."""
+        raise RuntimeError("boom")
+
+    configure_logging("INFO")
+    app.add_api_route("/test-boom", boom)
+    try:
+        response = TestClient(app, raise_server_exceptions=False).get("/test-boom")
+    finally:
+        app.router.routes.pop()
+    assert response.status_code == 500
+    record = find_json_log(capsys.readouterr().out, "request_completed")
+    assert record["status_code"] == 500
+    assert record["path"] == "/test-boom"

@@ -65,11 +65,16 @@ def workspace_role(db: Db, workspace_id: UUID, user_id: UUID) -> str | None:
 def ready_documents(db: Db, collection_id: UUID) -> list[DocumentSummary]:
     """Return the ready documents ordered by filename, so the router's numbers are stable."""
     rows = db.query(
-        "SELECT id, filename FROM documents WHERE collection_id = %s AND status = 'ready' "
+        "SELECT id, filename, title FROM documents WHERE collection_id = %s AND status = 'ready' "
         "ORDER BY filename, id",
         (collection_id,),
     )
-    return [DocumentSummary(document_id=str(row["id"]), filename=row["filename"]) for row in rows]
+    return [
+        DocumentSummary(
+            document_id=str(row["id"]), filename=row["filename"], title=row["title"] or "",
+        )
+        for row in rows
+    ]
 
 
 def list_documents(db: Db, collection_id: UUID) -> list[DocumentOut]:

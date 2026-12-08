@@ -4,7 +4,7 @@ from types import SimpleNamespace
 from typing import Any
 
 from app.db.database import Db
-from app.rag.structured.table_schema import table_cards
+from app.rag.structured.table_query import table_cards
 
 COLUMNS = [
     {"name": "ticker", "label": "ticker", "type": "text", "values": []},

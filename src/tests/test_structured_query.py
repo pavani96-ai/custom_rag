@@ -19,9 +19,9 @@ import pytest
 from app.config.settings import Settings
 from app.db.database import Db
 from app.db.dataset_access import collection_role
-from app.observability.llm_usage import current_stage
-from app.rag.structured import query, sql_query, table_schema
-from app.rag.structured.table_schema import TableRef, TableSet
+from app.observability.metrics import current_stage
+from app.rag.structured import table_query
+from app.rag.structured.table_query import TableRef, TableSet
 
 COLLECTION = UUID("12345678-1234-5678-1234-567812345678")
 
@@ -174,7 +174,7 @@ def ask(
     """Run ask_dataset_sql with scripted SQL and results; return the answer and the fakes."""
     llm = ScriptedLLM(replies)
     conn = FakeConnection(results, samples={"d_sales": [(1, Decimal("10.50"), "pen")]})
-    result = sql_query.ask_dataset_sql(
+    result = table_query.ask_dataset_sql(
         **{"settings": Settings(), "llm": llm, "db": Db(conn), "collection_id": COLLECTION,
            "tables": tables, "question": "Q?", **kwargs}
     )
@@ -263,7 +263,7 @@ def test_record_parameter_is_offered_and_bound_by_field() -> None:
 
 def test_bind_params_turns_several_records_into_field_lists() -> None:
     """Several rows from an earlier step become one list per field."""
-    bound = sql_query.bind_params({"rows": [{"sku": "A"}, {"sku": "B", "qty": 2}], "n": 3})
+    bound = table_query.bind_params({"rows": [{"sku": "A"}, {"sku": "B", "qty": 2}], "n": 3})
     assert bound == {"rows_sku": ["A", "B"], "rows_qty": [None, 2], "n": 3}
 
 
@@ -331,7 +331,7 @@ def test_retries_stop_at_the_limit() -> None:
 def test_failures_are_logged_with_the_sql(monkeypatch: pytest.MonkeyPatch) -> None:
     """Each failed attempt is logged with the question, the SQL, and the error."""
     logged = Mock()
-    monkeypatch.setattr(sql_query, "logger", logged)
+    monkeypatch.setattr(table_query, "logger", logged)
     ask(
         sales_tables(), ["SELECT nope FROM t"], [psycopg.errors.UndefinedColumn("no")],
         settings=Settings(table_query_retries=0),
@@ -365,12 +365,12 @@ def test_query_with_no_rows_returns_none() -> None:
 )
 def test_values_keep_their_digits_without_exponents(value: Any, text: str) -> None:
     """Answers show up to 4 decimals, never switch to scientific notation, and drop zeros."""
-    assert sql_query.format_value(value) == text
+    assert table_query.format_value(value) == text
 
 
 def test_table_answer_puts_the_value_under_the_lead() -> None:
     """The template trims the value and puts it under the fixed lead line."""
-    assert query.table_answer(" 42\n") == "Computed from the table:\n\n42"
+    assert table_query.table_answer(" 42\n") == "Computed from the table:\n\n42"
 
 
 DATASET_KEYS = ("id", "row_count", "columns")
@@ -401,7 +401,7 @@ def test_table_set_adds_child_tables_and_hides_their_text_column() -> None:
     """A dataset's child tables are named for SQL and its nested text column is hidden."""
     children = [("items", "d_child", [column("sku", "text")], "dict_list")]
     conn = MetadataDb((uuid4(), 4, [column("items", "text")]), children)
-    found = table_schema.table_set(conn, COLLECTION, [("orders", "d_main")])  # type: ignore
+    found = table_query.table_set(conn, COLLECTION, [("orders", "d_main")])  # type: ignore
     assert found is not None and found.row_count == 4
     assert found.names() == {"orders": "d_main", "orders_items": "d_child"}
     assert found.tables[0].shown_columns() == []
@@ -411,7 +411,7 @@ def test_table_set_adds_child_tables_and_hides_their_text_column() -> None:
 def test_table_set_is_none_for_a_table_outside_the_collection() -> None:
     """A table that is not registered in the collection is never described or read."""
     conn = MetadataDb(None, [])
-    assert table_schema.table_set(conn, COLLECTION, [("t", "d_x")]) is None  # type: ignore
+    assert table_query.table_set(conn, COLLECTION, [("t", "d_x")]) is None  # type: ignore
 
 
 def test_nested_notes_come_from_child_table_metadata() -> None:
@@ -421,7 +421,7 @@ def test_nested_notes_come_from_child_table_metadata() -> None:
         ("customer", [column("city", "text")], "dict"),
         ("tags", [column("value", "text")], "value_list"),
     ]
-    notes = table_schema.nested_column_notes(MetadataDb(None, rows), "d_x")  # type: ignore
+    notes = table_query.nested_column_notes(MetadataDb(None, rows), "d_x")  # type: ignore
     assert notes == {
         "items": "list of records with fields sku, qty", "customer": "record with fields city",
         "tags": "list of values",
@@ -431,7 +431,7 @@ def test_nested_notes_come_from_child_table_metadata() -> None:
 def test_answer_from_dataset_returns_none_for_table_outside_collection() -> None:
     """A table that is not registered in the collection never reaches the model."""
     llm = ScriptedLLM([])
-    result = query.answer_from_dataset(
+    result = table_query.answer_from_dataset(
         settings=Settings(readonly_database_url="postgresql://unused"),
         llm=llm,
         app_db=MetadataDb(None, []),  # type: ignore[arg-type]
@@ -452,10 +452,10 @@ def test_answer_from_dataset_passes_settings(monkeypatch: pytest.MonkeyPatch) ->
     def fake_readonly(settings: Settings) -> Iterator[str]:
         yield "readonly"
 
-    monkeypatch.setattr(query, "readonly_db", fake_readonly)
-    monkeypatch.setattr(query, "table_set", lambda db, cid, tables: sales_tables())
-    monkeypatch.setattr(query, "ask_dataset_sql", lambda **kwargs: captured.update(kwargs))
-    query.answer_from_dataset(
+    monkeypatch.setattr(table_query, "readonly_db", fake_readonly)
+    monkeypatch.setattr(table_query, "table_set", lambda db, cid, tables: sales_tables())
+    monkeypatch.setattr(table_query, "ask_dataset_sql", lambda **kwargs: captured.update(kwargs))
+    table_query.answer_from_dataset(
         settings=settings, llm=None, app_db=Mock(), collection_id=COLLECTION,
         table_name="d_sales", question="Total?", params={"item": "ink"},
     )
@@ -468,8 +468,8 @@ def test_answer_from_dataset_passes_settings(monkeypatch: pytest.MonkeyPatch) ->
 def test_answer_from_datasets_needs_every_table(monkeypatch: pytest.MonkeyPatch) -> None:
     """A join over a table missing from the collection returns None without a model call."""
     called = Mock()
-    monkeypatch.setattr(query, "ask_dataset_sql", called)
-    result = query.answer_from_datasets(
+    monkeypatch.setattr(table_query, "ask_dataset_sql", called)
+    result = table_query.answer_from_datasets(
         settings=Settings(),
         llm=Mock(),
         app_db=MetadataDb(None, []),  # type: ignore[arg-type]
@@ -492,11 +492,11 @@ def test_readonly_db_sets_read_only_and_timeout(monkeypatch: pytest.MonkeyPatch)
         captured.update(kwargs)
         yield "db"
 
-    monkeypatch.setattr(query, "connect_db", fake_connect)
+    monkeypatch.setattr(table_query, "connect_db", fake_connect)
     settings = Settings(
         readonly_database_url="postgresql://reader@db/rag", table_sql_timeout_ms=7000
     )
-    with query.readonly_db(settings) as db:
+    with table_query.readonly_db(settings) as db:
         assert db == "db"
     assert captured["url"] == "postgresql://reader@db/rag"
     assert "default_transaction_read_only=on" in captured["options"]
@@ -505,7 +505,7 @@ def test_readonly_db_sets_read_only_and_timeout(monkeypatch: pytest.MonkeyPatch)
 
 def test_prompt_asks_for_exact_values_over_patterns() -> None:
     """The SQL rules warn that a LIKE pattern can match more than the intended value."""
-    assert "'%manager%' also matches 'Assistant Manager'" in sql_query.SQL_PROMPT
+    assert "'%manager%' also matches 'Assistant Manager'" in table_query.SQL_PROMPT
 
 
 def test_each_sql_call_is_labeled_table_sql(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -527,4 +527,13 @@ def test_each_sql_call_is_labeled_table_sql(monkeypatch: pytest.MonkeyPatch) -> 
 
 def test_prompt_says_table_descriptions_are_not_filters() -> None:
     """Words like 'retail orders' describe the table and must not become a WHERE filter."""
-    assert "'retail orders'" in sql_query.SQL_PROMPT
+    assert "'retail orders'" in table_query.SQL_PROMPT
+
+
+def test_failed_sql_attempts_are_named_by_reason() -> None:
+    """The failure counter tells guard refusals, timeouts, and other SQL errors apart."""
+    from app.exception_handling.exceptions import UnsafeQueryError
+
+    assert table_query.failure_reason(UnsafeQueryError("no")) == "guard"
+    assert table_query.failure_reason(psycopg.errors.QueryCanceled()) == "timeout"
+    assert table_query.failure_reason(psycopg.errors.UndefinedColumn()) == "sql_error"

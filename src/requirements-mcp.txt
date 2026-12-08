@@ -3,3 +3,5 @@
 mcp==1.27.2
 httpx==0.28.1
 pydantic-settings==2.14.0
+# app/schema/models.py imports TypeSafe's response types (the router's typed answers).
+typesafe-sdk==0.7.6

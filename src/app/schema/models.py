@@ -79,6 +79,11 @@ class SearchIn(BaseModel):
     # Set by the router for a question that needs several linked facts: the graph branch then
     # reads more chunks with its multihop weight. Plain callers leave it off.
     multihop: bool = False
+    # Set by the router for a question across several documents: each ready text document is
+    # searched on its own and keeps a few passages (spread search, 2026-12-08).
+    spread: bool = False
+    # Search only this ready document (the router sets it when the question names a document).
+    document_id: UUID | None = None
 
 
 class HistoryMessage(BaseModel):
@@ -113,6 +118,8 @@ class Passage(BaseModel):
     filename: str
     page: int
     text: str
+    # The document's title from ingest ("" for chunks indexed before titles). Not returned.
+    document_title: str = Field("", exclude=True)
     score: float = Field(description="Relative fusion score (60% vector, 40% BM25).")
     # Set at ingest when the chunk holds instructions aimed at an AI assistant. Not returned.
     injection_risk: bool = Field(False, exclude=True)
@@ -151,7 +158,7 @@ class Answer(BaseModel):
     answer: str
     sources: list[CitedPassage]
     retrieved_contexts: list[CitedPassage] | None = None
-    route: Literal["hybrid", "sql", "summary", "multistep", "broad"] | None = None
+    route: Literal["hybrid", "sql", "summary", "multistep", "off_topic"] | None = None
     standalone_question: str | None = None
     executed_sql: list[ExecutedQuery] | None = None
 
@@ -220,7 +227,7 @@ class ConversationDetail(BaseModel):
     messages: list[MessageOut]
 
 
-RouteKind = Literal["hybrid", "sql", "summary", "multistep", "broad"]
+RouteKind = Literal["hybrid", "sql", "summary", "multistep", "off_topic"]
 
 
 class DatasetSummary(BaseModel):
@@ -237,6 +244,8 @@ class DocumentSummary(BaseModel):
 
     document_id: str
     filename: str
+    # The document's own title (TitleExtractor at ingest); "" before it is read.
+    title: str = ""
 
 
 class StepInput(BaseModel):
@@ -282,6 +291,12 @@ class SummaryFocus(BaseModel):
     generic: bool
 
 
+class QuestionParts(BaseModel):
+    """The short search questions a multi-part question splits into, one per fact it asks for."""
+
+    parts: list[str]
+
+
 class QueryPlan(BaseModel):
     """The sub-questions that together answer one user question."""
 
@@ -297,7 +312,9 @@ class RouteAnswers(SystemOneResponse):
 
     query_type: ChoiceAnswer
     dataset: ChoiceAnswer | None = None
+    join_dataset: ChoiceAnswer | None = None
     document: ChoiceAnswer | None = None
+    multihop: ChoiceAnswer | None = None
 
 
 class RouteDecision(BaseModel):
@@ -308,15 +325,18 @@ class RouteDecision(BaseModel):
     summary: summarizes one document; document_number is 1-based in the router's list.
     multistep: several parts, or one part needs another's answer, from tables, documents, or
     both. Answered by plan-and-execute.
-    broad: a broad or thematic question over the collection, answered from collection-wide
-    graph community reports (offered only when GRAPH_BROAD_ROUTE is on).
+    off_topic: about nothing in the collection; refused with no search (2026-12-08).
     """
 
     route: RouteKind
     dataset_number: int | None = None
+    # sql only: a second table the one query joins with the first (1-based, like dataset_number).
+    join_dataset_number: int | None = None
     document_number: int | None = None
     confidence: float = Field(default=0.0, ge=0.0, le=1.0)
     reason: str = Field(default="", max_length=300)
     # True when the answer needs facts linked across the text. Document search then reads more
     # graph chunks (not a route: the question still uses hybrid search).
     multihop: bool = False
+    # True for a question across several documents: hybrid search keeps passages from each one.
+    spread: bool = False

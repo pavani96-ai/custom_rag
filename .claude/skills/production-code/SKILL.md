@@ -9,9 +9,11 @@ Follow `.claude/rules/code style.md`, `security.md`, and `testing.md`. Then appl
    - HTTP handlers: `src/app/api/routes.py` only.
    - Pydantic request, response, and provider models: `src/app/schema/models.py` only.
    - Settings: `src/app/config/settings.py`. Read config only through it.
-   - Ingest, chunking, and Jina clients: `src/app/rag/` (`embedder.py`, `llm.py`).
+   - Ingest and chunking: `src/app/rag/ingestion/` and `src/app/rag/services/ingest_pipeline.py`. Jina and LLM clients: `src/app/rag/providers/` (`embedder.py`, `llm.py`).
+   - Route pipelines: `src/app/rag/services/` (one per route). Routing only: `src/app/rag/routing/`. Tables: `src/app/rag/structured/`.
+   - Prompt text and user-facing error messages: `src/app/rag/prompts/prompts.py`. Shared regexes and fixed match values: `src/app/rag/prompts/patterns.py`.
    - Database access: `src/app/db/`. SQL is parameterized and read-only where possible.
-   - Chunk index: `src/app/rag/vectorstore.py`. Original-file storage: `src/app/rag/document_storage.py`. Exceptions: `src/app/exception_handling/`. Logging: `src/app/observability/`.
+   - Chunk index: `src/app/rag/storage/vectorstore.py`. Original-file storage: `src/app/rag/storage/document_storage.py`. Exceptions: `src/app/exception_handling/`. Logging, metrics, tracing: `src/app/observability/` (log context through `start_log_context`, never structlog directly).
    - Web UI: `apps/web/app/` for pages, `apps/web/lib/` for shared logic.
    If no folder fits, say so and propose one before creating it.
 

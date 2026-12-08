@@ -3,12 +3,9 @@
 import threading
 
 from llama_index.graph_stores.neo4j import Neo4jPropertyGraphStore
-from llama_index.graph_stores.neo4j.neo4j_property_graph import BASE_ENTITY_LABEL, BASE_NODE_LABEL
+from llama_index.graph_stores.neo4j.neo4j_property_graph import BASE_ENTITY_LABEL
 
 from app.config.settings import Settings
-
-ENTITY_LABEL = BASE_ENTITY_LABEL
-NODE_LABEL = BASE_NODE_LABEL
 
 _lock = threading.Lock()
 _stores: dict[tuple[str, str], Neo4jPropertyGraphStore] = {}
@@ -37,11 +34,7 @@ def delete_document_graph(store: Neo4jPropertyGraphStore, document_id: str) -> N
         param_map={"document_id": document_id},
     )
     store.structured_query(
-        "MATCH (c:Community {document_id: $document_id}) DETACH DELETE c",
-        param_map={"document_id": document_id},
-    )
-    store.structured_query(
-        f"MATCH (e:`{ENTITY_LABEL}`) WHERE NOT (e)<-[:MENTIONS]-(:Chunk) DETACH DELETE e"
+        f"MATCH (e:`{BASE_ENTITY_LABEL}`) WHERE NOT (e)<-[:MENTIONS]-(:Chunk) DETACH DELETE e"
     )
 
 

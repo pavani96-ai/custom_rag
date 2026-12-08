@@ -62,3 +62,16 @@ def configure_logging(level: str, gcp_project: str = "") -> None:
 def get_logger(name: str) -> Any:
     """Return a structured logger for the named module."""
     return structlog.stdlib.get_logger(name)
+
+
+def start_log_context(**fields: Any) -> None:
+    """Start a fresh log context (one request or job): drop old fields and bind these to every
+    log line that follows."""
+    structlog.contextvars.clear_contextvars()
+    structlog.contextvars.bind_contextvars(**fields)
+
+
+def log_context_value(name: str) -> str:
+    """Return one field of the current log context as text, or '' when it is not set."""
+    value = structlog.contextvars.get_contextvars().get(name)
+    return "" if value is None else str(value)

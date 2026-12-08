@@ -2,7 +2,6 @@
 
 from typing import Any
 
-import structlog
 from billiard.process import current_process
 from celery import Celery
 from celery.signals import (
@@ -14,15 +13,14 @@ from celery.signals import (
 )
 
 from app.config.settings import get_settings
-from app.observability import configure_logging, get_logger
-from app.observability.langfuse_tracing import (
+from app.observability import configure_logging, get_logger, start_log_context
+from app.observability.metrics import install_usage_logging, setup_metrics
+from app.observability.tracing import (
     configure_langfuse,
+    configure_tracing,
     flush_langfuse,
     shutdown_langfuse,
 )
-from app.observability.llm_usage import install_usage_logging
-from app.observability.metrics import setup_metrics
-from app.observability.tracing import configure_tracing
 
 logger = get_logger(__name__)
 
@@ -84,5 +82,4 @@ def _pool_index() -> int:
 @task_prerun.connect
 def bind_job_context(task_id: str | None = None, task: Any = None, **_kwargs: Any) -> None:
     """Attach the job ID and task name to every log line from this task."""
-    structlog.contextvars.clear_contextvars()
-    structlog.contextvars.bind_contextvars(job_id=task_id, task_name=getattr(task, "name", None))
+    start_log_context(job_id=task_id, task_name=getattr(task, "name", None))

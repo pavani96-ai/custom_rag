@@ -13,7 +13,7 @@ import json
 
 from app.config.settings import Settings
 from app.observability import get_logger
-from app.observability.llm_usage import llm_stage
+from app.observability.metrics import llm_stage
 from app.observability.tracing import timed_stage
 from app.rag.prompts.prompts import REWRITE_PROMPT
 from app.rag.providers.llm import build_llm, make_messages

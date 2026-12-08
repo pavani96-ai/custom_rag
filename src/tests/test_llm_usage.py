@@ -19,7 +19,7 @@ from llama_index.core.instrumentation.events.llm import (
 from typesafe_sdk import ChoiceAnswer, Usage
 
 from app.config.settings import Settings
-from app.observability import llm_usage
+from app.observability import metrics
 from app.rag.routing import classifier
 from app.schema.models import RouteAnswers
 
@@ -37,15 +37,15 @@ PRICES = Settings(
 def capture(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
     """Record every llm_usage log line and every metric call; return the log lines."""
     lines: list[dict[str, Any]] = []
-    monkeypatch.setattr(llm_usage, "get_settings", lambda: PRICES)
+    monkeypatch.setattr(metrics, "get_settings", lambda: PRICES)
     monkeypatch.setattr(
-        llm_usage.logger, "info", lambda event, **fields: lines.append({"event": event, **fields})
+        metrics.logger, "info", lambda event, **fields: lines.append({"event": event, **fields})
     )
-    monkeypatch.setattr(llm_usage, "record_llm_usage", lambda *args: None)
+    monkeypatch.setattr(metrics, "record_llm_usage", lambda *args: None)
     return lines
 
 
-def chat_call(handler: llm_usage.UsageEventHandler, span: str, model: str, raw: Any) -> None:
+def chat_call(handler: metrics.UsageEventHandler, span: str, model: str, raw: Any) -> None:
     """Send the start and end events of one chat call."""
     message = ChatMessage(role=MessageRole.USER, content="q")
     handler.handle(
@@ -60,8 +60,8 @@ def chat_call(handler: llm_usage.UsageEventHandler, span: str, model: str, raw: 
 def test_chat_call_logs_tokens_stage_and_cost(monkeypatch: pytest.MonkeyPatch) -> None:
     """One chat call gives one line: its stage, model, tokens (thinking as output), and cost."""
     lines = capture(monkeypatch)
-    with llm_usage.llm_stage("planner"):
-        chat_call(llm_usage.UsageEventHandler(), "s1", "models/gemini-small", USAGE)
+    with metrics.llm_stage("planner"):
+        chat_call(metrics.UsageEventHandler(), "s1", "models/gemini-small", USAGE)
     assert len(lines) == 1
     line = lines[0]
     assert (line["event"], line["stage"], line["model"]) == ("llm_usage", "planner", "gemini-small")
@@ -73,8 +73,8 @@ def test_chat_call_logs_tokens_stage_and_cost(monkeypatch: pytest.MonkeyPatch) -
 def test_completion_call_is_logged_once(monkeypatch: pytest.MonkeyPatch) -> None:
     """A completion call is paired by span and logged once, under the stage it started in."""
     lines = capture(monkeypatch)
-    handler = llm_usage.UsageEventHandler()
-    with llm_usage.llm_stage("table_sql"):
+    handler = metrics.UsageEventHandler()
+    with metrics.llm_stage("table_sql"):
         handler.handle(
             LLMCompletionStartEvent(
                 span_id="s2", prompt="p", additional_kwargs={}, model_dict={"model": "gemini-main"}
@@ -92,23 +92,23 @@ def test_completion_call_is_logged_once(monkeypatch: pytest.MonkeyPatch) -> None
 def test_missing_usage_logs_the_call_without_tokens(monkeypatch: pytest.MonkeyPatch) -> None:
     """A response that reports no usage is still logged, with empty tokens and cost."""
     lines = capture(monkeypatch)
-    chat_call(llm_usage.UsageEventHandler(), "s3", "gemini-main", None)
+    chat_call(metrics.UsageEventHandler(), "s3", "gemini-main", None)
     assert lines[0]["stage"] == "other"
     assert (lines[0]["input_tokens"], lines[0]["cost_usd"]) == (None, None)
 
 
 def test_unpriced_model_costs_nothing() -> None:
     """A model with no price set costs 0; GEMINI_MODEL falls back to the GEMINI_* pair."""
-    assert llm_usage.model_prices(PRICES, "other-model") == (0.0, 0.0)
-    assert llm_usage.model_prices(PRICES, "gemini-main") == (1.0, 2.0)
-    assert llm_usage.model_prices(PRICES, "models/gemini-small") == (1.5, 9.0)
+    assert metrics.model_prices(PRICES, "other-model") == (0.0, 0.0)
+    assert metrics.model_prices(PRICES, "gemini-main") == (1.0, 2.0)
+    assert metrics.model_prices(PRICES, "models/gemini-small") == (1.5, 9.0)
 
 
 def test_stage_is_reset_after_the_block() -> None:
     """Calls after a labeled block are not labeled with it."""
-    with llm_usage.llm_stage("rewrite"):
-        assert llm_usage.current_stage() == "rewrite"
-    assert llm_usage.current_stage() == "other"
+    with metrics.llm_stage("rewrite"):
+        assert metrics.current_stage() == "rewrite"
+    assert metrics.current_stage() == "other"
 
 
 def test_router_call_logs_its_usage(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -120,20 +120,21 @@ def test_router_call_logs_its_usage(monkeypatch: pytest.MonkeyPatch) -> None:
         query_type=ChoiceAnswer(choice="hybrid", confidence=0.9, probabilities={"hybrid": 0.9}),
     )
     client = SimpleNamespace(system_one=lambda **kwargs: response)
-    classifier.classify_question(client, "jev-latest", "Q?", [], [SimpleNamespace(filename="a")])
+    documents = [SimpleNamespace(filename="a", title="")]
+    classifier.classify_question(client, "jev-latest", "Q?", [], documents)
     assert calls[0][:4] == ("route", "jev-latest", 300, 12)
 
 
 def test_install_adds_one_handler(monkeypatch: pytest.MonkeyPatch) -> None:
     """Installing twice adds the handler to the root dispatcher once."""
     added: list[Any] = []
-    monkeypatch.setattr(llm_usage, "_installed", False)
+    monkeypatch.setattr(metrics, "_installed", False)
     monkeypatch.setattr(
-        llm_usage, "get_dispatcher",
+        metrics, "get_dispatcher",
         lambda: SimpleNamespace(add_event_handler=lambda handler: added.append(handler)),
     )
-    llm_usage.install_usage_logging()
-    llm_usage.install_usage_logging()
+    metrics.install_usage_logging()
+    metrics.install_usage_logging()
     assert len(added) == 1
 
 
@@ -146,12 +147,12 @@ def test_stream_text_labels_the_call_and_skips_empty_pieces() -> None:
 
         def stream_complete(self, prompt: str) -> Any:
             """Return three pieces, one of them empty."""
-            seen.append(llm_usage.current_stage())
+            seen.append(metrics.current_stage())
             return iter([SimpleNamespace(delta="a"), SimpleNamespace(delta=""),
                          SimpleNamespace(delta="b")])
 
     llm: Any = FakeLlm()
-    pieces = list(llm_usage.stream_text(llm, "prompt", "plan_synthesis"))
+    pieces = list(metrics.stream_text(llm, "prompt", "plan_synthesis"))
     assert pieces == ["a", "b"]
     assert seen == ["plan_synthesis"]
-    assert llm_usage.current_stage() == llm_usage.DEFAULT_STAGE
+    assert metrics.current_stage() == metrics.DEFAULT_STAGE

@@ -2,8 +2,9 @@
 
 import httpx
 import pytest
+import requests
 
-from app.rag.providers import retry
+from app.utils import retry
 
 
 class ProviderError(Exception):
@@ -55,3 +56,28 @@ def test_gives_up_after_the_last_attempt() -> None:
     with pytest.raises(ProviderError):
         retry.with_backoff(call, 4, 1.0, sleep=lambda _: None)
     assert len(calls) == 4
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        RuntimeError("Rate limit exceeded: 100000 tokens per minute"),
+        requests.ConnectionError("reset"),
+        requests.Timeout("slow"),
+    ],
+)
+def test_jina_rate_limits_and_requests_network_errors_are_retried(error: Exception) -> None:
+    """Jina's reranker raises a RuntimeError with "rate limit" on 429; requests raises its own."""
+    calls, call = flaky([error])
+    seen: list[Exception] = []
+    result = retry.with_backoff(call, 3, 1.0, sleep=lambda _: None, on_retry=seen.append)
+    assert result == "ok"
+    assert len(calls) == 2 and seen == [error]
+
+
+def test_other_runtime_errors_are_not_retried() -> None:
+    """A RuntimeError that is not a rate limit (a bad request detail) is raised at once."""
+    calls, call = flaky([RuntimeError("Invalid model")])
+    with pytest.raises(RuntimeError):
+        retry.with_backoff(call, 3, 1.0, sleep=lambda _: None)
+    assert len(calls) == 1

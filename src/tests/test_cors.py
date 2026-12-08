@@ -33,3 +33,18 @@ def test_preflight_rejects_unknown_origin(origin: str) -> None:
         headers={"origin": origin, "access-control-request-method": "GET"},
     )
     assert "access-control-allow-origin" not in response.headers
+
+
+def test_preflight_allows_delete_from_web_origin() -> None:
+    """The web UI deletes conversations with DELETE, so its preflight must be allowed."""
+    client = TestClient(app)
+    response = client.options(
+        "/collections/00000000-0000-4000-8000-000000000003/conversations/"
+        "00000000-0000-4000-8000-000000000004",
+        headers={
+            "origin": "http://127.0.0.1:3000",
+            "access-control-request-method": "DELETE",
+        },
+    )
+    assert response.status_code == 200
+    assert "DELETE" in response.headers.get("access-control-allow-methods", "")

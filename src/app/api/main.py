@@ -1,4 +1,4 @@
-"""FastAPI application entry point."""
+"""FastAPI application entry point: logging, tracing, CORS, and the request middleware."""
 
 import re
 import time
@@ -6,19 +6,30 @@ import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 
-import structlog
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
+from opentelemetry.trace import Span
 
 from app.api.routes import router
 from app.config.settings import get_settings
-from app.observability import configure_logging, get_logger
-from app.observability.gauges import register_api_gauges
-from app.observability.langfuse_tracing import configure_langfuse, shutdown_langfuse
-from app.observability.llm_usage import install_usage_logging
-from app.observability.metrics import record_request, setup_metrics
-from app.observability.tracing import configure_tracing, get_tracer
+from app.observability import configure_logging, get_logger, start_log_context
+from app.observability.metrics import (
+    install_usage_logging,
+    record_request,
+    register_api_gauges,
+    setup_metrics,
+)
+from app.observability.tracing import (
+    configure_langfuse,
+    configure_tracing,
+    get_tracer,
+    shutdown_langfuse,
+)
+
+# Methods and headers the web UI (another origin) sends to the API.
+CORS_METHODS = ["GET", "POST", "DELETE"]
+CORS_HEADERS = ["content-type", "x-request-id", "authorization"]
 
 settings = get_settings()
 configure_logging(settings.log_level, settings.google_cloud_project)
@@ -47,10 +58,33 @@ def parse_origins(raw: str) -> list[str]:
 app = FastAPI(title="Document workspace API", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware, allow_origins=parse_origins(settings.web_origins),
-    allow_methods=["GET", "POST"], allow_headers=["content-type", "x-request-id"],
-    expose_headers=["x-request-id"],
+    allow_methods=CORS_METHODS, allow_headers=CORS_HEADERS, expose_headers=["x-request-id"],
 )
 app.include_router(router)
+
+
+@app.middleware("http")
+async def add_request_context(
+    request: Request, call_next: Callable[[Request], Awaitable[Response]]
+) -> Response:
+    """Bind a request ID to every log line, trace the request, and log and count it once.
+
+    A request that raises is still logged and counted, as a 500, before the error goes on.
+    """
+    request_id = resolve_request_id(request.headers.get("x-request-id"))
+    start_log_context(request_id=request_id)
+    started = time.perf_counter()
+    status_code = 500
+    with tracer.start_as_current_span(f"HTTP {request.method}") as span:
+        _start_span(span, request, request_id)
+        try:
+            response = await call_next(request)
+            status_code = response.status_code
+        finally:
+            span.set_attribute("http.response.status_code", status_code)
+            _finish_request(request, status_code, started)
+    response.headers["x-request-id"] = request_id
+    return response
 
 
 def resolve_request_id(header_value: str | None) -> str:
@@ -68,39 +102,24 @@ def _is_safe_request_id(value: str) -> bool:
     )
 
 
-@app.middleware("http")
-async def add_request_context(
-    request: Request, call_next: Callable[[Request], Awaitable[Response]]
-) -> Response:
-    """Bind a request ID to every log line and log one line per request."""
-    request_id = resolve_request_id(request.headers.get("x-request-id"))
-    structlog.contextvars.clear_contextvars()
-    structlog.contextvars.bind_contextvars(request_id=request_id)
-    started = time.perf_counter()
-    with tracer.start_as_current_span(f"HTTP {request.method}") as span:
-        span.set_attribute("http.request.method", request.method)
-        span.set_attribute("url.path", request.url.path)
-        span.set_attribute("request.id", request_id)
-        response: Response = await call_next(request)
-        span.set_attribute("http.response.status_code", response.status_code)
-        response.headers["x-request-id"] = request_id
-        logger.info(
-            "request_completed", method=request.method, path=request.url.path,
-            status_code=response.status_code,
-            duration_ms=round((time.perf_counter() - started) * 1000, 2),
-        )
+def _start_span(span: Span, request: Request, request_id: str) -> None:
+    """Put the method, path, and request ID on the request span."""
+    span.set_attribute("http.request.method", request.method)
+    span.set_attribute("url.path", request.url.path)
+    span.set_attribute("request.id", request_id)
+
+
+def _finish_request(request: Request, status_code: int, started: float) -> None:
+    """Log one line for the request and record its metric, with one measured duration."""
     duration_ms = round((time.perf_counter() - started) * 1000, 2)
-    record_request(request.method, route_template(request), response.status_code, duration_ms)
-    return response
+    logger.info(
+        "request_completed", method=request.method, path=request.url.path,
+        status_code=status_code, duration_ms=duration_ms,
+    )
+    record_request(request.method, route_template(request), status_code, duration_ms)
 
 
 def route_template(request: Request) -> str:
     """Return the matched route's path template, or 'unmatched' so raw paths never become labels."""
     route = request.scope.get("route")
     return getattr(route, "path", "unmatched")
-
-
-@app.get("/health")
-def health() -> dict[str, str]:
-    """Report that the API process is running."""
-    return {"status": "ok"}

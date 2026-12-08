@@ -13,11 +13,11 @@ import pytest
 
 from app.api import routes
 from app.config.settings import Settings
-from app.observability import sql_capture
-from app.rag.structured.sql_query import QueryResult
+from app.observability import tracing
+from app.rag.structured.table_query import QueryResult
 from app.schema.models import Answer, AskIn
-from app.utils import sql_gold_eval
-from app.utils.sql_result_match import compare_results
+from app.utils import eval_sql
+from app.utils.eval_sql import compare_results
 
 GOLD_ITEM = {
     "id": "R04", "kind": "ranking", "question": "Top product in South?",
@@ -66,12 +66,12 @@ def test_a_month_written_as_its_first_day_equals_the_month() -> None:
 
 def test_queries_are_kept_only_inside_capture_and_across_step_threads() -> None:
     """Outside capture nothing is kept; executor-style threads add to the same list."""
-    sql_capture.record_query("SELECT 1", ["x"], [(1,)])
-    with sql_capture.capture_sql() as queries:
+    tracing.record_query("SELECT 1", ["x"], [(1,)])
+    with tracing.capture_sql() as queries:
         with ThreadPoolExecutor(max_workers=2) as pool:
             for number in (1, 2):
                 pool.submit(
-                    contextvars.copy_context().run, sql_capture.record_query, f"SELECT {number}",
+                    contextvars.copy_context().run, tracing.record_query, f"SELECT {number}",
                     ["n"], [(Decimal(number),)],
                 ).result()
     assert [query.sql for query in queries] == ["SELECT 1", "SELECT 2"]
@@ -87,7 +87,7 @@ def _patch_ask(monkeypatch: pytest.MonkeyPatch) -> None:
 
     def answer(*args: Any) -> Answer:
         """Run a fake table query and return a table answer."""
-        sql_capture.record_query("SELECT sum(revenue) FROM t", ["sum"], [(Decimal("1.5"),)])
+        tracing.record_query("SELECT sum(revenue) FROM t", ["sum"], [(Decimal("1.5"),)])
         return Answer(answer="1.5", sources=[], route="sql")
 
     monkeypatch.setattr(routes, "answer_routed", answer)
@@ -124,9 +124,9 @@ def _answer(rows: list | None, route: str = "sql") -> dict[str, Any]:
 
 def test_the_last_query_is_scored_against_the_gold_rows() -> None:
     """The workflow's last query is compared; route_is_sql reports the route."""
-    output = sql_gold_eval.workflow_output(_answer([["Keyboard", 74]], route="multistep"))
+    output = eval_sql.workflow_output(_answer([["Keyboard", 74]], route="multistep"))
     assert (output["sql"], output["query_count"]) == ("SELECT last", 2)
-    scores = sql_gold_eval.evaluate(output, {"rows": [["Keyboard", 74]]})
+    scores = eval_sql.evaluate(output, {"rows": [["Keyboard", 74]]})
     assert {s["name"]: s["value"] for s in scores} == {
         "execution_accuracy": True, "exact_result": True, "route_is_sql": False,
     }
@@ -146,16 +146,16 @@ def test_no_query_or_a_failed_request_fails_the_item() -> None:
             raise answer
         return answer
 
-    rows = sql_gold_eval.run_local(gold, results, ask)
+    rows = eval_sql.run_local(gold, results, ask)
     assert [row["scores"]["execution_accuracy"] for row in rows] == [False, False]
     assert rows[0]["detail"] == "no table query ran (route hybrid)"
     assert "timeout" in rows[1]["output"]["error"]
-    assert sql_gold_eval.summary_lines(rows)[0] == "EXECUTION ACCURACY: 0% (0/2)"
+    assert eval_sql.summary_lines(rows)[0] == "EXECUTION ACCURACY: 0% (0/2)"
 
 
 def test_dataset_item_carries_the_gold_query_and_rows() -> None:
     """Langfuse shows the question as input and the golden SQL and rows as expected output."""
-    item = sql_gold_eval.dataset_item(GOLD_ITEM, {"columns": ["product"], "rows": [["Keyboard"]]})
+    item = eval_sql.dataset_item(GOLD_ITEM, {"columns": ["product"], "rows": [["Keyboard"]]})
     assert item["input"] == {"question": "Top product in South?"}
     assert item["expected_output"]["gold_sql"] == GOLD_ITEM["gold_sql"]
     assert item["expected_output"]["rows"] == [["Keyboard"]]
@@ -167,13 +167,13 @@ def test_a_gold_query_without_the_expected_values_is_rejected(
 ) -> None:
     """A wrong golden query stops the eval instead of grading answers against it."""
     wrong = QueryResult(columns=["product"], rows=[("Tablet",)], truncated=False)
-    monkeypatch.setattr(sql_gold_eval, "run_select", lambda *args: wrong)
+    monkeypatch.setattr(eval_sql, "run_select", lambda *args: wrong)
     tables = SimpleNamespace(names=lambda: {"t": "ds.d_x"})
-    with pytest.raises(sql_gold_eval.GoldError, match="lacks expected values"):
-        sql_gold_eval._run_gold(Mock(), tables, GOLD_ITEM, 50)
+    with pytest.raises(eval_sql.GoldError, match="lacks expected values"):
+        eval_sql._run_gold(Mock(), tables, GOLD_ITEM, 50)
     right = QueryResult(columns=["product"], rows=[("Keyboard",)], truncated=False)
-    monkeypatch.setattr(sql_gold_eval, "run_select", lambda *args: right)
-    assert sql_gold_eval._run_gold(Mock(), tables, GOLD_ITEM, 50)["rows"] == [["Keyboard"]]
+    monkeypatch.setattr(eval_sql, "run_select", lambda *args: right)
+    assert eval_sql._run_gold(Mock(), tables, GOLD_ITEM, 50)["rows"] == [["Keyboard"]]
 
 
 def test_multistep_is_graded_on_the_numbers_in_its_final_answer() -> None:
@@ -183,11 +183,11 @@ def test_multistep_is_graded_on_the_numbers_in_its_final_answer() -> None:
         "route": "multistep", "rows": [[245122000000]],
         "answer": "Apple earned $391.0 billion and Microsoft $245.1 billion.",
     }
-    scores = {s["name"]: s["value"] for s in sql_gold_eval.evaluate(output, expected)}
+    scores = {s["name"]: s["value"] for s in eval_sql.evaluate(output, expected)}
     assert scores["execution_accuracy"] is True
     assert scores["exact_result"] is False
     missing = {**output, "answer": "Apple earned $391.0 billion."}
-    scores = {s["name"]: s["value"] for s in sql_gold_eval.evaluate(missing, expected)}
+    scores = {s["name"]: s["value"] for s in eval_sql.evaluate(missing, expected)}
     assert scores["execution_accuracy"] is False
     single = {**output, "route": "sql"}
-    assert sql_gold_eval.answer_has_gold_numbers(single, expected) is False
+    assert eval_sql.answer_has_gold_numbers(single, expected) is False

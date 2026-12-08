@@ -8,10 +8,11 @@ import pandas as pd
 import pytest
 
 from app.exception_handling.exceptions import DatasetLimitError
-from app.rag.structured.load import dataset_id_for, table_name_for
-from app.rag.structured.parse import (
+from app.rag.structured.table_ingest import (
+    dataset_id_for,
     is_tabular_suffix,
     parse_tabular,
+    table_name_for,
 )
 
 LIMIT_ROWS = 1000

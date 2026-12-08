@@ -49,4 +49,3 @@ pandas==2.2.3
 # Table questions: model-written SQL runs on a locked in-memory DuckDB copy of one table.
 sqlglot==30.38.0
 typesafe-sdk==0.7.6
-networkx==3.7

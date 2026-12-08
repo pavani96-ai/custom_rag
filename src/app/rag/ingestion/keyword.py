@@ -9,23 +9,23 @@ from opensearchpy import OpenSearch
 
 from app.config.settings import Settings
 
+# Reference-list chunks carry this metadata value (rag/ingestion/titles.py). Only the graph
+# build leaves them out (storage/vectorstore.py load_all_chunks); search reads them.
+REFERENCE_SECTION = {"term": {"metadata.section_kind.keyword": "references"}}
+
 
 def bm25_body(
-    query: str, collection_id: str, document_ids: list[str], top_k: int, text_field: str
+    query: str, collection_id: str, document_ids: list[str], top_k: int, text_field: str,
 ) -> dict:
     """Return the BM25 search body. Filters are term and terms queries, never string-built."""
-    return {
-        "size": top_k,
-        "query": {
-            "bool": {
-                "must": {"match": {text_field: {"query": query}}},
-                "filter": [
-                    {"term": {"metadata.collection_id.keyword": collection_id}},
-                    {"terms": {"metadata.source_document_id.keyword": document_ids}},
-                ],
-            }
-        },
+    query_bool: dict = {
+        "must": {"match": {text_field: {"query": query}}},
+        "filter": [
+            {"term": {"metadata.collection_id.keyword": collection_id}},
+            {"terms": {"metadata.source_document_id.keyword": document_ids}},
+        ],
     }
+    return {"size": top_k, "query": {"bool": query_bool}}
 
 
 def bm25_search(

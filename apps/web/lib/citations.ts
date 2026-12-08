@@ -34,15 +34,20 @@ export function splitCitations(text: string): AnswerSegment[] {
  * One line of an answer. Bullet lines start with "*" or "-" and the marker is removed.
  * Markdown heading lines ("## Title") carry their level in `heading` and lose the hashes;
  * a line that is entirely bold ("**Summary**") is treated as a level-3 heading.
+ * A Markdown rule line ("---", "***", "___") sets `rule` and has no text.
  */
 export interface AnswerLine {
   bullet: boolean;
   text: string;
   heading?: number;
+  rule?: boolean;
 }
 
 /** Classify one trimmed line as a heading, a bullet, or plain text. */
 function toAnswerLine(line: string): AnswerLine {
+  if (/^([-*_])(\s*\1){2,}$/.test(line)) {
+    return { bullet: false, text: "", rule: true };
+  }
   const heading = /^(#{1,6})\s+(.*)$/.exec(line);
   if (heading) {
     return { bullet: false, text: heading[2], heading: heading[1].length };

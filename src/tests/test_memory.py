@@ -14,10 +14,11 @@ from llama_index.core.base.llms.types import ChatResponse
 from llama_index.core.llms import ChatMessage, MessageRole, MockLLM
 from llama_index.core.memory import ChatSummaryMemoryBuffer
 from llama_index.core.storage.chat_store import SimpleChatStore
+from route_patches import patch_routes
 
 from app.api import answer_pipeline
 from app.rag.memory import memory as memory_module
-from app.utils.chat import build_contents
+from app.utils.chat_stream import build_contents
 
 
 class CountingLLM(MockLLM):
@@ -151,7 +152,7 @@ def test_memory_failure_does_not_fail_the_saved_turn(monkeypatch: pytest.MonkeyP
     ) -> None:
         raise psycopg.OperationalError("connection lost")
 
-    monkeypatch.setattr(answer_pipeline, "record_turn", broken_record)
+    patch_routes(monkeypatch, "record_turn", broken_record)
 
     answer_pipeline._record_memory_safely(Mock(), uuid4(), "q", "a")
 

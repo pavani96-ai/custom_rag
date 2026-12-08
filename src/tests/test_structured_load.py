@@ -11,9 +11,8 @@ from typing import Any
 from uuid import UUID
 
 from app.db.database import Db
-from app.rag.structured import load
-from app.rag.structured.flatten import nested_children
-from app.rag.structured.parse import ColumnSpec, Sheet
+from app.rag.structured import table_ingest
+from app.rag.structured.table_ingest import ColumnSpec, Sheet, nested_children
 
 COLLECTION = "12345678-1234-5678-1234-567812345678"
 ROLE = '"rag_c_12345678123456781234567812345678"'
@@ -96,7 +95,7 @@ def orders_sheet() -> Sheet:
 def write(role_exists: bool) -> RecordingConnection:
     """Write the orders sheet into a recording connection and return it."""
     conn = RecordingConnection(role_exists)
-    load.write_sheets(
+    table_ingest.write_sheets(
         Db(conn),
         collection_id=COLLECTION,
         document_id="doc-1",
@@ -135,7 +134,7 @@ def test_child_fields_are_typed_like_columns() -> None:
     """Numeric child fields are stored as NUMERIC values, text fields keep their text."""
     child = nested_children("items", ["[{'sku': 'A1', 'qty': 2}]"])
     assert child is not None
-    specs, rows = load.typed_child(child)
+    specs, rows = table_ingest.typed_child(child)
     assert [(spec.name, spec.kind) for spec in specs] == [("sku", "text"), ("qty", "numeric")]
     assert rows == [(1, "A1", Decimal("2"))]
 
@@ -143,9 +142,9 @@ def test_child_fields_are_typed_like_columns() -> None:
 def test_sheet_with_a_list_column_writes_a_child_table() -> None:
     """The main table and the items child table are created, filled, recorded, and granted."""
     conn = write(role_exists=True)
-    dataset_id = load.dataset_id_for("doc-1", "data")
-    main = load.table_name_for(dataset_id)
-    child = load.child_table_for(dataset_id, "items")
+    dataset_id = table_ingest.dataset_id_for("doc-1", "data")
+    main = table_ingest.table_name_for(dataset_id)
+    child = table_ingest.child_table_for(dataset_id, "items")
     assert any(text.startswith(f'CREATE TABLE ds."{main}"') for text in conn.log)
     assert any(text.startswith(f'CREATE TABLE ds."{child}"') for text in conn.log)
     assert f'GRANT SELECT ON ds."{main}" TO {ROLE}' in conn.log
@@ -172,5 +171,5 @@ def test_missing_collection_role_is_created_for_rag_readonly() -> None:
 def test_table_names_are_built_from_uuids() -> None:
     """Stored names never contain user text and fit PostgreSQL's 63-character limit."""
     dataset_id = UUID("00000000-0000-0000-0000-000000000001")
-    name = load.child_table_for(dataset_id, "a very long column name " * 5)
+    name = table_ingest.child_table_for(dataset_id, "a very long column name " * 5)
     assert name.startswith("d_") and len(name) == 34

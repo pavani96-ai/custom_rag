@@ -7,8 +7,9 @@ from uuid import uuid4
 
 import pytest
 import requests
+from route_patches import patch_routes
 
-from app.api import answer_pipeline, auth, question_router
+from app.api import auth
 from app.api import routes as answers
 from app.api.routes import Passage
 from app.config.settings import Settings
@@ -63,9 +64,9 @@ def test_answer_resolves_citation_to_passage(monkeypatch) -> None:
             }
         )
 
-    monkeypatch.setattr(question_router, "list_datasets", lambda conn, cid: [])
-    monkeypatch.setattr(question_router, "ready_documents", lambda conn, cid: [])
-    monkeypatch.setattr(question_router, "search_passages", search)
+    patch_routes(monkeypatch, "list_datasets", lambda conn, cid: [])
+    patch_routes(monkeypatch, "ready_documents", lambda conn, cid: [])
+    patch_routes(monkeypatch, "search_passages", search)
     monkeypatch.setattr(requests.Session, "post", rerank)
     client = Mock()
     client.chat.return_value = SimpleNamespace(
@@ -75,9 +76,8 @@ def test_answer_resolves_citation_to_passage(monkeypatch) -> None:
             )
         )
     )
-    monkeypatch.setattr(answer_pipeline, "build_llm", lambda settings, **kwargs: client)
-    monkeypatch.setattr(
-        answer_pipeline, "collection_prompt_settings", lambda conn, cid: {"format": "bullets"}
+    patch_routes(monkeypatch, "build_llm", lambda settings, **kwargs: client)
+    patch_routes(monkeypatch, "collection_prompt_settings", lambda conn, cid: {"format": "bullets"}
     )
 
     result = answers.ask_collection(
@@ -97,11 +97,11 @@ def test_answer_resolves_citation_to_passage(monkeypatch) -> None:
 
 
 def test_empty_retrieval_skips_gemini(monkeypatch) -> None:
-    monkeypatch.setattr(question_router, "list_datasets", lambda conn, cid: [])
-    monkeypatch.setattr(question_router, "ready_documents", lambda conn, cid: [])
-    monkeypatch.setattr(question_router, "search_passages", lambda *args: [])
+    patch_routes(monkeypatch, "list_datasets", lambda conn, cid: [])
+    patch_routes(monkeypatch, "ready_documents", lambda conn, cid: [])
+    patch_routes(monkeypatch, "search_passages", lambda *args: [])
     client_factory = Mock()
-    monkeypatch.setattr(answer_pipeline, "build_llm", client_factory)
+    patch_routes(monkeypatch, "build_llm", client_factory)
 
     result = answers.ask_collection(
         uuid4(), AskIn(query="question"), Mock(), Mock(), settings=Settings()

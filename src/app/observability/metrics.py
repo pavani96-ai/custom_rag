@@ -1,22 +1,53 @@
-"""OpenTelemetry metrics: Prometheus when APP_MODE is local, Cloud Monitoring otherwise.
+"""Metrics: OpenTelemetry instruments, scrape-time gauges, and model-call token usage.
 
-Instruments are module-level, as in the other project this follows. Labels are route templates,
-stage names, status classes, and task outcomes only. Document, user, and conversation IDs never
-become labels, so the number of series stays bounded.
+OpenTelemetry metrics go to Prometheus when APP_MODE is local, Cloud Monitoring otherwise.
+Instruments are module-level. Labels are route templates, stage names, status classes, and task
+outcomes only. Document, user, and conversation IDs never become labels, so the number of series
+stays bounded.
+
+Gauges (queue depth, documents by status, freshness) are read when Prometheus scrapes, because
+that state lives in Redis or PostgreSQL. A read that fails produces no sample for that scrape,
+so the dashboards show a gap rather than a made-up zero.
+
+Model calls: LlamaIndex emits a start and an end event for every chat and completion call
+(streams end when the last chunk is read). One handler on the root dispatcher pairs them by
+span, reads the token counts, and writes one `llm_usage` log line and metric per call. Calls
+that do not go through LlamaIndex (the TypeSafe router) call `record_call` directly. Call sites
+name their stage with `llm_stage`.
 """
 
+import threading
+import time
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any
 
 import httpx
+import psycopg
+import redis
+from llama_index.core.instrumentation import get_dispatcher
+from llama_index.core.instrumentation.event_handlers import BaseEventHandler
+from llama_index.core.instrumentation.events import BaseEvent
+from llama_index.core.instrumentation.events.llm import (
+    LLMChatEndEvent,
+    LLMChatStartEvent,
+    LLMCompletionEndEvent,
+    LLMCompletionStartEvent,
+)
+from llama_index.core.llms import LLM
 from opentelemetry import metrics as otel_metrics
-from opentelemetry.metrics import Counter, Histogram, Meter
+from opentelemetry.metrics import CallbackOptions, Counter, Histogram, Meter, Observation
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.metrics.export import MetricReader, PeriodicExportingMetricReader
 from opentelemetry.sdk.metrics.view import ExplicitBucketHistogramAggregation, View
 from opentelemetry.sdk.resources import Resource
 
 from app.config.settings import Settings, get_settings
+from app.db.database import connect_db
 from app.observability.logs import get_logger
+
+# OpenTelemetry instruments and recorders.
 
 METER_NAME = "rag"
 CLOUD_EXPORT_INTERVAL_MS = 60_000
@@ -71,6 +102,18 @@ class RagMetrics:
         )
         self.llm_cost: Counter = meter.create_counter(
             "rag_llm_cost", unit="USD", description="Model spend by model and stage, from prices."
+        )
+        self.answer_outcomes: Counter = meter.create_counter(
+            "rag_answer_outcomes", description="Answers by route and how they ended."
+        )
+        self.ingest_paths: Counter = meter.create_counter(
+            "rag_ingest_path", description="Indexed text documents by the reader that chunked them."
+        )
+        self.summary_cache: Counter = meter.create_counter(
+            "rag_summary_cache", description="Stored generic summary lookups, hit or miss."
+        )
+        self.table_query_failures: Counter = meter.create_counter(
+            "rag_table_query_failures", description="Failed table SQL attempts by reason."
         )
 
 
@@ -200,7 +243,7 @@ def record_rate_limited(provider: str) -> None:
 
 
 def record_query_route(route: str) -> None:
-    """Count one question by the route it took: hybrid, sql, summary, multistep, broad, or chat."""
+    """Count one question by its route: hybrid, sql, summary, multistep, off_topic, or chat."""
     _instruments.query_routes.add(1, {"route": route})
 
 
@@ -235,3 +278,258 @@ def error_kind(error: BaseException) -> str:
 def _seconds(duration_ms: float) -> float:
     """Convert the milliseconds the callers measure into the seconds the instruments use."""
     return duration_ms / MS_PER_SECOND
+
+
+def record_answer_outcome(route: str, outcome: str) -> None:
+    """Count one finished answer by its route and outcome (answers.answer_outcome)."""
+    _instruments.answer_outcomes.add(1, {"route": route, "outcome": outcome})
+
+
+def record_ingest_path(path: str) -> None:
+    """Count one indexed text document by its reader: docling, plain, ocr, or no_text."""
+    _instruments.ingest_paths.add(1, {"path": path})
+
+
+def record_summary_cache(hit: bool) -> None:
+    """Count one stored-summary lookup as a hit or a miss."""
+    _instruments.summary_cache.add(1, {"result": "hit" if hit else "miss"})
+
+
+def record_table_query_failure(reason: str) -> None:
+    """Count one failed table SQL attempt: guard, timeout, sql_error, not_found, or no_rows."""
+    _instruments.table_query_failures.add(1, {"reason": reason})
+
+
+# Scrape-time gauges: ingestion queue depth and corpus state.
+
+CELERY_QUEUE = "celery"
+DOCUMENT_STATUSES = ("queued", "processing", "ready", "failed")
+# A scrape must not hang on a slow store: seconds to connect and to wait for a reply.
+CONNECT_TIMEOUT_SECONDS = 2
+DOCUMENTS_BY_STATUS_SQL = "SELECT status, count(*) AS count FROM documents GROUP BY status"
+FRESHNESS_SQL = (
+    "SELECT EXTRACT(EPOCH FROM now() - max(updated_at)) FROM documents WHERE status = 'ready'"
+)
+
+
+
+def register_api_gauges(settings: Settings) -> None:
+    """Register the scrape-time gauges. Call once per process, after the meter provider is set."""
+    meter = otel_metrics.get_meter(METER_NAME)
+    meter.create_observable_gauge(
+        "rag_ingest_queue_depth", callbacks=[_queue_depth_callback(settings)], unit="{job}",
+        description="Ingestion jobs waiting in the Celery queue.",
+    )
+    meter.create_observable_gauge(
+        "rag_documents", callbacks=[_documents_callback(settings)], unit="{document}",
+        description="Documents by status.",
+    )
+    meter.create_observable_gauge(
+        "rag_index_freshness", callbacks=[_freshness_callback(settings)], unit="s",
+        description="Seconds since the most recent document became ready.",
+    )
+
+
+def read_queue_depth(redis_url: str) -> int | None:
+    """Return the number of jobs waiting in the ingestion queue, or None if Redis cannot answer."""
+    try:
+        client = redis.Redis.from_url(
+            redis_url, socket_connect_timeout=CONNECT_TIMEOUT_SECONDS,
+            socket_timeout=CONNECT_TIMEOUT_SECONDS,
+        )
+        try:
+            return int(client.llen(CELERY_QUEUE))
+        finally:
+            client.close()
+    except redis.RedisError:
+        logger.warning("gauge_read_failed", gauge="queue_depth")
+        return None
+
+
+def read_document_counts(database_url: str) -> dict[str, int] | None:
+    """Return the document count for each status, or None if PostgreSQL cannot answer."""
+    try:
+        with connect_db(database_url, connect_timeout=CONNECT_TIMEOUT_SECONDS) as db:
+            rows = db.query(DOCUMENTS_BY_STATUS_SQL)
+    except psycopg.Error:
+        logger.warning("gauge_read_failed", gauge="documents")
+        return None
+    return {row["status"]: int(row["count"]) for row in rows}
+
+
+def read_freshness_seconds(database_url: str) -> float | None:
+    """Return the age in seconds of the newest ready document, or None when there is none."""
+    try:
+        with connect_db(database_url, connect_timeout=CONNECT_TIMEOUT_SECONDS) as db:
+            age = db.query_value(FRESHNESS_SQL)
+    except psycopg.Error:
+        logger.warning("gauge_read_failed", gauge="index_freshness")
+        return None
+    return None if age is None else float(age)
+
+
+def document_observations(counts: dict[str, int] | None) -> list[Observation]:
+    """One observation per status, zero for statuses with no documents, so every series exists."""
+    if counts is None:
+        return []
+    return [Observation(counts.get(status, 0), {"status": status}) for status in DOCUMENT_STATUSES]
+
+
+def _queue_depth_callback(settings: Settings) -> Callable[[CallbackOptions], list[Observation]]:
+    """Build the scrape-time callback for the queue depth gauge."""
+
+    def callback(_options: CallbackOptions) -> list[Observation]:
+        """Read the queue depth; no sample when Redis cannot answer."""
+        depth = read_queue_depth(settings.redis_url)
+        return [] if depth is None else [Observation(depth, {"queue": CELERY_QUEUE})]
+
+    return callback
+
+
+def _documents_callback(settings: Settings) -> Callable[[CallbackOptions], list[Observation]]:
+    """Build the scrape-time callback for the documents-by-status gauge."""
+
+    def callback(_options: CallbackOptions) -> list[Observation]:
+        """Read the document counts by status."""
+        return document_observations(read_document_counts(settings.database_url))
+
+    return callback
+
+
+def _freshness_callback(settings: Settings) -> Callable[[CallbackOptions], list[Observation]]:
+    """Build the scrape-time callback for the index freshness gauge."""
+
+    def callback(_options: CallbackOptions) -> list[Observation]:
+        """Read the newest ready document's age; no sample when there is none."""
+        seconds = read_freshness_seconds(settings.database_url)
+        return [] if seconds is None else [Observation(seconds)]
+
+    return callback
+
+
+# Model-call token usage and cost, labeled with the pipeline stage.
+
+
+DEFAULT_STAGE = "other"
+MODEL_PREFIX = "models/"
+_stage: ContextVar[str] = ContextVar("llm_stage", default=DEFAULT_STAGE)
+_installed = False
+_install_lock = threading.Lock()
+
+
+@contextmanager
+def llm_stage(name: str) -> Iterator[None]:
+    """Label the model calls made inside this block with a stage name."""
+    token = _stage.set(name)
+    try:
+        yield
+    finally:
+        _stage.reset(token)
+
+
+def stream_text(llm: LLM, prompt: str, stage: str) -> Iterator[str]:
+    """Start one streamed completion under a stage label and return its text pieces.
+
+    The stage is set only while the stream is created: a generator resumed across yields can
+    run in another context, where resetting the context variable raises ValueError.
+    """
+    with llm_stage(stage):
+        stream = llm.stream_complete(prompt)
+    return (response.delta for response in stream if response.delta)
+
+
+def current_stage() -> str:
+    """Return the stage label of the model calls made now."""
+    return _stage.get()
+
+
+def model_prices(settings: Settings, model: str) -> tuple[float, float]:
+    """Return (input, output) USD per million tokens for a model; 0, 0 when none is set.
+
+    LLM_PRICES_PER_MTOK holds prices per model. The GEMINI_*_PRICE_PER_MTOK pair is the
+    fallback for GEMINI_MODEL, as before.
+    """
+    name = model.removeprefix(MODEL_PREFIX)
+    prices = settings.llm_prices_per_mtok.get(name)
+    if prices is not None:
+        return prices[0], prices[1]
+    if name == settings.gemini_model:
+        return settings.gemini_input_price_per_mtok, settings.gemini_output_price_per_mtok
+    return 0.0, 0.0
+
+
+def record_call(
+    stage: str, model: str, input_tokens: int | None, output_tokens: int | None,
+    duration_ms: float | None = None, cached_tokens: int = 0,
+) -> None:
+    """Log one model call's tokens and cost, and add them to the metrics when known.
+
+    cached_tokens are input tokens served from Gemini's prompt cache; they are billed at
+    GEMINI_CACHED_INPUT_PRICE_FACTOR of the input price.
+    """
+    cost = None
+    if input_tokens is not None and output_tokens is not None:
+        settings = get_settings()
+        saved = cached_tokens * (1 - settings.gemini_cached_input_price_factor)
+        billed_input = max(0.0, input_tokens - saved)
+        cost = llm_cost_usd(billed_input, output_tokens, *model_prices(settings, model))
+        record_llm_usage(model, stage, input_tokens, output_tokens, cost)
+    logger.info(
+        "llm_usage", stage=stage, model=model.removeprefix(MODEL_PREFIX), input_tokens=input_tokens,
+        cached_input_tokens=cached_tokens, output_tokens=output_tokens,
+        cost_usd=None if cost is None else round(cost, 8),
+        duration_ms=None if duration_ms is None else round(duration_ms, 2),
+    )
+
+
+class UsageEventHandler(BaseEventHandler):
+    """Pairs LlamaIndex LLM start and end events and records each finished call."""
+
+    @classmethod
+    def class_name(cls) -> str:
+        """Name of this handler for LlamaIndex."""
+        return "UsageEventHandler"
+
+    def handle(self, event: BaseEvent, **kwargs: Any) -> None:
+        """Remember a call's model and start time, then record it when it ends."""
+        if isinstance(event, (LLMChatStartEvent, LLMCompletionStartEvent)):
+            _remember_start(event)
+        elif isinstance(event, (LLMChatEndEvent, LLMCompletionEndEvent)):
+            _record_end(event)
+
+
+_call_starts: dict[str, tuple[str, str, float]] = {}
+_call_starts_lock = threading.Lock()
+
+
+def _remember_start(event: LLMChatStartEvent | LLMCompletionStartEvent) -> None:
+    """Keep the model, stage, and start time of a call under its span."""
+    model = str((event.model_dict or {}).get("model", "")) or "unknown"
+    with _call_starts_lock:
+        _call_starts[str(event.span_id)] = (model, current_stage(), time.perf_counter())
+
+
+def _record_end(event: LLMChatEndEvent | LLMCompletionEndEvent) -> None:
+    """Record a finished call with the model and stage from its start event."""
+    # Imported here: rag.providers imports this module, so a top-level import would be circular.
+    from app.rag.providers.llm import cached_input_tokens, token_usage
+
+    with _call_starts_lock:
+        model, stage, started = _call_starts.pop(
+            str(event.span_id), ("unknown", current_stage(), time.perf_counter())
+        )
+    usage = token_usage(getattr(event.response, "raw", None))
+    input_tokens, output_tokens = usage if usage is not None else (None, None)
+    duration_ms = (time.perf_counter() - started) * 1000
+    cached = cached_input_tokens(getattr(event.response, "raw", None))
+    record_call(stage, model, input_tokens, output_tokens, duration_ms, cached)
+
+
+def install_usage_logging() -> None:
+    """Add the usage handler to the root LlamaIndex dispatcher once per process."""
+    global _installed
+    with _install_lock:
+        if _installed:
+            return
+        get_dispatcher().add_event_handler(UsageEventHandler())
+        _installed = True

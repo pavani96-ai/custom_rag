@@ -104,6 +104,22 @@ def test_stage_and_job_outcomes_are_recorded(monkeypatch) -> None:  # type: igno
     assert job.attributes == {"task": "ingestion.index_document", "outcome": "completed"}
 
 
+def test_outcome_ingest_cache_and_table_counters_are_labelled(monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    """Each new counter carries only its small fixed label set."""
+    reader = in_memory_metrics(monkeypatch)
+
+    metrics_module.record_answer_outcome("hybrid", "insufficient_evidence")
+    metrics_module.record_ingest_path("docling")
+    metrics_module.record_summary_cache(hit=True)
+    metrics_module.record_table_query_failure("timeout")
+
+    [outcome] = data_points(reader, "rag_answer_outcomes")
+    assert outcome.attributes == {"route": "hybrid", "outcome": "insufficient_evidence"}
+    assert data_points(reader, "rag_ingest_path")[0].attributes == {"path": "docling"}
+    assert data_points(reader, "rag_summary_cache")[0].attributes == {"result": "hit"}
+    assert data_points(reader, "rag_table_query_failures")[0].attributes == {"reason": "timeout"}
+
+
 def test_local_mode_uses_prometheus_reader(monkeypatch) -> None:  # type: ignore[no-untyped-def]
     """APP_MODE=local selects the Prometheus reader and never the cloud exporter."""
     sentinel = object()

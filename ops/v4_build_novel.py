@@ -25,15 +25,21 @@ from llama_index.core.llms import ChatMessage
 from ragas.run_config import RunConfig
 from ragas.testset import TestsetGenerator
 from ragas.testset.synthesizers import (
-    MultiHopAbstractQuerySynthesizer, MultiHopSpecificQuerySynthesizer,
+    MultiHopAbstractQuerySynthesizer,
+    MultiHopSpecificQuerySynthesizer,
     SingleHopSpecificQuerySynthesizer,
 )
 
 from app.config.settings import Settings, get_settings
 from app.rag.providers.embedder import JinaEmbedder
 from app.rag.providers.llm import JinaLlamaEmbedding, build_llm
-from app.utils.v4_eval import (
-    drop_duplicates, hops_apart, judge_backend, locate_quote, question_problem, strip_hop_prefix,
+from app.utils.eval_answers import (
+    drop_duplicates,
+    hops_apart,
+    judge_backend,
+    locate_quote,
+    question_problem,
+    strip_hop_prefix,
 )
 
 CHUNK_CHARS = 2500

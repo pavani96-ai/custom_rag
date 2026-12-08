@@ -17,8 +17,8 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 from app.config.settings import Settings
-from app.observability import langfuse_tracing
-from app.observability.langfuse_tracing import (
+from app.observability import tracing
+from app.observability.tracing import (
     OUTPUT_TOKENS,
     PROMPT_TOKENS,
     TOTAL_TOKENS,
@@ -28,9 +28,9 @@ from app.observability.langfuse_tracing import (
     parse_frame,
     record_step,
     start_request_trace,
+    timed_stage,
 )
-from app.observability.tracing import timed_stage
-from app.utils.chat import sse_frame
+from app.utils.chat_stream import sse_frame
 from app.workers import tasks
 
 TYPE = "langfuse.observation.type"
@@ -50,13 +50,13 @@ def exporter(monkeypatch: pytest.MonkeyPatch) -> Iterator[InMemorySpanExporter]:
         public_key=f"pk-lf-{uuid4().hex}", secret_key="sk-lf-test",
         base_url="http://langfuse.invalid", tracer_provider=TracerProvider(), span_exporter=spans,
     )
-    monkeypatch.setattr(langfuse_tracing, "_client", client)
+    monkeypatch.setattr(tracing, "_client", client)
     yield spans
 
 
 def _spans(exporter: InMemorySpanExporter) -> dict[str, ReadableSpan]:
     """Flush the client and return the exported spans by name."""
-    langfuse_tracing._client.flush()
+    tracing._client.flush()
     return {span.name: span for span in exporter.get_finished_spans()}
 
 
@@ -71,9 +71,9 @@ def _json(span: ReadableSpan, key: str) -> Any:
 
 def test_tracing_is_off_unless_enabled(monkeypatch: pytest.MonkeyPatch) -> None:
     """Keys alone do not send traces; with tracing off every helper is a no-op."""
-    monkeypatch.setattr(langfuse_tracing, "_client", None)
+    monkeypatch.setattr(tracing, "_client", None)
     settings = Settings(langfuse_public_key="pk-lf-x", langfuse_tracing_enabled=False)
-    assert not langfuse_tracing.configure_langfuse(settings)
+    assert not tracing.configure_langfuse(settings)
     trace = start_request_trace("chat-turn", "q", user_id="u", session_id=None, metadata={})
     with trace.active(), timed_stage("rerank"):
         record_step(input="q", output=[])

@@ -1,6 +1,6 @@
 COMPOSE = docker compose --env-file .env -f ops/compose.yaml
 export DOCUMENT_ID
-PDF ?= docs/demo-docs/Transformer_Theory_Notes.pdf
+PDF ?= docs/demo-docs/8-15 Activation functions.pdf
 export PDF
 QUERY ?= What is deep learning, and how do neurons in a neural network pass information to each other?
 TOP_K ?= 5
@@ -8,13 +8,8 @@ COLLECTION_ID ?= 00000000-0000-4000-8000-000000000003
 export QUERY TOP_K COLLECTION_ID
 export EVAL_UID := $(shell id -u)
 export EVAL_GID := $(shell id -g)
-EVAL_LIMIT ?= 0
-EVAL_QUESTIONS_PER_PAGE ?= 2
-EVAL_DATASET ?= eval-dataset.json
-EVAL_REPORT ?= eval-report.json
-export EVAL_DATASET EVAL_REPORT
 
-.PHONY: env up down prune-old migrate logs document-status demo-ingest demo-search demo-ask eval-build eval-dataset eval-run eval-sql eval-v4-novel eval-v4-run eval-v4-compare graph communities injection-scan mcp-install check metrics metrics-targets metrics-raw
+.PHONY: env up down prune-old migrate logs document-status demo-ingest demo-search demo-ask eval-build eval-sql eval-v4-novel eval-v4-run eval-v4-ragas eval-v4-compare graph injection-scan metadata-backfill mcp-install check metrics metrics-targets metrics-raw
 
 # Create .env from the template once, then edit the placeholder values.
 env:
@@ -26,12 +21,13 @@ up: env
 	$(MAKE) prune-old
 	$(MAKE) migrate
 
-# Remove images replaced by a rebuild, stopped containers, and build cache older than 7 days.
-# Images in use by running containers are kept. Build cache from the last 7 days stays for speed.
+# Remove images replaced by a rebuild, stopped containers, and all build cache. Runs after every
+# image build (up, check, eval-build): the cache grew past 5 GB (owner, 2026-12-08). Images in
+# use by running containers are kept; the next build starts without cache.
 prune-old:
 	docker image prune -f
 	docker container prune -f
-	docker builder prune -f --filter until=168h
+	docker builder prune -af
 
 # Apply pending SQL migrations inside the API container. Safe to run repeatedly.
 migrate:
@@ -60,23 +56,16 @@ demo-search demo-ask:
 
 eval-build:
 	docker build -f ops/api.Dockerfile --target eval -t rag-eval:local src
+	$(MAKE) prune-old
 
-eval-dataset: eval-build
-	@mkdir -p evals
-	$(COMPOSE) run --rm --no-deps eval generate "/inputs" \
-		"/evals/$$EVAL_DATASET" --questions-per-page $(EVAL_QUESTIONS_PER_PAGE)
-
-eval-run: eval-build
-	$(COMPOSE) run --rm --no-deps eval score "/evals/$$EVAL_DATASET" \
-		"/evals/$$EVAL_REPORT" --collection-id "$$COLLECTION_ID" \
-		--top-k "$$TOP_K" --limit $(EVAL_LIMIT)
-
-# Golden-SQL eval: the SQL the workflow ran must return the golden query's result. Sends the
-# run to Langfuse when LANGFUSE_* keys are set in .env; always writes the local report.
-SQL_GOLD ?= v3/sql_gold.json
+# Golden-SQL eval on the v4 table questions: the SQL the workflow ran must return the golden
+# query's rows. Sends the run to Langfuse when LANGFUSE_* keys are set in .env; always writes
+# the local report.
+SQL_GOLD ?= v4/finance_gold.json
+SQL_REPORT ?= v4/report-sql-$(shell date -u +%Y%m%d-%H%M).json
 eval-sql: eval-build
 	$(COMPOSE) run --rm --no-deps --entrypoint python eval /app/sql_eval.py \
-		"/evals/$(SQL_GOLD)" "/evals/$$EVAL_REPORT" --collection-id "$$COLLECTION_ID" \
+		"/evals/$(SQL_GOLD)" "/evals/$(SQL_REPORT)" --collection-id "$$COLLECTION_ID" \
 		--run-name "$(shell date -u +%F) $(shell git rev-parse --short HEAD)"
 
 # Build the knowledge graph for documents already indexed (about one small-model call per chunk).
@@ -85,15 +74,16 @@ graph:
 	@test -n "$$COLLECTION_ID" || (echo "Set COLLECTION_ID"; exit 1)
 	$(COMPOSE) exec -T api python - "$$COLLECTION_ID" $$DOCUMENT_IDS < ops/backfill_graph.py
 
-# Rebuild a collection's community reports for the broad route (after make graph).
-communities:
-	@test -n "$$COLLECTION_ID" || (echo "Set COLLECTION_ID"; exit 1)
-	$(COMPOSE) exec -T api python - "$$COLLECTION_ID" < ops/build_communities.py
-
 # Scan chunks indexed earlier for instructions aimed at an AI assistant and mark them in place.
 injection-scan:
 	@test -n "$$COLLECTION_ID" || (echo "Set COLLECTION_ID"; exit 1)
 	$(COMPOSE) exec -T api python - "$$COLLECTION_ID" < ops/backfill_injection_scan.py
+
+# Add document titles (TitleExtractor, small model, once per document) and section kinds
+# (reference lists) to chunks indexed earlier, in place, with no re-embedding.
+metadata-backfill:
+	@test -n "$$COLLECTION_ID" || (echo "Set COLLECTION_ID"; exit 1)
+	$(COMPOSE) exec -T api python - "$$COLLECTION_ID" < ops/backfill_metadata.py
 
 # Print where to look at metrics. Prometheus and Grafana run in `make up`.
 metrics:
@@ -120,8 +110,10 @@ mcp-install:
 
 # Runs lint and tests for the API and the web type check and build, all in Docker.
 check:
-	docker build -f ops/api.Dockerfile --target test -t rag-api-test src
-	docker build --target build -t rag-web-build apps/web
+	docker build -f ops/api.Dockerfile --target test -t rag-api-test src; \
+		status=$$?; $(MAKE) prune-old; test $$status -eq 0
+	docker build --target build -t rag-web-build apps/web; \
+		status=$$?; $(MAKE) prune-old; test $$status -eq 0
 
 # Eval v4 (novel + finance + scans). Model calls go to Vertex AI only.
 V4_SIZE ?= 90
@@ -134,17 +126,25 @@ eval-v4-novel: eval-build
 # then token usage joined from the API logs. Compare two reports with eval-v4-compare.
 V4_RUN ?= $(shell date -u +%Y%m%d-%H%M)-$(shell git rev-parse --short HEAD)
 V4_PASSES ?= 2
+# Questions file under evals/v4; set to a subset file to run only some kinds.
+V4_QUESTIONS ?= questions.json
 eval-v4-run: eval-build
 	@test -n "$$COLLECTION_ID" || (echo "Set COLLECTION_ID"; exit 1)
 	@date -u +%Y-%m-%dT%H:%M:%SZ > evals/v4/.run-start
 	GEMINI_VERTEX=true $(COMPOSE) run --rm --no-deps -e EVAL_GIT_SHA=$(shell git rev-parse --short HEAD) \
-		--entrypoint python eval /app/v4_eval.py /evals/v4/questions.json \
+		--entrypoint python eval /app/v4_eval.py /evals/v4/$(V4_QUESTIONS) \
 		/evals/v4/report-$(V4_RUN).json --collection-id "$$COLLECTION_ID" \
 		--run-name $(V4_RUN) --passes $(V4_PASSES) $(V4_ARGS)
 	$(COMPOSE) logs api --no-log-prefix --since $$(cat evals/v4/.run-start) \
 		> evals/v4/api-logs-$(V4_RUN).jsonl
 	$(COMPOSE) run --rm --no-deps --entrypoint python eval /app/v4_report.py usage \
 		/evals/v4/report-$(V4_RUN).json /evals/v4/api-logs-$(V4_RUN).jsonl $(V4_PRICES)
+
+# RAGAS retrieval scores (context recall and precision, no model calls) for a saved report:
+# make eval-v4-ragas V4_RUN=<name>
+eval-v4-ragas: eval-build
+	$(COMPOSE) run --rm --no-deps --entrypoint python eval /app/ragas_scores.py \
+		/evals/v4/$(V4_QUESTIONS) /evals/v4/report-$(V4_RUN).json /evals/v4/ragas-$(V4_RUN).json
 
 eval-v4-compare: eval-build
 	$(COMPOSE) run --rm --no-deps --entrypoint python eval /app/v4_report.py compare \

@@ -7,10 +7,10 @@ from llama_index.core.graph_stores.types import KG_NODES_KEY, KG_RELATIONS_KEY, 
 from llama_index.core.schema import NodeWithScore, TextNode
 
 from app.config.settings import Settings
-from app.rag.graph import search as graph_search_module
-from app.rag.graph.build import MentionRecorder, chunk_nodes, graph_model
-from app.rag.graph.search import load_chunk_nodes, ranked_chunk_ids
+from app.rag.ingestion.graph_build import MentionRecorder, chunk_nodes, graph_model
+from app.rag.retrieval import graph_retrieval as graph_search_module
 from app.rag.retrieval import retrieval
+from app.rag.retrieval.graph_retrieval import load_chunk_nodes, ranked_chunk_ids
 
 
 def node(node_id: str, score: float) -> NodeWithScore:
@@ -185,7 +185,7 @@ def test_search_returns_nothing_when_no_entity_matches(monkeypatch: pytest.Monke
 
 def test_entity_names_are_normalized_so_variants_share_a_node() -> None:
     """Case and spacing variants of one name become one entity ID (names are IDs in Neo4j)."""
-    from app.rag.graph.build import NormalizeEntities, normalize_name
+    from app.rag.ingestion.graph_build import NormalizeEntities, normalize_name
 
     assert normalize_name("  Sherlock   Holmes ") == "sherlock holmes"
     chunk = TextNode(id_="c1", text="a")
@@ -201,7 +201,7 @@ def test_entity_names_are_normalized_so_variants_share_a_node() -> None:
 
 def test_graph_identity_changes_with_text_model_or_settings() -> None:
     """The same chunks, model and settings hash the same; any change gives a new hash."""
-    from app.rag.graph.build import graph_identity
+    from app.rag.ingestion.graph_build import graph_identity
 
     chunks = [("c1", "a"), ("c2", "b")]
     base = graph_identity(chunks, "m", 10)
@@ -213,12 +213,12 @@ def test_graph_identity_changes_with_text_model_or_settings() -> None:
 
 def test_unchanged_document_is_not_rebuilt(monkeypatch: pytest.MonkeyPatch) -> None:
     """A stored graph with the same identity returns early: no model call, no writes."""
-    from app.rag.graph import build
+    from app.rag.ingestion import graph_build as build
 
     chunks = [("c1", "a")]
     settings = Settings()
     identity = build.graph_identity(chunks, build.graph_model(settings), 10)
-    monkeypatch.setattr(build, "load_all_chunks", lambda *args: chunks)
+    monkeypatch.setattr(build, "load_all_chunks", lambda *args, **kwargs: chunks)
     monkeypatch.setattr(build, "get_graph_store", lambda s: object())
     monkeypatch.setattr(build, "stored_identity", lambda store, document_id: identity)
     monkeypatch.setattr(build, "delete_document_graph", lambda *a: pytest.fail("graph was rebuilt"))
@@ -227,7 +227,7 @@ def test_unchanged_document_is_not_rebuilt(monkeypatch: pytest.MonkeyPatch) -> N
 
 def test_only_entity_names_are_embedded_and_written() -> None:
     """Entity names are embedded once each, in batches; no chunk text goes to the embedder."""
-    from app.rag.graph.build import embed_entities
+    from app.rag.ingestion.graph_build import embed_entities
 
     class Embedder:
         def __init__(self) -> None:

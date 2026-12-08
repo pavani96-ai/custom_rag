@@ -3,7 +3,7 @@
 from llama_index.core.schema import NodeWithScore, TextNode
 
 from app.config.settings import Settings
-from app.rag.retrieval.retrieval import _within_budget
+from app.rag.retrieval.retrieval import NEIGHBOR_OF, _within_budget
 from app.schema.models import Passage
 
 
@@ -40,3 +40,47 @@ def test_passages_under_the_minimum_score_are_dropped_after_the_first() -> None:
     assert len(_within_budget(nodes, by_id, Settings(rerank_min_score=0.5))) == 1
     nodes, by_id = ranked([("a", 0.3)])
     assert len(_within_budget(nodes, by_id, Settings(rerank_min_score=0.5))) == 1
+
+
+def grouped(
+    items: list[tuple[str, int, int, str | None, float]],
+) -> tuple[list[NodeWithScore], dict]:
+    """Nodes from (id, position, text length, passage it neighbors, score), in list order."""
+    nodes, by_id = [], {}
+    for node_id, position, size, parent, score in items:
+        metadata: dict = {"chunk_index": position}
+        if parent:
+            metadata[NEIGHBOR_OF] = parent
+        nodes.append(NodeWithScore(node=TextNode(id_=node_id, metadata=metadata), score=score))
+        by_id[node_id] = passage("x" * size)
+    return nodes, by_id
+
+
+def kept_ids(nodes: list[NodeWithScore], by_id: dict, cap: int) -> list[str]:
+    """The node IDs the budget keeps under a cap."""
+    kept = _within_budget(nodes, by_id, Settings(answer_context_max_chars=cap))
+    return [match.node.node_id for match in kept]
+
+
+def test_a_passage_keeps_its_neighbors_ahead_of_lower_ranked_passages() -> None:
+    """N025 (2026-12-08): the best passage's neighbors fit before the next passage is taken."""
+    nodes, by_id = grouped([
+        ("b4", 4, 300, "p5", 0.9), ("p5", 5, 300, None, 0.9), ("a6", 6, 300, "p5", 0.9),
+        ("p9", 9, 300, None, 0.8),
+    ])
+    assert kept_ids(nodes, by_id, 1000) == ["b4", "p5", "a6"]
+    assert kept_ids(nodes, by_id, 1200) == ["b4", "p5", "a6", "p9"]
+
+
+def test_the_closest_neighbors_fit_first_and_document_order_is_kept() -> None:
+    """With room for one of two neighbors on a side, the one next to the passage is kept."""
+    nodes, by_id = grouped([
+        ("b3", 3, 600, "p5", 0.9), ("b4", 4, 600, "p5", 0.9), ("p5", 5, 600, None, 0.9),
+    ])
+    assert kept_ids(nodes, by_id, 1300) == ["b4", "p5"]
+
+
+def test_the_best_passage_is_kept_even_when_its_neighbors_do_not_fit() -> None:
+    """A long best passage is sent alone; its neighbors are dropped, never the passage."""
+    nodes, by_id = grouped([("b4", 4, 300, "p5", 0.9), ("p5", 5, 1500, None, 0.9)])
+    assert kept_ids(nodes, by_id, 1000) == ["p5"]

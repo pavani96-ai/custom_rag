@@ -18,9 +18,7 @@ from app.db.collections import collection_membership, workspace_role
 from app.db.connection import get_db
 from app.db.database import Db
 from app.db.users import upsert_user
-
-WRITE_ROLES = frozenset({"owner", "editor"})
-BEARER_PREFIX = "Bearer "
+from app.rag.prompts.patterns import BEARER_PREFIX, WRITE_ROLES
 
 
 def bearer_token(authorization: str | None) -> str | None:

@@ -506,10 +506,12 @@ textarea {
   grid-template-columns: 19rem minmax(0, 1fr) 26rem;
 }
 
+/* The sidebar scrolls as one column, so conversations and documents never nest scrollbars. */
 .chat-sidebar {
   display: flex;
   flex-direction: column;
   min-height: 0;
+  overflow-y: auto;
   padding: 1.25rem 1rem;
   gap: 0.75rem;
   background: var(--surface);
@@ -523,6 +525,16 @@ textarea {
 
 .back-link {
   font-size: 0.85rem;
+}
+
+/* The open collection's name, so the user always knows what they are asking. */
+.collection-name {
+  margin: 0;
+  font-weight: 600;
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .new-chat {
@@ -541,9 +553,6 @@ textarea {
   list-style: none;
   margin: 0;
   padding: 0;
-  flex: 1 1 0;
-  min-height: 6rem;
-  overflow-y: auto;
 }
 
 /* One line per conversation: long titles end in an ellipsis instead of spilling out. */
@@ -575,8 +584,6 @@ textarea {
 
 .documents {
   flex: 0 0 auto;
-  max-height: 38vh;
-  overflow-y: auto;
   border-top: 1px solid var(--rule);
   padding-top: 0.75rem;
 }
@@ -725,7 +732,7 @@ textarea {
   white-space: pre-wrap;
 }
 
-/* Headings inside an answer: dark, bold, and the larger ones ruled off from the text below. */
+/* Headings inside an answer: dark and bold; only the top level gets a light rule below. */
 .answer .answer-heading {
   font-family: var(--font-ui-stack);
   font-weight: 700;
@@ -734,17 +741,25 @@ textarea {
   line-height: 1.3;
 }
 
-.answer .answer-heading.level-1,
-.answer .answer-heading.level-2 {
+.answer .answer-heading.level-1 {
   font-size: 1.3rem;
-  padding-bottom: 0.4rem;
-  border-bottom: 2px solid var(--ink);
+  padding-bottom: 0.35rem;
+  border-bottom: 1px solid var(--rule);
+}
+
+.answer .answer-heading.level-2 {
+  font-size: 1.15rem;
 }
 
 .answer .answer-heading.level-3 {
-  font-size: 1.1rem;
-  padding-bottom: 0.3rem;
-  border-bottom: 1px solid var(--rule);
+  font-size: 1.05rem;
+}
+
+/* A "---" line in an answer: a quiet break between sections. */
+.answer .answer-rule {
+  border: 0;
+  border-top: 1px solid var(--rule);
+  margin: 1.25rem 0;
 }
 
 .answer > .answer-heading:first-child {
@@ -926,12 +941,9 @@ textarea {
   }
 
   .chat-sidebar {
+    max-height: 45vh;
     border-right: 0;
     border-bottom: 1px solid var(--rule);
-  }
-
-  .conversation-list {
-    max-height: 10rem;
   }
 
   .messages {

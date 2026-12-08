@@ -1,12 +1,12 @@
 """Golden-SQL eval runner: compare the results of the SQL our workflow ran with golden SQL.
 
 Usage (inside the eval image, see `make eval-sql`):
-    python /app/sql_eval.py /evals/v3/sql_gold.json /evals/v3/report-sql.json \
+    python /app/sql_eval.py /evals/v4/finance_gold.json /evals/v4/report-sql.json \
         --collection-id <uuid> [--run-name NAME] [--no-langfuse]
 
 With LANGFUSE_PUBLIC_KEY and LANGFUSE_SECRET_KEY set, the items are upserted into a Langfuse
 dataset and the run is a Langfuse experiment with per-item scores. Either way a local JSON
-report is written and the accuracy is printed. The logic lives in app/utils/sql_gold_eval.py.
+report is written and the accuracy is printed. The logic lives in app/utils/eval_sql.py.
 """
 
 import argparse
@@ -20,8 +20,15 @@ from uuid import UUID
 import httpx
 
 from app.config.settings import Settings, get_settings
-from app.utils.sql_gold_eval import (
-    dataset_item, evaluate, gold_results, load_gold, report_row, run_local, safe_output, summary,
+from app.utils.eval_sql import (
+    dataset_item,
+    evaluate,
+    gold_results,
+    load_gold,
+    report_row,
+    run_local,
+    safe_output,
+    summary,
     summary_lines,
 )
 

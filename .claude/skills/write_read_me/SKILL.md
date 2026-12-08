@@ -14,7 +14,7 @@ Written for: new developers and reviewers who clone the repo and have never run 
    - Prerequisites: Docker, the Jina and Gemini API keys, and `vm.max_map_count=262144` on the host.
    - Setup: `make env`, fill in `.env`, `make up`.
    - Usage: ingest a PDF (`make demo-ingest`), ask a question (`make demo-ask`), check status (`make document-status`), logs, Flower at 127.0.0.1:5555.
-   - Evaluation: `make eval-dataset`, then `make eval-run`. Note that both call paid APIs.
+   - Evaluation: `make eval-v4-run` with `V4_PASSES=1`, then `make eval-v4-ragas`, and `make eval-sql`. Note that the runs call paid APIs.
    - Development: `make check`, and where tests and code live.
    - Architecture: embed `docs/images/architecture.svg` and summarize the three flows in one line each.
    - Link to `docs/architecture.md`, `docs/plan.md`, and `CHANGELOG.md`.

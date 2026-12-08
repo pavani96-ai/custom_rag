@@ -6,7 +6,7 @@
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 
-import { listCollections } from "../lib/api";
+import { collectionTitle, listCollections } from "../lib/api";
 
 const realFetch = globalThis.fetch;
 
@@ -46,4 +46,14 @@ test("an API error is raised with the server's detail message", async () => {
       headers: { "content-type": "application/json" },
     });
   await assert.rejects(() => listCollections("http://api.test", "w1"), /Unknown workspace\./);
+});
+
+test("the open collection's title is found in the workspace list", async () => {
+  globalThis.fetch = async () =>
+    new Response(JSON.stringify([{ id: "c1", workspace_id: "w1", title: "Contracts" }]), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  assert.equal(await collectionTitle("http://api.test", "w1", "c1"), "Contracts");
+  assert.equal(await collectionTitle("http://api.test", "w1", "missing"), "");
 });

@@ -10,10 +10,12 @@ from uuid import uuid4
 
 import pytest
 from fastapi import HTTPException
+from route_patches import patch_routes
 
 from app.api import question_router
 from app.config.settings import get_settings
 from app.rag.routing.datasets import table_aliases
+from app.rag.services import multistep_pipeline, sql_pipeline
 from app.schema.models import (
     Answer,
     CitedPassage,
@@ -44,23 +46,19 @@ def call_router(
     include_contexts: bool = False,
 ) -> Answer:
     """Call answer_routed with the decision and each pipeline replaced by a fake."""
-    monkeypatch.setattr(question_router, "list_datasets", lambda conn, cid: datasets or DATASETS)
-    monkeypatch.setattr(
-        question_router, "build_decision_client",
+    patch_routes(monkeypatch, "list_datasets", lambda conn, cid: datasets or DATASETS)
+    patch_routes(monkeypatch, "build_decision_client",
         lambda settings: object() if client == "configured" else None,
     )
-    monkeypatch.setattr(question_router, "classify_question", lambda *args, **kwargs: decision)
-    monkeypatch.setattr(question_router, "ready_documents", lambda conn, cid: [])
-    monkeypatch.setattr(question_router, "build_plan_llm", _PlanLLM.build)
-    monkeypatch.setattr(
-        question_router, "answer_from_dataset",
+    patch_routes(monkeypatch, "classify_question", lambda *args, **kwargs: decision)
+    patch_routes(monkeypatch, "ready_documents", lambda conn, cid: [])
+    patch_routes(monkeypatch, "build_plan_llm", _PlanLLM.build)
+    patch_routes(monkeypatch, "answer_from_dataset",
         table or (lambda **kwargs: _Table("12 from the table")),
     )
-    monkeypatch.setattr(
-        question_router,
-        "answer_documents",
+    patch_routes(monkeypatch, "answer_documents",
         documents
-        or (lambda conn, emb, cid, body, include, settings: document_answer(f"docs: {body.query}")),
+        or (lambda c, e, i, body, inc, s, **_: document_answer(f"docs: {body.query}")),
     )
     return question_router.answer_routed(
         db=None,  # type: ignore[arg-type]
@@ -148,7 +146,7 @@ def test_sql_route_with_no_table_named_asks_which_table(monkeypatch: Any) -> Non
         monkeypatch, RouteDecision(route="sql"), datasets=[*DATASETS, second],
         documents=_no_documents,
     )
-    assert answer.answer.startswith(question_router.NAME_A_TABLE)
+    assert answer.answer.startswith(sql_pipeline.NAME_A_TABLE)
     assert "1. sales.xlsx (Jan)" in answer.answer and "2. costs.csv (Feb)" in answer.answer
     assert "d_aaa" not in answer.answer
 
@@ -156,8 +154,7 @@ def test_sql_route_with_no_table_named_asks_which_table(monkeypatch: Any) -> Non
 def test_multistep_route_uses_the_multistep_pipeline(monkeypatch: Any) -> None:
     """A multistep decision goes to plan-and-execute, not to plain document search."""
     seen: list[str] = []
-    monkeypatch.setattr(
-        question_router, "_answer_multistep",
+    patch_routes(monkeypatch, "answer_multistep",
         lambda *args: seen.append("multistep") or document_answer("combined"),
     )
     answer = call_router(monkeypatch, RouteDecision(route="multistep"))
@@ -193,9 +190,8 @@ def run_plan_route(
 ) -> tuple[Answer, list[Any]]:
     """Route a multistep question through a fixed plan; return the answer and step results."""
     seen: list[Any] = []
-    monkeypatch.setattr(question_router, "plan_question", lambda *args: plan)
-    monkeypatch.setattr(
-        question_router, "synthesize",
+    patch_routes(monkeypatch, "plan_question", lambda *args: plan)
+    patch_routes(monkeypatch, "synthesize",
         lambda llm, question, results: seen.extend(results) or "final",
     )
     answer = call_router(
@@ -211,7 +207,7 @@ def test_bridge_step_gets_the_table_value(monkeypatch: Any) -> None:
         monkeypatch,
         bridge_plan(),
         table=lambda **kwargs: _Table("Computed from the table:\n\nSYN-1", value="SYN-1"),
-        documents=lambda conn, emb, cid, body, include, settings: (
+        documents=lambda c, e, i, body, inc, s, **_: (
             asked.append(body.query) or cited_answer("Health data [1]")
         ),
     )
@@ -249,7 +245,7 @@ def test_not_found_step_blocks_the_next_step(monkeypatch: Any) -> None:
         monkeypatch,
         bridge_plan(),
         table=lambda **kwargs: None,
-        documents=lambda conn, emb, cid, body, include, settings: (
+        documents=lambda c, e, i, body, inc, s, **_: (
             asked.append(body.query) or cited_answer("x")
         ),
     )
@@ -262,7 +258,7 @@ def test_document_step_without_evidence_is_not_found(monkeypatch: Any) -> None:
     plan = QueryPlan(steps=[PlanStep(id=1, question="Insurer?", source="documents")])
     _, results = run_plan_route(
         monkeypatch, plan, table=None,
-        documents=lambda conn, emb, cid, body, include, settings: document_answer("no evidence"),
+        documents=lambda c, e, i, body, inc, s, **_: document_answer("no evidence"),
     )
     assert [result.status for result in results] == ["not_found"]
 
@@ -276,12 +272,12 @@ def test_multistep_returns_each_document_step_passage_once(monkeypatch: Any) -> 
             PlanStep(id=2, question="Where?", source="documents"),
         ]
     )
-    monkeypatch.setattr(question_router, "plan_question", lambda *args: plan)
-    monkeypatch.setattr(question_router, "synthesize", lambda llm, question, results: "final")
+    patch_routes(monkeypatch, "plan_question", lambda *args: plan)
+    patch_routes(monkeypatch, "synthesize", lambda llm, question, results: "final")
     documents = shared.model_copy(update={"retrieved_contexts": shared.sources})
     answer = call_router(
         monkeypatch, RouteDecision(route="multistep"),
-        documents=lambda conn, emb, cid, body, include, settings: documents, include_contexts=True,
+        documents=lambda c, e, i, body, inc, s, **_: documents, include_contexts=True,
     )
     assert answer.retrieved_contexts == shared.sources
 
@@ -292,11 +288,11 @@ def test_failed_plan_is_a_502_never_a_document_answer(monkeypatch: Any) -> None:
     def broken(*args: Any) -> QueryPlan:
         raise RuntimeError("down")
 
-    monkeypatch.setattr(question_router, "plan_question", broken)
+    patch_routes(monkeypatch, "plan_question", broken)
     with pytest.raises(HTTPException) as caught:
         call_router(monkeypatch, RouteDecision(route="multistep"), documents=_no_documents)
     assert caught.value.status_code == 502
-    assert caught.value.detail == question_router.PLAN_FAILED
+    assert caught.value.detail == multistep_pipeline.PLAN_FAILED
 
 
 def test_missing_key_uses_documents(monkeypatch: Any) -> None:
@@ -308,15 +304,13 @@ def test_missing_key_uses_documents(monkeypatch: Any) -> None:
 def test_no_tables_skips_the_decision_model(monkeypatch: Any) -> None:
     """A collection with no tables is answered from the documents without calling the model."""
     calls: list[str] = []
-    monkeypatch.setattr(question_router, "list_datasets", lambda conn, cid: [])
-    monkeypatch.setattr(question_router, "ready_documents", lambda conn, cid: [])
-    monkeypatch.setattr(
-        question_router, "classify_question",
+    patch_routes(monkeypatch, "list_datasets", lambda conn, cid: [])
+    patch_routes(monkeypatch, "ready_documents", lambda conn, cid: [])
+    patch_routes(monkeypatch, "classify_question",
         lambda *args: calls.append("called") or RouteDecision(route="sql"),
     )
-    monkeypatch.setattr(
-        question_router, "answer_documents",
-        lambda conn, emb, cid, body, include, settings: document_answer("from documents"),
+    patch_routes(monkeypatch, "answer_documents",
+        lambda c, e, i, body, inc, s, **_: document_answer("from documents"),
     )
     question_router.answer_routed(
         db=None,  # type: ignore[arg-type]
@@ -340,11 +334,11 @@ def test_each_plan_call_uses_its_thinking_level(monkeypatch: Any) -> None:
             ),
         ]
     )
-    monkeypatch.setattr(question_router, "plan_question", lambda *args: plan)
+    patch_routes(monkeypatch, "plan_question", lambda *args: plan)
     monkeypatch.setattr(_PlanLLM, "levels", [])
     call_router(
         monkeypatch, RouteDecision(route="multistep"),
-        documents=lambda conn, emb, cid, body, include, settings: cited_answer("SYN-1 [1]"),
+        documents=lambda c, e, i, body, inc, s, **_: cited_answer("SYN-1 [1]"),
     )
     settings = get_settings()
     synthesis, plan_level = settings.plan_synthesis_thinking_level, settings.plan_thinking_level
@@ -374,11 +368,10 @@ def test_planner_sees_the_fields_inside_list_columns(monkeypatch) -> None:
         )
     ]
 
-    monkeypatch.setattr(
-        question_router, "nested_column_notes",
+    patch_routes(monkeypatch, "nested_column_notes",
         lambda conn, table: {"items": "list of records with fields sku, qty"},
     )
-    described = question_router._planning_datasets(Mock(), datasets)
+    described = multistep_pipeline._planning_datasets(Mock(), datasets)
     assert described[0].columns == [
         "order_id", "items (list of records with fields sku, qty)", "customer.city",
     ]
@@ -397,10 +390,10 @@ def test_joined_table_step_loads_every_table(monkeypatch) -> None:
         seen.update(kwargs)
         return SimpleNamespace(answer="Tents", value="Tents")
 
-    monkeypatch.setattr(question_router, "answer_from_datasets", fake)
-    monkeypatch.setattr(question_router, "build_plan_llm", lambda *args: Mock())
+    patch_routes(monkeypatch, "answer_from_datasets", fake)
+    patch_routes(monkeypatch, "build_plan_llm", lambda *args: Mock())
     step = PlanStep(id=1, question="Top category?", source="table", table_number=1, join_tables=[2])
-    result = question_router._table_step(Mock(), Mock(), uuid4(), step, {}, datasets)
+    result = multistep_pipeline._table_step(Mock(), Mock(), uuid4(), step, {}, datasets)
     assert result.status == "ok"
     assert seen["tables"] == [("orders", "d_1"), ("inventory", "d_2")]
 
@@ -409,9 +402,47 @@ def test_ask_passes_the_routers_multihop_flag_to_document_search(monkeypatch: An
     """A hybrid decision with multihop reaches document search with body.multihop set."""
     seen: dict[str, Any] = {}
 
-    def documents(conn, embedder, collection_id, body, include_contexts, settings):
+    def documents(conn, embedder, collection_id, body, include_contexts, settings, split=True):
         seen["multihop"] = body.multihop
         return document_answer("from the documents")
 
     call_router(monkeypatch, RouteDecision(route="hybrid", multihop=True), documents=documents)
     assert seen == {"multihop": True}
+
+
+TWO_TABLES = [
+    *DATASETS,
+    DatasetSummary(
+        table_name="d_bbb", sheet_name="Staff", filename="staff.csv", columns=["item", "owner"]
+    ),
+]
+
+
+def test_sql_route_joins_the_second_table_in_one_query(monkeypatch: Any) -> None:
+    """2026-12-08 (owner): a two-table question is one joined query, never the planner."""
+    joined: list[dict] = []
+
+    def fake_joined(**kwargs: Any) -> _Table:
+        joined.append(kwargs)
+        return _Table("joined answer")
+
+    def no_plan(*args: Any, **kwargs: Any) -> None:
+        raise AssertionError("a tables-only question must not be planned")
+
+    patch_routes(monkeypatch, "answer_from_datasets", fake_joined)
+    patch_routes(monkeypatch, "plan_question", no_plan)
+    single = Mock(side_effect=AssertionError("the joined query replaces the one-table query"))
+    decision = RouteDecision(route="sql", dataset_number=2, join_dataset_number=1)
+    answer = call_router(monkeypatch, decision, datasets=TWO_TABLES, table=single)
+    assert (answer.route, answer.answer) == ("sql", "joined answer")
+    assert len(joined) == 1
+    assert joined[0]["tables"] == [("staff", "d_bbb"), ("sales", "d_aaa")]
+
+
+def test_sql_route_without_a_join_uses_one_table(monkeypatch: Any) -> None:
+    """No join table: the one-table query runs and the joined query is never called."""
+    patch_routes(monkeypatch, "answer_from_datasets", Mock(side_effect=AssertionError("no join"))
+    )
+    decision = RouteDecision(route="sql", dataset_number=1)
+    answer = call_router(monkeypatch, decision, datasets=TWO_TABLES)
+    assert answer.answer == "12 from the table"

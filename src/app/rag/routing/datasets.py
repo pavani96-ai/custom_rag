@@ -5,7 +5,7 @@ from pathlib import PurePath
 from uuid import UUID
 
 from app.db.database import Db
-from app.rag.structured.flatten import MAIN_TABLE, safe_name
+from app.rag.structured.table_ingest import MAIN_TABLE, safe_name
 from app.schema.models import DatasetSummary
 
 

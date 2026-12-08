@@ -8,6 +8,7 @@ from opensearchpy import NotFoundError, OpenSearch
 
 from app.config.settings import Settings
 from app.exception_handling.exceptions import IndexingError
+from app.rag.ingestion.keyword import REFERENCE_SECTION
 
 
 @contextmanager
@@ -72,21 +73,24 @@ def _document_order() -> list[dict]:
     ]
 
 
-# Page size when reading every chunk of one document (summaries, graph builds).
-ALL_CHUNKS_PAGE = 500
-
-
 def load_all_chunks(
-    client: OpenSearch, document_id: str, settings: Settings
+    client: OpenSearch, document_id: str, settings: Settings, skip_references: bool = False,
 ) -> list[tuple[str, str]]:
     """Return every (chunk_id, text) of one document in document order, with no cap.
 
     Pages with search_after; the chunk ID breaks ties, so the order is stable. [] if no index.
+    With skip_references, reference-list chunks are left out (the graph reads no bibliography).
     """
     sort = [*_document_order(), {"metadata.chunk_id.keyword": {"order": "asc"}}]
+    query: dict = {"bool": {"filter": [
+        {"term": {"metadata.source_document_id.keyword": document_id}}
+    ]}}
+    if skip_references:
+        query["bool"]["must_not"] = [REFERENCE_SECTION]
     body: dict = {
-        "size": ALL_CHUNKS_PAGE, "_source": [settings.opensearch_text_field, "metadata.chunk_id"],
-        "query": {"term": {"metadata.source_document_id.keyword": document_id}}, "sort": sort,
+        "size": settings.opensearch_page_size,
+        "_source": [settings.opensearch_text_field, "metadata.chunk_id"],
+        "query": query, "sort": sort,
     }
     chunks: list[tuple[str, str]] = []
     while True:
@@ -95,7 +99,7 @@ def load_all_chunks(
         except NotFoundError:
             return []
         chunks += [_chunk_pair(hit, settings) for hit in hits]
-        if len(hits) < ALL_CHUNKS_PAGE:
+        if len(hits) < settings.opensearch_page_size:
             return chunks
         body["search_after"] = hits[-1]["sort"]
 
@@ -145,3 +149,21 @@ def delete_document_chunks(client: OpenSearch, document_id: str, settings: Setti
     except NotFoundError:
         return 0
     return int(result.get("deleted", 0))
+
+
+def delete_chunk_ids(client: OpenSearch, chunk_ids: set[str], settings: Settings) -> int:
+    """Delete the chunks with these IDs and return the count. Nothing to delete returns 0."""
+    ids = sorted(chunk_ids)
+    deleted = 0
+    step = settings.opensearch_delete_batch
+    for start in range(0, len(ids), step):
+        batch = ids[start:start + step]
+        try:
+            result = client.delete_by_query(
+                index=settings.opensearch_index_name,
+                body={"query": {"ids": {"values": batch}}}, refresh=True,
+            )
+        except NotFoundError:
+            return deleted
+        deleted += int(result.get("deleted", 0))
+    return deleted

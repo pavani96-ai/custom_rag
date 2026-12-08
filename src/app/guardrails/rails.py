@@ -23,9 +23,8 @@ from nemoguardrails.rails.llm.options import RailStatus, RailType
 from app.config.settings import Settings
 from app.guardrails.provider import register_guard_provider
 from app.observability import get_logger
-from app.observability.langfuse_tracing import record_step
-from app.observability.llm_usage import llm_stage
-from app.observability.tracing import timed_stage
+from app.observability.metrics import llm_stage
+from app.observability.tracing import record_step, timed_stage
 from app.utils.fingerprint import fingerprint
 
 logger = get_logger(__name__)

@@ -144,6 +144,11 @@ class Settings(BaseSettings):
     # Vector size of the chunk index. Changing it needs a new index name and a re-ingest.
     jina_embedding_dimension: int = Field(512, validation_alias="JINA_EMBEDDING_DIMENSION")
     jina_rerank_model: str = Field("jina-reranker-v3.5", validation_alias="JINA_RERANK_MODEL")
+    # Rerank calls hit by Jina's per-minute token limit (HTTP 429), a timeout, or a dropped
+    # connection are retried this many times in all, waiting about base, 2x base, 4x base seconds
+    # (with jitter) in between (2026-12-08: a 100k tokens/min key allows about 10 reranks/min).
+    rerank_retry_attempts: int = Field(4, ge=1, le=8, validation_alias="RERANK_RETRY_ATTEMPTS")
+    rerank_retry_base_s: float = Field(5.0, ge=0, validation_alias="RERANK_RETRY_BASE_S")
     # Gemini bills input tokens served from its prompt cache at this share of the input price
     # (0.1 for Gemini 2.5 and later). Used only to price calls in the usage log.
     gemini_cached_input_price_factor: float = Field(
@@ -158,9 +163,22 @@ class Settings(BaseSettings):
         24000, ge=1000, validation_alias="ANSWER_CONTEXT_MAX_CHARS"
     )
     # Neighbor chunks: for the NEIGHBOR_TOP_N best reranked passages, also send the NEIGHBOR_CHUNKS
-    # chunks before and after each (0 turns it off), while the text cap allows.
+    # chunks before and after each (0 turns it off). A passage keeps its neighbors ahead of
+    # lower-ranked passages within the text cap. Multihop questions use NEIGHBOR_CHUNKS_MULTIHOP.
     neighbor_chunks: int = Field(1, ge=0, le=3, validation_alias="NEIGHBOR_CHUNKS")
-    neighbor_top_n: int = Field(5, ge=1, le=20, validation_alias="NEIGHBOR_TOP_N")
+    neighbor_chunks_multihop: int = Field(
+        1, ge=0, le=3, validation_alias="NEIGHBOR_CHUNKS_MULTIHOP"
+    )
+    neighbor_top_n: int = Field(10, ge=1, le=20, validation_alias="NEIGHBOR_TOP_N")
+    # A passage this long or longer gets no neighbors: a long (Docling) chunk holds its context.
+    neighbor_max_passage_chars: int = Field(
+        1000, ge=0, validation_alias="NEIGHBOR_MAX_PASSAGE_CHARS"
+    )
+    # Spread search (questions across several documents, 2026-12-08): candidates fetched from
+    # each ready text document. Reranking then keeps the best of them in rank order.
+    spread_candidates_per_document: int = Field(
+        8, ge=1, le=40, validation_alias="SPREAD_CANDIDATES_PER_DOCUMENT"
+    )
 
     # ---------------------------------------------------------------------------------------
     # OpenSearch chunk index layout. Changing any of these needs a new index name and re-ingest
@@ -178,6 +196,12 @@ class Settings(BaseSettings):
         256, validation_alias="OPENSEARCH_HNSW_EF_CONSTRUCTION"
     )
     opensearch_hnsw_m: int = Field(48, validation_alias="OPENSEARCH_HNSW_M")
+    # Page size when reading every chunk of one document (summaries, graph builds).
+    opensearch_page_size: int = Field(500, ge=1, le=10_000, validation_alias="OPENSEARCH_PAGE_SIZE")
+    # Chunk IDs per delete request when old or partly written chunks are removed by ID.
+    opensearch_delete_batch: int = Field(
+        1000, ge=1, le=10_000, validation_alias="OPENSEARCH_DELETE_BATCH"
+    )
 
     # ---------------------------------------------------------------------------------------
     # Gemini: API key and models for answers and the offline eval judge
@@ -195,6 +219,9 @@ class Settings(BaseSettings):
     gemini_summary_model: str = Field(
         "gemini-3.5-flash-lite", validation_alias="GEMINI_SUMMARY_MODEL"
     )
+    # Document titles at ingest (LlamaIndex TitleExtractor, small model): chunks read from the
+    # start of each text document. Titles feed the router's document choice and the answer.
+    title_extract_nodes: int = Field(5, ge=1, le=20, validation_alias="TITLE_EXTRACT_NODES")
     # Offline eval judge: writes eval questions and grades answers. Differs from gemini_model.
     gemini_judge_model: str = Field("gemini-4-hydrogen", validation_alias="GEMINI_JUDGE_MODEL")
     # Set: the offline eval judge is this OpenAI model (OPENAI_API_KEY), a different model family
@@ -237,6 +264,9 @@ class Settings(BaseSettings):
     # ---------------------------------------------------------------------------------------
     # 60 is the usual RRF constant; a smaller value gives a branch's top ranks more pull.
     retrieval_rrf_k: int = Field(60, ge=1, validation_alias="RETRIEVAL_RRF_K")
+    # Vector 0.3 / keyword 0.7, rechecked 2026-12-08 (owner kept it): on 56 novel questions, gold
+    # quotes in the answer context were 87/94 at 0.3/0.7, 83/94 at 0.5/0.5, 82/94 at 0.7/0.3
+    # (single-fact questions 20, 19, 17 of 20: exact names and words favor keyword search).
     retrieval_vector_weight: float = Field(0.3, validation_alias="RETRIEVAL_VECTOR_WEIGHT")
     retrieval_keyword_weight: float = Field(0.7, validation_alias="RETRIEVAL_KEYWORD_WEIGHT")
     # Third branch: chunks found through the knowledge graph. Weight 0 turns the branch off
@@ -253,37 +283,13 @@ class Settings(BaseSettings):
     graph_max_paths_per_chunk: int = Field(10, ge=1, validation_alias="GRAPH_MAX_PATHS_PER_CHUNK")
     # Model that reads each chunk for entities. Empty means GEMINI_SUMMARY_MODEL (small, cheap).
     graph_extract_model: str = Field("", validation_alias="GRAPH_EXTRACT_MODEL")
-    # Collection communities (broad route): smallest community kept, and parallel model calls
-    # for building reports and for the map step.
-    graph_community_min_size: int = Field(3, ge=2, validation_alias="GRAPH_COMMUNITY_MIN_SIZE")
-    # What one community report reads and writes: passages, characters per passage, and words.
-    graph_community_chunks: int = Field(12, ge=1, validation_alias="GRAPH_COMMUNITY_CHUNKS")
-    graph_community_chunk_chars: int = Field(
-        1200, ge=100, validation_alias="GRAPH_COMMUNITY_CHUNK_CHARS"
-    )
-    graph_community_report_words: int = Field(
-        250, ge=50, validation_alias="GRAPH_COMMUNITY_REPORT_WORDS"
-    )
-    graph_global_workers: int = Field(8, ge=1, le=32, validation_alias="GRAPH_GLOBAL_WORKERS")
-    # Per-call timeout of the broad route's map step (one small-model call per report).
-    graph_broad_map_timeout_ms: int = Field(
-        60_000, ge=1000, validation_alias="GRAPH_BROAD_MAP_TIMEOUT_MS"
-    )
-    # Seconds the worker waits after a document is indexed before rebuilding the collection's
-    # communities, so a batch of uploads triggers one rebuild.
-    graph_communities_delay_s: int = Field(
-        60, ge=0, validation_alias="GRAPH_COMMUNITIES_DELAY_S"
-    )
-    # Broad route (GraphRAG v2 cookbook, on trial 2026-12-07): the router may send broad and
-    # thematic questions to collection-wide community reports. Off: the route is not offered.
-    graph_broad_route: bool = Field(False, validation_alias="GRAPH_BROAD_ROUTE")
-    # Entities matched to a broad question (the cookbook's similarity_top_k) and community
-    # reports read for it.
-    graph_broad_entities: int = Field(20, ge=1, validation_alias="GRAPH_BROAD_ENTITIES")
-    graph_broad_communities: int = Field(12, ge=1, validation_alias="GRAPH_BROAD_COMMUNITIES")
-    # Most communities kept for a whole collection.
-    graph_collection_community_max: int = Field(
-        200, ge=1, validation_alias="GRAPH_COLLECTION_COMMUNITY_MAX"
+    # An off_topic choice at or above this router confidence is refused at once, with no search
+    # (owner, 2026-12-08). Below it the question goes to document search, whose answer prompt
+    # still refuses an off-topic question (OFF_TOPIC_RULE). 0.9: in a replay of the 155 v4
+    # questions the router judged about 40 questions on novel characters off_topic at up to 0.85,
+    # and the real off-topic ones at 0.90 to 1.00.
+    router_off_topic_min_confidence: float = Field(
+        0.9, ge=0, le=1, validation_alias="ROUTER_OFF_TOPIC_MIN_CONFIDENCE"
     )
     # Celery ingest tasks: retries after a transient failure, and the first backoff in seconds.
     worker_task_retries: int = Field(2, ge=0, le=10, validation_alias="WORKER_TASK_RETRIES")
@@ -352,6 +358,20 @@ class Settings(BaseSettings):
     plan_synthesis_thinking_level: ThinkingLevel = Field(
         "low", validation_alias="PLAN_SYNTHESIS_THINKING_LEVEL"
     )
+    # Multi-part questions (router multihop "yes", not spread): a small model splits the question
+    # into at most QUESTION_SPLIT_MAX_PARTS short search questions; each is searched for
+    # QUESTION_PART_CANDIDATES candidates and reranked on its own, and the rankings are taken in
+    # turn with the whole question's. 2026-12-08: seven novel misses ranked 44 to past 200 for the
+    # whole question (under any vector/keyword weights) and 1 to 7 for the part on its own.
+    # QUESTION_SPLIT_MODEL empty means GEMINI_SUMMARY_MODEL.
+    question_split_enabled: bool = Field(True, validation_alias="QUESTION_SPLIT_ENABLED")
+    question_split_max_parts: int = Field(
+        4, ge=1, le=6, validation_alias="QUESTION_SPLIT_MAX_PARTS"
+    )
+    question_part_candidates: int = Field(
+        20, ge=1, le=100, validation_alias="QUESTION_PART_CANDIDATES"
+    )
+    question_split_model: str = Field("", validation_alias="QUESTION_SPLIT_MODEL")
     # Model that rewrites a follow-up into a question that stands on its own, before routing.
     # Empty means GEMINI_SUMMARY_MODEL. Called only when the turn has earlier messages.
     rewrite_model: str = Field("", validation_alias="REWRITE_MODEL")

@@ -8,21 +8,19 @@ from opensearchpy import OpenSearch
 from app.config.settings import Settings, get_settings
 from app.db.database import Db, connect_db
 from app.observability import get_logger
-from app.observability.langfuse_tracing import job_trace
 from app.observability.metrics import record_job_outcome
-from app.rag.graph.build import build_document_graph
-from app.rag.graph.collection_communities import build_collection_communities
+from app.observability.tracing import job_trace
+from app.rag.ingestion.graph_build import build_document_graph
 from app.rag.ingestion.indexing import IndexJob, index_document
 from app.rag.providers.embedder import JinaEmbedder
 from app.rag.storage.document_storage import build_storage
 from app.rag.storage.vectorstore import search_client
-from app.rag.structured.parse import is_table_file
+from app.rag.structured.table_ingest import is_table_file
 from app.workers.celery_app import celery_app
 
 logger = get_logger(__name__)
 INDEX_TASK_NAME = "ingestion.index_document"
 GRAPH_TASK_NAME = "ingestion.build_graph"
-COMMUNITIES_TASK_NAME = "ingestion.build_collection_communities"
 
 
 @celery_app.task(name="ingestion.heartbeat")
@@ -96,46 +94,6 @@ def build_graph_task(document_id: str, collection_id: str) -> str:
         record_job_outcome(GRAPH_TASK_NAME, "raised")
         raise
     record_job_outcome(GRAPH_TASK_NAME, "completed")
-    _queue_communities(collection_id, settings)
-    return outcome
-
-
-def _queue_communities(collection_id: str, settings: Settings) -> None:
-    """Queue the collection's community rebuild when the broad route is on (errors logged)."""
-    if not settings.graph_broad_route:
-        return
-    try:
-        build_collection_communities_task.apply_async(
-            (collection_id,), countdown=settings.graph_communities_delay_s
-        )
-    except Exception:
-        logger.exception("communities_queue_failed", collection_id=collection_id)
-
-
-@celery_app.task(
-    name=COMMUNITIES_TASK_NAME, soft_time_limit=get_settings().graph_build_timeout_s,
-    autoretry_for=(OSError,), retry_backoff=get_settings().worker_retry_backoff_s,
-    max_retries=get_settings().worker_task_retries,
-)
-def build_collection_communities_task(collection_id: str) -> str:
-    """Rebuild the collection's community reports (broad route) unless its graphs are unchanged.
-
-    One rebuild runs per collection at a time; a queued one then finds the reports current.
-    """
-    settings = get_settings()
-    try:
-        with (
-            job_trace("graph-communities", {}, metadata={"collection_id": collection_id}) as trace,
-            _task_clients(settings) as (db, search),
-        ):
-            _lock_document(db, f"communities:{collection_id}")
-            outcome = build_collection_communities(search, settings, collection_id)
-            trace.finish({"outcome": outcome})
-    except Exception:
-        logger.exception("graph_communities_failed", collection_id=collection_id)
-        record_job_outcome(COMMUNITIES_TASK_NAME, "raised")
-        raise
-    record_job_outcome(COMMUNITIES_TASK_NAME, "completed")
     return outcome
 
 
@@ -150,6 +108,5 @@ def _task_clients(settings: Settings) -> Iterator[tuple[Db, OpenSearch]]:
 
 
 def _lock_document(db: Db, document_id: str) -> None:
-    """Serialize workers for one key (a document, or a collection's communities) until the
-    task connection closes."""
+    """Serialize workers for one document until the task connection closes."""
     db.execute("SELECT pg_advisory_lock(hashtextextended(%s, 0))", (document_id,))

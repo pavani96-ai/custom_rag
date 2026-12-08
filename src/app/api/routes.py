@@ -18,7 +18,6 @@ from app.api.answer_pipeline import (
     chat_events,
     open_chat_turn,
     routed_chat_events,
-    search_reranked,
 )
 from app.api.auth import (
     authorize_collection,
@@ -53,13 +52,19 @@ from app.db.jobs import job_status
 from app.exception_handling.exceptions import StorageError
 from app.guardrails.leaks import has_leak
 from app.guardrails.rails import check_answer, start_question_check
-from app.guardrails.refusals import ANSWER_REFUSAL, QUESTION_REFUSAL
-from app.observability import get_logger
-from app.observability.langfuse_tracing import RequestTrace, start_request_trace
-from app.observability.sql_capture import capture_sql
-from app.observability.timing import StageClock
+from app.guardrails.refusals import ANSWER_REFUSAL, QUESTION_REFUSAL, answer_outcome
+from app.observability import get_logger, log_context_value
+from app.observability.metrics import record_answer_outcome
+from app.observability.tracing import (
+    RequestTrace,
+    StageClock,
+    capture_sql,
+    parse_frame,
+    start_request_trace,
+)
 from app.rag.providers.embedder import Embedder, get_embedder
 from app.rag.routing.rewriter import rewrite_question
+from app.rag.services.hybrid_pipeline import search_reranked
 from app.rag.storage.document_storage import ObjectStorage, get_storage
 from app.schema.models import (
     Answer,
@@ -82,6 +87,12 @@ from app.schema.models import (
 logger = get_logger(__name__)
 
 router = APIRouter()
+
+
+@router.get("/health")
+def health() -> dict[str, str]:
+    """Report that the API process is running."""
+    return {"status": "ok"}
 
 
 @router.post(
@@ -220,12 +231,14 @@ def ask_collection(
         question = rewrite_question(settings, body.query, history, summary, catalog)
         if not verdict.result().allowed:
             logger.warning("guard_blocked", rail="question_rail", route="ask")
+            _record_outcome(trace, "blocked", answer_outcome(QUESTION_REFUSAL))
             trace.end(QUESTION_REFUSAL, metadata={"blocked": "question"})
             return Answer(answer=QUESTION_REFUSAL, sources=[])
         asked = SearchIn(query=question, top_k=body.top_k)
         with capture_sql() as queries:
             answer = answer_routed(db, embedder, collection_id, asked, include_contexts, settings)
         answer = _checked_answer(settings, body.query, answer)
+    _record_outcome(trace, answer.route or "hybrid", answer_outcome(answer.answer))
     trace.end(
         answer.answer,
         metadata={
@@ -284,8 +297,34 @@ def chat_stream(
         clock,
     )
     return StreamingResponse(
-        trace.stream(events), media_type="text/event-stream", headers={"cache-control": "no-cache"}
+        trace.stream(_counted(events, route, trace)), media_type="text/event-stream",
+        headers={"cache-control": "no-cache"},
     )
+
+
+def _counted(frames: Iterator[str], route: str, trace: RequestTrace) -> Iterator[str]:
+    """Pass a chat turn's frames through, recording its outcome from the done or error frame."""
+    for frame in frames:
+        event, data = _final_frame(frame)
+        if event == "done":
+            _record_outcome(trace, route, answer_outcome(str(data.get("answer", ""))))
+        elif event == "error":
+            _record_outcome(trace, route, "error")
+        yield frame
+
+
+def _final_frame(frame: str) -> tuple[str, dict]:
+    """Return the event and data of a done or error frame; ("", {}) for any other frame."""
+    if not frame.startswith(("event: done", "event: error")):
+        return "", {}
+    return parse_frame(frame)
+
+
+def _record_outcome(trace: RequestTrace, route: str, outcome: str) -> None:
+    """Count how the answer ended and score the trace with its route and outcome."""
+    record_answer_outcome(route, outcome)
+    trace.score("route", route)
+    trace.score("outcome", outcome)
 
 
 def _route_turn(
@@ -320,7 +359,7 @@ def _turn_events(
         )
     return chat_events(
         db, embedder, collection_id, workspace_id, body, settings, user_id, turn=turn,
-        search_query=search.query, multihop=search.multihop, clock=clock,
+        search_query=search.query, multihop=search.multihop, clock=clock, search=search,
     )
 
 
@@ -331,8 +370,13 @@ def _trace(
     return start_request_trace(
         name, question, user_id=str(user_id),
         session_id=None if conversation_id is None else str(conversation_id),
-        metadata={"collection_id": str(collection_id)},
+        metadata={"collection_id": str(collection_id), "request_id": _request_id()},
     )
+
+
+def _request_id() -> str:
+    """Return the request's ID (the x-request-id header or a new one), to find its trace."""
+    return log_context_value("request_id")
 
 
 @contextmanager

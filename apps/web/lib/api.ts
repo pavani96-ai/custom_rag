@@ -160,6 +160,16 @@ export async function listCollections(
   return requestJson<CollectionSummary[]>(`${base}/workspaces/${workspaceId}/collections`, {});
 }
 
+/** Return the title of one collection in the workspace, or "" when it is not listed. */
+export async function collectionTitle(
+  base: string,
+  workspaceId: string,
+  collectionId: string,
+): Promise<string> {
+  const collections = await listCollections(base, workspaceId);
+  return collections.find((collection) => collection.id === collectionId)?.title ?? "";
+}
+
 /** List the user's saved conversations in the collection, newest first. */
 export async function listConversations(
   base: string,

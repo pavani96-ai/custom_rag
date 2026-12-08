@@ -108,6 +108,7 @@ export default function Home() {
   const [picked, setPicked] = useState<File[]>([]);
   const [collections, setCollections] = useState<CollectionSummary[]>([]);
   const [listError, setListError] = useState<string | null>(null);
+  const [listLoaded, setListLoaded] = useState(false);
 
   /** Load the workspace's collections into the list. A failure shows a message, not a crash. */
   async function refreshCollections(): Promise<void> {
@@ -117,6 +118,8 @@ export default function Home() {
       setListError(null);
     } catch (caught) {
       setListError(caught instanceof Error ? caught.message : "Collections could not load.");
+    } finally {
+      setListLoaded(true);
     }
   }
 
@@ -183,7 +186,8 @@ export default function Home() {
         <section className="collections" aria-label="Your collections">
           <h2>Your collections</h2>
           {listError ? <p role="alert">{listError}</p> : null}
-          {collections.length === 0 && !listError ? (
+          {!listLoaded ? <p className="empty">Loading collections…</p> : null}
+          {listLoaded && collections.length === 0 && !listError ? (
             <p className="empty">No collections yet. Create one to start asking questions.</p>
           ) : null}
           {collections.length > 0 ? (

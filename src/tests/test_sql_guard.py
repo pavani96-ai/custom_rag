@@ -27,6 +27,10 @@ PARAMS = {"sku": "A1", "ids": [1, 2]}
             'SELECT a FROM ds."d_main" AS t UNION SELECT a FROM ds."d_items" AS items',
         ),
         (
+            "SELECT ticker FROM t ORDER BY buybacks DESC NULLS LAST LIMIT 1",
+            'SELECT ticker FROM ds."d_main" AS t ORDER BY buybacks DESC NULLS LAST LIMIT 1',
+        ),
+        (
             "SELECT region, ROUND(AVG(amount), 2) FROM t GROUP BY region",
             'SELECT region, ROUND(CAST(AVG(amount) AS DECIMAL), 2) FROM ds."d_main" AS t '
             "GROUP BY region",

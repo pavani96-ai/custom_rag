@@ -4,10 +4,11 @@ from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
+from route_patches import patch_routes
 
 from app.api import answer_pipeline
 from app.observability import tracing
-from app.observability.timing import StageClock
+from app.observability.tracing import StageClock
 
 
 def test_unreached_stage_has_no_elapsed_time() -> None:
@@ -32,8 +33,8 @@ def test_first_mark_for_a_stage_is_kept() -> None:
 def test_turn_logs_timing_fields(monkeypatch) -> None:  # type: ignore[no-untyped-def]
     """A streamed turn logs retrieval and first-token times with the conversation ID only."""
     logger = Mock()
-    monkeypatch.setattr(answer_pipeline, "logger", logger)
-    monkeypatch.setattr(answer_pipeline, "persist_turn", lambda *args: "message-id")
+    patch_routes(monkeypatch, "logger", logger)
+    patch_routes(monkeypatch, "persist_turn", lambda *args: "message-id")
     clock = StageClock()
     clock.mark("retrieval")
     conversation_id = uuid4()

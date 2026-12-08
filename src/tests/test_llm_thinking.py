@@ -8,11 +8,13 @@ from uuid import uuid4
 import pytest
 from llama_index.core.llms import MockLLM
 from pydantic import ValidationError
+from route_patches import patch_routes
 
-from app.api import answer_pipeline, question_router
+from app.api import answer_pipeline
 from app.config.settings import Settings
 from app.rag.providers import llm
-from app.rag.routing import rewriter, summary
+from app.rag.routing import rewriter
+from app.rag.services import sql_pipeline, summary_pipeline
 
 
 def test_thinking_config_sets_the_level() -> None:
@@ -58,8 +60,7 @@ def test_call_thinking_levels_default_to_fast_settings() -> None:
 def test_answer_model_uses_the_answer_level(monkeypatch: pytest.MonkeyPatch) -> None:
     """The /ask and chat answer model is built with ANSWER_THINKING_LEVEL."""
     calls: list[dict[str, Any]] = []
-    monkeypatch.setattr(
-        answer_pipeline, "build_llm", lambda settings, **kwargs: calls.append(kwargs)
+    patch_routes(monkeypatch, "build_llm", lambda settings, **kwargs: calls.append(kwargs)
     )
     answer_pipeline._answer_llm(Settings(answer_thinking_level="low"))
     assert calls == [{"thinking_level": "low"}]
@@ -74,9 +75,9 @@ def test_summary_model_uses_the_summary_level(monkeypatch: pytest.MonkeyPatch) -
         calls.append(kwargs)
         return MockLLM()
 
-    monkeypatch.setattr(summary, "build_llm", build)
+    monkeypatch.setattr(summary_pipeline, "build_llm", build)
     settings = Settings(summary_thinking_level="medium", SUMMARY_ANSWER_TIMEOUT_MS=90_000)
-    summary.answer_summary(settings, "q", ["text"])
+    summary_pipeline.answer_summary(settings, "q", ["text"])
     assert calls == [
         {"model": settings.gemini_model, "thinking_level": "medium", "timeout_ms": 90_000}
     ]
@@ -100,10 +101,9 @@ def test_rewrite_model_uses_the_rewrite_level(monkeypatch: pytest.MonkeyPatch) -
 def test_table_sql_uses_the_table_level(monkeypatch: pytest.MonkeyPatch) -> None:
     """The SQL-writing model is built with TABLE_SQL_THINKING_LEVEL."""
     levels: list[str] = []
-    monkeypatch.setattr(
-        question_router, "build_plan_llm", lambda settings, level, *rest: levels.append(level)
+    patch_routes(monkeypatch, "build_plan_llm", lambda settings, level, *rest: levels.append(level)
     )
-    monkeypatch.setattr(question_router, "answer_from_dataset", lambda **kwargs: None)
+    patch_routes(monkeypatch, "answer_from_dataset", lambda **kwargs: None)
     settings = Settings(table_sql_thinking_level="minimal")
-    question_router._table_text(settings, Mock(), uuid4(), "orders", "How many?")
+    sql_pipeline.table_text(settings, Mock(), uuid4(), "orders", "How many?")
     assert levels == ["minimal"]

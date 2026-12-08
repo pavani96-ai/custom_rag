@@ -19,6 +19,7 @@ import {
   type CitedPassage,
   type ConversationSummary,
   type DocumentView,
+  collectionTitle as fetchCollectionTitle,
   deleteConversation,
   getConversation,
   listConversations,
@@ -26,6 +27,7 @@ import {
   ingestUpload,
   originalUrl,
   reingestDocument,
+  resolveWorkspaceId,
   uploadFiles,
 } from "../../lib/api";
 import {
@@ -101,6 +103,9 @@ function AnswerText({
   return (
     <div className="answer">
       {answerLines(message.content).map((line, index) => {
+        if (line.rule) {
+          return <hr key={index} className="answer-rule" />;
+        }
         const content = renderSegments(line.text, message.citations, onSelect);
         if (line.heading) {
           return (
@@ -293,6 +298,7 @@ function submitOnEnter(event: KeyboardEvent<HTMLTextAreaElement>): void {
 
 export default function ChatPage() {
   const [collectionId, setCollectionId] = useState("");
+  const [collectionTitle, setCollectionTitle] = useState("");
   const [conversations, setConversations] = useState<ConversationSummary[]>([]);
   const [activeId, setActiveId] = useState<string | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
@@ -318,6 +324,17 @@ export default function ChatPage() {
       .catch((caught: unknown) =>
         setError(caught instanceof Error ? caught.message : "Could not load conversations."),
       );
+  }, [base, collectionId]);
+
+  useEffect(() => {
+    if (!collectionId) {
+      return;
+    }
+    const workspaceId = resolveWorkspaceId(process.env.NEXT_PUBLIC_WORKSPACE_ID);
+    // The name is a label only: when it cannot load, the page works without it.
+    fetchCollectionTitle(base, workspaceId, collectionId)
+      .then(setCollectionTitle)
+      .catch(() => setCollectionTitle(""));
   }, [base, collectionId]);
 
   /** Load a saved conversation into the message list. */
@@ -448,6 +465,11 @@ export default function ChatPage() {
         <a className="back-link" href="/">
           All collections
         </a>
+        {collectionTitle ? (
+          <p className="collection-name" title={collectionTitle}>
+            {collectionTitle}
+          </p>
+        ) : null}
         <button
           type="button"
           className="button-primary new-chat"
@@ -503,10 +525,10 @@ export default function ChatPage() {
         <div className="messages" aria-live="polite">
           {messages.length === 0 ? (
             <div className="chat-empty">
-              <h1>Ask the collection</h1>
+              <h1>Ask {collectionTitle || "the collection"}</h1>
               <p className="lead">
-                Answers cite their sources. Select a highlighted number to read the passage and
-                open the page it came from.
+                Ask about the documents and tables in this collection. Answers come only from
+                them; a question they cannot answer says so.
               </p>
             </div>
           ) : null}

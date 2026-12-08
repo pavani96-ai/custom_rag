@@ -2,6 +2,50 @@
 
 Older session history. Claude reads this file only when a task needs earlier context. It is not loaded at session start. Current decisions and open items are in [CHANGELOG.md](CHANGELOG.md).
 
+## 2026-12-08 move (from CHANGELOG): full entries before the changelog was summarized
+
+### 2026-12-08
+
+- **Broad route and communities removed (owner):** collection communities, the community report route (`broad_search.py`, `collection_communities.py`), its worker task, `make communities`, `ops/build_communities.py`, the `GRAPH_BROAD_*`, `GRAPH_COMMUNITY_*` and `GRAPH_GLOBAL_WORKERS` settings, the map/reduce/report prompts, and the `networkx` pin (LlamaIndex still installs it). The router's `broad` choice stays and means `hybrid` with spread search. Old `:Community` nodes in Neo4j are left unread.
+- **One eval system (owner):** the old Ragas runner (`ops/rag_eval.py`, `make eval-dataset`, `make eval-run`) and the `evals/v2`, `evals/v3` data were deleted; v4 stays (`make eval-v4-run`, `make eval-v4-ragas`), and `make eval-sql` now defaults to the v4 finance gold SQL (a row-level check v4 does not do). `eval_checks` lost its route/summary helpers that only the old runner used.
+- **Module layout (owner):** `observability/` is `logs.py`, `metrics.py` (instruments, gauges, `llm_usage`), `tracing.py` (OpenTelemetry, Langfuse, `StageClock`, captured SQL). `utils/` is `chat_stream.py`, `fingerprint.py`, `retry.py` (moved from `rag/providers`), `eval_answers.py` (value checks + v4 scoring), `eval_sql.py` (golden SQL). `rag/routing/` holds routing only (classifier, rewriter, search_scope, datasets); each route's pipeline is in `rag/services/` (`hybrid_pipeline.py` with the question split, `sql_pipeline.py`, `summary_pipeline.py` with the summary cache, `multistep_pipeline.py` with planner and executor, `ingest_pipeline.py`, formerly `pipeline.py`); `api/question_router.py` only dispatches. `rag/graph/` is gone: `rag/retrieval/graph_retrieval.py` (graph branch) and `rag/ingestion/graph_build.py`; neighbor passages merged into `retrieval.py`. Tests mock shared route helpers with `tests/route_patches.py` (`patch_routes`). Behavior unchanged: 785 tests pass.
+- **Structured and constants (owner):** `rag/structured/` is `table_ingest.py` (parse, flatten, load, ingest), `table_query.py` (table_schema, sql_query, query), and `sql_guard.py`. New `rag/prompts/patterns.py` holds the file suffix regex, file signatures, `WRITE_ROLES`, `BEARER_PREFIX`; user-facing error messages moved to `prompts.py`; `ENTITY_LABEL`/`NODE_LABEL` aliases dropped for LlamaIndex's `BASE_*` names; chunk page size and delete batch are settings (`OPENSEARCH_PAGE_SIZE` 500, `OPENSEARCH_DELETE_BATCH` 1000); `/health` moved to `routes.py`; `start_log_context`/`log_context_value` replace direct structlog context calls.
+- **Bugs fixed (main.py):** CORS allowed only GET/POST, so the browser's DELETE of a conversation failed its preflight (now GET/POST/DELETE, plus the `authorization` header); a request that raised was never logged or counted (now logged and counted as 500). Tests added; 787 pass.
+- **Off-topic refused at the router (owner chose the router over a NeMo rail):** `off_topic` label; refused with no search at confidence ≥ `ROUTER_OFF_TOPIC_MIN_CONFIDENCE` (0.9), below it `hybrid` (answer prompt still refuses). The NeMo `self_check_input` rail sees only the question, not the collection. Bug found by a router-only replay of the 155 v4 questions: the route choice cannot see the document choice, so 56 real questions were labelled off_topic (44 at ≥ 0.5); the off_topic criterion now lists the text documents, and 0.9 gave 0 false refusals (real off-topic rows 0.83–1.00, 8/10 refused at the router). Summary prompt lists text documents only (O04 listed the CSV).
+- **Tables-only questions are one `sql` query (owner):** `multistep` only when a question needs document text and a table; a `join_dataset` choice (≥ 2 tables) lets the sql route join a second table through `answer_from_datasets`. Saves the plan, step, and synthesis calls; table_multihop was 13/13 on `sql`. Eval gold M01–M07, M10, M12, M13 → `sql`.
+- **Multihop is its own router choice:** as a route label it split hybrid's probability (confidence 0.18–0.47 on novel questions). Replay: multihop flag on 19/28 novel_multihop (was 9), off_topic labels on novel_multihop 8 (was 15). Every label's probability is logged in `question_routed`.
+- **Reindex keeps old chunks until the new ones are written (owner):** `_replace_chunks` writes the new chunks (stable IDs overwrite unchanged ones), then deletes only the earlier run's IDs not in the new set; a failed write deletes only the new IDs that were not there before, so the old chunks stay searchable. An unreadable table file keeps its cards; a file with no tables loses them.
+- **Rerank retry (owner):** Jina 429s (`RuntimeError` "rate limit" from LlamaIndex's `JinaRerank`), `requests` timeouts and dropped connections are retried through `providers/retry.with_backoff` (`RERANK_RETRY_ATTEMPTS` 4, `RERANK_RETRY_BASE_S` 5, doubling with jitter); retries count in the provider metrics and log `rerank_retry`.
+- **Earlier the same day:** neighbor defaults from a grid (`NEIGHBOR_TOP_N` 10, `NEIGHBOR_CHUNKS_MULTIHOP` 1; wider windows pushed gold passages out); spread search for cross-document questions (documents reached 42 → 79 in the grid); document titles (TitleExtractor, migration 0013) as router-picked document filters and a references/body section filter; broad always offered, community reports only at ≥ `GRAPH_BROAD_MIN_CONFIDENCE`.
+- **Open:** eval `fixes-off-20261208` (image before this entry's router changes) running; graded rows 76/82 vs 68/82 before, 26 rows ungraded on Gemini judge 503s; flips F07, F11, H04, N010 to check. N001 `/ask` answer blocked by the answer rail. Graph on/off grid and broad-on run pending. This round's router changes are not yet run live.
+
+### 2026-12-07
+
+- **Rank fusion (owner):** branches merge by weighted RRF instead of min-max scores. Measured on 20 multihop questions at 40 candidates (same rerank cost): gold chunks in the top 20 went 20/40 → 23/40 (H01, N009, N014 gained, none lost); graph weight 1.0 gave 21/40; raising candidates to 100 was rejected for rerank cost.
+- **Db wrapper (owner):** all SQL goes through `Db` (`db/database.py`: `query`, `query_one`, `query_value`, `query_table`, `execute`, `copy_rows`, `transaction`), rows as dicts by column name; every `conn`/cursor call site converted, including the table-SQL path (`collection_session` yields a `Db`; `readonly_connection` → `readonly_db`). One `search_client` opens OpenSearch. Hardcoded limits moved to settings with unchanged defaults (OpenSearch timeouts, `TABLE_SQL_WORK_MEM`, embed rate-limit retries, guard-rail pools and cache, Celery retries, broad map timeout, communities delay; the read-only connection's 15 s timeout now follows `TABLE_SQL_TIMEOUT_MS`). `fingerprint` / `fingerprint_parts` (`utils/fingerprint.py`) replace direct `hashlib`; tests pin the graph, community, and summary identities to their old digests.
+- **Style review (owner):** 752 functions, median 8 lines, none over 40; `_helper` use kept. Merged the duplicated streaming helpers into `llm_usage.stream_text` (executor, broad route), removed a dead `_stream_deltas` in `summary.py`, made `summary_llm` public (imported by `broad_search`). Open: `api/question_router.py` (684 lines, 33 helpers) could split per route.
+- **Clean-eval fixes (owner):** no document fallback for table answers or plans (502); off-topic refusal; 60 s timeouts for planner, table SQL, and synthesis; SQL rules (no unasked join or filter, keep rows with a missing value); attribution and summary credit rules; stored generic summaries (migration 0012).
+- **v4 eval judge (owner):** grades against the source passages around the gold quotes; 5xx rows rerun up to `V4_ERROR_RERUNS`; gold fixes for F04, U07, M03, N011/N012/N047.
+- **Docs synced with the code (owner):** README rewritten for new users and reviewers; architecture.md, plan.md, CLAUDE.md, and `.env.example` brought in line with the code; CHANGELOG summarized, full text moved to ARCHIVE.
+- **Table cards, not row chunks (owner):** eval CSV went from 1,762 row chunks (~30 min of embedding) to 48 chunks in 5.5 s.
+- **Rewrite follow-ups only (owner):** 28 first-question rewrites in 72 h changed nothing and cost a median 2.6 s each.
+- **No table summaries (owner):** the summary route lists only text documents; SUM05 dropped from evals.
+- **Router: one typed choice (owner):** route label + table + document as `RouteAnswers`; yes/no scores removed.
+- **Prompts in `prompts.py`, limits in `settings.py` (owner);** `access.py` moved to `db/dataset_access.py`; dead helpers removed.
+- **OpenRouter removed (owner);** `llama-index-llms-openai` pinned for the offline judge only.
+- **Formatting:** light Markdown in answers (`FORMAT_RULE`); PDF tables chunked as Markdown with repeated headers.
+- **Summary route:** `SummaryIndex` at question time; summary tree, per-document communities, and global search removed (migration 0011).
+- **Broad route on trial (owner)** and **MCP server (owner)** added.
+- **RapidOCR removed (owner):** it read handwriting scraps that kept scans away from Document AI.
+- **Eval data:** novel summaries and the Lincoln letter dropped; two handwritten lecture-note PDFs added; CSV reference sums with `Decimal`.
+- **Web UI redesign:** new fonts and layout, Add files, Reindex, Download (Markdown), Delete conversation.
+
+### 2026-12-06
+
+- **GraphRAG built (owner):** Neo4j graph as a third retrieval branch; novel multihop 20/28 (was 10/28), novel hard 9/10.
+- **Guard rail fixes;** `SUMMARY_ANSWER_TIMEOUT_MS` 120 s; Compose now forwards the graph and summary settings.
+- **Vertex 504s are not a billing problem** (billing checked read-only).
+
 ## 2026-12-07 move (from CHANGELOG): full entries before the changelog was summarized
 
 ### 2026-12-07

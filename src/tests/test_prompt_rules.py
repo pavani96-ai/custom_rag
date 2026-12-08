@@ -7,7 +7,7 @@ def test_every_answering_prompt_refuses_off_topic_questions() -> None:
     """Owner: an off-topic question is never answered from general knowledge (O08)."""
     for text in (
         prompts.SYSTEM_INSTRUCTION, prompts.STREAM_INSTRUCTION, prompts.SUMMARY_INSTRUCTIONS,
-        prompts.SYNTHESIS_PROMPT, prompts.REDUCE_PROMPT,
+        prompts.SYNTHESIS_PROMPT,
     ):
         assert prompts.OFF_TOPIC_RULE in text
     assert prompts.OFF_TOPIC_REPLY in prompts.OFF_TOPIC_RULE
@@ -30,6 +30,13 @@ def test_sql_adds_no_unasked_conditions_and_keeps_rows_with_missing_values() -> 
     """M06 added a period_end self-join; M05 dropped the top row because revenue was NULL."""
     assert "Add no join, filter, or condition the question does not ask for" in prompts.SQL_PROMPT
     assert "Do not drop rows because a column the question does not filter on is NULL" in (
+        prompts.SQL_PROMPT
+    )
+
+
+def test_sql_sorts_missing_values_last() -> None:
+    """F07: ORDER BY buybacks DESC put a NULL row first, so the answer was RGA with None."""
+    assert "add NULLS LAST so a row whose sorted value is missing never comes first" in (
         prompts.SQL_PROMPT
     )
 
@@ -64,3 +71,11 @@ def test_answers_give_the_part_the_passages_support() -> None:
     assert prompts.PARTIAL_ANSWER_RULE in prompts.SYSTEM_INSTRUCTION
     assert prompts.PARTIAL_ANSWER_RULE in prompts.STREAM_INSTRUCTION
     assert "never merge separate scenes" in prompts.ATTRIBUTION_RULE
+
+
+def test_answers_cover_each_named_part_and_name_no_unnamed_speaker() -> None:
+    """N003 left out a named person; N013 gave an unattributed line to Audrey (2026-12-08)."""
+    for text in (prompts.SYSTEM_INSTRUCTION, prompts.STREAM_INSTRUCTION):
+        assert prompts.PER_PART_RULE in text
+    assert "do not name a speaker" in prompts.ATTRIBUTION_RULE
+    assert "keep the order the passages give" in prompts.ATTRIBUTION_RULE

@@ -17,13 +17,13 @@ from llama_index.core.llms import (
     CustomLLM,
     LLMMetadata,
 )
+from route_patches import patch_routes
 
 from app.api import question_router
 from app.config.settings import get_settings
-from app.observability.llm_usage import current_stage
+from app.observability.metrics import current_stage
 from app.rag.prompts import prompts
-from app.rag.routing import summary
-from app.rag.storage import vectorstore
+from app.rag.services import summary_pipeline
 from app.schema.models import Answer, DatasetSummary, DocumentSummary, RouteDecision, SearchIn
 
 DATASETS = [
@@ -73,14 +73,14 @@ class RecordingLLM(CustomLLM):
 def use_llm(monkeypatch: Any, window: int = 100_000) -> RecordingLLM:
     """Make the summary route use a fresh recording model."""
     llm = RecordingLLM(window=window, prompts=[], stages=[])
-    monkeypatch.setattr(summary, "summary_llm", lambda settings: llm)
+    monkeypatch.setattr(summary_pipeline, "summary_llm", lambda settings: llm)
     return llm
 
 
 def test_whole_document_that_fits_is_one_call(monkeypatch: Any) -> None:
     """All chunks, in order, with the question, go into a single call."""
     llm = use_llm(monkeypatch)
-    text = summary.answer_summary(get_settings(), "Summarize it", TEXTS)
+    text = summary_pipeline.answer_summary(get_settings(), "Summarize it", TEXTS)
     assert text == "answer 1"
     assert len(llm.prompts) == 1
     prompt = llm.prompts[0]
@@ -94,7 +94,7 @@ def test_long_document_is_read_in_several_calls_then_merged(monkeypatch: Any) ->
     """When the chunks do not fit one prompt, every chunk is still read and the parts merged."""
     llm = use_llm(monkeypatch, window=1000)
     chunks = [f"Chunk {number} " + "word " * 120 for number in range(12)]
-    text = summary.answer_summary(get_settings(), "Summarize it", chunks)
+    text = summary_pipeline.answer_summary(get_settings(), "Summarize it", chunks)
     assert len(llm.prompts) > 2
     first_level = [p for p in llm.prompts if "Chunk " in p]
     for number in range(12):
@@ -107,7 +107,7 @@ def test_summary_calls_are_labeled_with_the_summary_stage(monkeypatch: Any) -> N
     """Every summary call runs inside llm_stage("summary"), so llm_usage is labeled."""
     llm = use_llm(monkeypatch, window=1000)
     chunks = [f"Chunk {number} " + "word " * 120 for number in range(12)]
-    summary.answer_summary(get_settings(), "Summarize it", chunks)
+    summary_pipeline.answer_summary(get_settings(), "Summarize it", chunks)
     assert len(llm.stages) > 2
     assert set(llm.stages) == {"summary"}
 
@@ -115,7 +115,7 @@ def test_summary_calls_are_labeled_with_the_summary_stage(monkeypatch: Any) -> N
 def test_stream_summary_yields_the_final_call(monkeypatch: Any) -> None:
     """Chat streams the last call's deltas after one call over all the chunks."""
     llm = use_llm(monkeypatch)
-    deltas = list(summary.stream_summary(get_settings(), "Summarize it", TEXTS))
+    deltas = list(summary_pipeline.stream_summary(get_settings(), "Summarize it", TEXTS))
     assert deltas == ["Final ", "answer."]
     assert len(llm.prompts) == 1
 
@@ -149,11 +149,11 @@ class PagedSearchClient:
 def test_every_chunk_is_loaded_with_no_cap(monkeypatch: Any, fake_search_client: Any) -> None:
     """A document with more chunks than one page is read in full, in order."""
     client = PagedSearchClient(1_234)
-    monkeypatch.setattr(summary, "search_client", fake_search_client(client))
-    texts = summary.load_document_texts(get_settings(), "doc-1")
+    monkeypatch.setattr(summary_pipeline, "search_client", fake_search_client(client))
+    texts = summary_pipeline.load_document_texts(get_settings(), "doc-1")
     assert len(texts) == 1_234
     assert texts[0] == "chunk 0" and texts[-1] == "chunk 1233"
-    assert client.calls == 1_234 // vectorstore.ALL_CHUNKS_PAGE + 1
+    assert client.calls == 1_234 // get_settings().opensearch_page_size + 1
 
 
 def call_router(
@@ -168,16 +168,14 @@ def call_router(
             fetched.append(document_id)
         return texts
 
-    monkeypatch.setattr(question_router, "list_datasets", lambda conn, cid: DATASETS)
-    monkeypatch.setattr(question_router, "build_decision_client", lambda settings: object())
-    monkeypatch.setattr(question_router, "classify_question", lambda *args, **kwargs: decision)
-    monkeypatch.setattr(question_router, "ready_documents", lambda conn, cid: DOCUMENTS)
-    monkeypatch.setattr(question_router, "load_document_texts", load)
-    monkeypatch.setattr(question_router, "answer_summary", summarize)
-    monkeypatch.setattr(question_router, "summary_focus", lambda settings, q, name: "focused")
-    monkeypatch.setattr(
-        question_router,
-        "answer_documents",
+    patch_routes(monkeypatch, "list_datasets", lambda conn, cid: DATASETS)
+    patch_routes(monkeypatch, "build_decision_client", lambda settings: object())
+    patch_routes(monkeypatch, "classify_question", lambda *args, **kwargs: decision)
+    patch_routes(monkeypatch, "ready_documents", lambda conn, cid: DOCUMENTS)
+    patch_routes(monkeypatch, "load_document_texts", load)
+    patch_routes(monkeypatch, "answer_summary", summarize)
+    patch_routes(monkeypatch, "summary_focus", lambda settings, q, name: "focused")
+    patch_routes(monkeypatch, "answer_documents",
         lambda conn, emb, cid, body, include, settings: Answer(
             answer="docs", sources=[], retrieved_contexts=None
         ),
@@ -261,12 +259,12 @@ def testsummary_llm_uses_the_summary_answer_model_when_set(monkeypatch: Any) -> 
         seen.append(model or "")
         return "llm"
 
-    monkeypatch.setattr(summary, "build_llm", fake_build_llm)
+    monkeypatch.setattr(summary_pipeline, "build_llm", fake_build_llm)
     settings = get_settings().model_copy(
         update={"summary_answer_model": "flash-lite-x", "gemini_model": "flash-y"}
     )
-    summary.summary_llm(settings)
-    summary.summary_llm(settings.model_copy(update={"summary_answer_model": ""}))
+    summary_pipeline.summary_llm(settings)
+    summary_pipeline.summary_llm(settings.model_copy(update={"summary_answer_model": ""}))
     assert seen == ["flash-lite-x", "flash-y"]
 
 

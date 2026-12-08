@@ -12,10 +12,8 @@ from opentelemetry.sdk.metrics.export import InMemoryMetricReader
 from pydantic import SecretStr
 
 from app.config.settings import Settings
-from app.observability import gauges
 from app.observability import metrics as metrics_module
-from app.observability.llm_usage import record_call
-from app.observability.metrics import RagMetrics
+from app.observability.metrics import RagMetrics, record_call
 from app.rag.providers import embedder as embedder_module
 from app.rag.providers.embedder import JinaEmbedder
 from app.rag.providers.llm import token_usage
@@ -137,7 +135,7 @@ def test_rate_limit_retry_is_counted(monkeypatch) -> None:  # type: ignore[no-un
 
 def test_document_observations_include_every_status() -> None:
     """A status with no documents still reports zero, so its series exists on the dashboard."""
-    observations = gauges.document_observations({"ready": 3})
+    observations = metrics_module.document_observations({"ready": 3})
 
     values = {item.attributes["status"]: item.value for item in observations}
     assert values == {"queued": 0, "processing": 0, "ready": 3, "failed": 0}
@@ -152,13 +150,13 @@ def test_failed_reads_produce_no_samples(monkeypatch) -> None:  # type: ignore[n
     def broken_postgres(*_args, **_kwargs):  # type: ignore[no-untyped-def]
         raise psycopg.OperationalError("down")
 
-    monkeypatch.setattr(gauges.redis.Redis, "from_url", broken_redis)
-    monkeypatch.setattr(gauges.psycopg, "connect", broken_postgres)
+    monkeypatch.setattr(metrics_module.redis.Redis, "from_url", broken_redis)
+    monkeypatch.setattr(metrics_module.psycopg, "connect", broken_postgres)
 
-    assert gauges.read_queue_depth("redis://example") is None
-    assert gauges.read_document_counts("postgresql://example") is None
-    assert gauges.read_freshness_seconds("postgresql://example") is None
-    assert gauges.document_observations(None) == []
+    assert metrics_module.read_queue_depth("redis://example") is None
+    assert metrics_module.read_document_counts("postgresql://example") is None
+    assert metrics_module.read_freshness_seconds("postgresql://example") is None
+    assert metrics_module.document_observations(None) == []
 
 
 def test_token_usage_reads_llama_index_raw_dicts() -> None:

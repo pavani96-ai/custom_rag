@@ -11,7 +11,7 @@ from uuid import UUID
 from app.config.settings import get_settings
 from app.db.collections import ready_documents
 from app.db.database import connect_db
-from app.rag.structured.parse import is_table_file
+from app.rag.structured.table_ingest import is_table_file
 from app.workers.tasks import build_graph_task
 
 

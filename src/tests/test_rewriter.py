@@ -8,6 +8,7 @@ from uuid import uuid4
 import pytest
 from fastapi import HTTPException
 from pydantic import ValidationError
+from route_patches import patch_routes
 
 from app.api import answer_pipeline, routes
 from app.config.settings import Settings
@@ -156,7 +157,7 @@ def test_ask_history_uses_sent_messages() -> None:
 
 def test_ask_history_rejects_an_unknown_conversation(monkeypatch) -> None:
     """A conversation that is not the caller's, in this collection, gets 404."""
-    monkeypatch.setattr(answer_pipeline, "conversation_title", lambda *args: None)
+    patch_routes(monkeypatch, "conversation_title", lambda *args: None)
     body = AskIn(query="And tents?", conversation_id=uuid4())
     with pytest.raises(HTTPException) as caught:
         answer_pipeline.ask_history(Mock(), Settings(), body, uuid4(), uuid4())
@@ -166,11 +167,11 @@ def test_ask_history_rejects_an_unknown_conversation(monkeypatch) -> None:
 def test_ask_history_reads_the_transcript_when_memory_is_empty(monkeypatch) -> None:
     """With no working memory the committed transcript is read, and nothing is written."""
     store = Mock(get_messages=Mock(return_value=[]))
-    monkeypatch.setattr(answer_pipeline, "conversation_title", lambda *args: "Staff")
-    monkeypatch.setattr(answer_pipeline, "PostgresChatStore", lambda **kwargs: store)
-    monkeypatch.setattr(answer_pipeline, "all_messages", lambda conn, cid: HISTORY)
+    patch_routes(monkeypatch, "conversation_title", lambda *args: "Staff")
+    patch_routes(monkeypatch, "PostgresChatStore", lambda **kwargs: store)
+    patch_routes(monkeypatch, "all_messages", lambda conn, cid: HISTORY)
     seed = Mock()
-    monkeypatch.setattr(answer_pipeline, "seed_memory", seed)
+    patch_routes(monkeypatch, "seed_memory", seed)
     body = AskIn(query="And tents?", conversation_id=uuid4())
     assert answer_pipeline.ask_history(Mock(), Settings(), body, uuid4(), uuid4()) == (HISTORY, "")
     seed.assert_not_called()
@@ -215,13 +216,13 @@ def test_document_chat_searches_the_rewritten_question(monkeypatch) -> None:
     user's own words, and the turn is saved under the user's words."""
     searched: list[str] = []
     captured: dict = {}
-    monkeypatch.setattr(
-        answer_pipeline, "retrieve_for_question",
-        lambda conn, emb, cid, query, settings, multihop=False: searched.append(query) or [],
+    patch_routes(monkeypatch, "retrieve_for_question",
+        lambda conn, emb, cid, query, settings, multihop=False, options=None: (
+            searched.append(query) or []
+        ),
     )
-    monkeypatch.setattr(answer_pipeline, "collection_prompt_settings", lambda conn, cid: {})
-    monkeypatch.setattr(
-        answer_pipeline, "turn_events", lambda **kwargs: captured.update(kwargs) or iter([])
+    patch_routes(monkeypatch, "collection_prompt_settings", lambda conn, cid: {})
+    patch_routes(monkeypatch, "turn_events", lambda **kwargs: captured.update(kwargs) or iter([])
     )
     turn = answer_pipeline.ChatTurn(uuid4(), HISTORY, "")
     body = SimpleNamespace(query="And tents?", conversation_id=uuid4())

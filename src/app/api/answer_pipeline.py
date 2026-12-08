@@ -5,7 +5,6 @@ Functions here raise HTTPException for upstream failures; a later step can turn 
 domain errors that routes map to HTTP.
 """
 
-import json
 from collections.abc import Generator, Iterator
 from dataclasses import dataclass
 from uuid import UUID, uuid4
@@ -15,14 +14,9 @@ from fastapi import HTTPException
 from google.auth.exceptions import GoogleAuthError
 from google.genai import errors
 from httpx import RequestError
-from llama_index.core import VectorStoreIndex
-from llama_index.core.base.llms.types import ChatResponse
 from llama_index.llms.google_genai import GoogleGenAI
-from opensearchpy import OpenSearchException
-from pydantic import ValidationError
 
 from app.config.settings import Settings
-from app.db.collections import ready_document_ids
 from app.db.conversations import (
     all_messages,
     collection_prompt_settings,
@@ -31,19 +25,15 @@ from app.db.conversations import (
     save_turn,
 )
 from app.db.database import Db, connect_db
-from app.exception_handling.exceptions import EmbeddingError, RerankError
 from app.guardrails.leaks import has_leak
 from app.guardrails.refusals import ANSWER_REFUSAL
-from app.guardrails.untrusted import drop_excluded, model_text
 from app.observability import get_logger
-from app.observability.llm_usage import llm_stage
 from app.observability.metrics import (
     record_first_token,
     record_provider_error,
     record_query_route,
 )
-from app.observability.timing import StageClock
-from app.observability.tracing import timed_stage
+from app.observability.tracing import StageClock, timed_stage
 from app.rag.memory.memory import (
     PostgresChatStore,
     record_turn,
@@ -51,33 +41,21 @@ from app.rag.memory.memory import (
     split_memory,
 )
 from app.rag.prompts.prompts import (
-    INSUFFICIENT_EVIDENCE,
+    GENERATION_UNAVAILABLE,
+    INVALID_CITED_ANSWER,
+    SAVE_FAILED,
     STREAM_INSTRUCTION,
-    SYSTEM_INSTRUCTION,
     with_style,
 )
 from app.rag.providers.embedder import Embedder
-from app.rag.providers.llm import (
-    JinaLlamaEmbedding,
-    build_llm,
-    make_messages,
-)
-from app.rag.retrieval.retrieval import (
-    fused_search,
-    rerank_passages,
-    to_passage,
-)
-from app.rag.storage.vectorstore import build_vector_store, search_client
+from app.rag.services.hybrid_pipeline import _answer_llm, answer_deltas, retrieve_for_question
 from app.schema.models import (
-    Answer,
     AskIn,
     ChatIn,
     CitedPassage,
-    GeneratedAnswer,
-    Passage,
     SearchIn,
 )
-from app.utils.chat import (
+from app.utils.chat_stream import (
     ChatStatus,
     CitationMarkerFilter,
     build_contents,
@@ -85,181 +63,10 @@ from app.utils.chat import (
     cited_ids,
     cited_passages,
     sse_frame,
-    stream_answer,
     strip_citation_markers,
 )
 
 logger = get_logger(__name__)
-
-GENERATION_UNAVAILABLE = "Gemini generation is unavailable."
-SEARCH_UNAVAILABLE = "Search service unavailable."
-SAVE_FAILED = "The answer could not be saved."
-INVALID_CITED_ANSWER = "Gemini returned an invalid cited answer."
-
-
-GENERATION_UNAVAILABLE = "Gemini generation is unavailable."
-
-
-SAVE_FAILED = "The answer could not be saved."
-
-
-INVALID_CITED_ANSWER = "Gemini returned an invalid cited answer."
-
-
-SEARCH_UNAVAILABLE = "Search service unavailable."
-
-
-def _log_provider_failure(stage: str, exc: BaseException) -> None:
-    """Log which stage failed and the underlying provider error behind a 503."""
-    cause = exc.__cause__ or exc
-    logger.error("provider_failed", stage=stage, error=f"{type(cause).__name__}: {cause}"[:500])
-
-
-def search_passages(
-    db: Db, collection_id: UUID, body: SearchIn, embedder: Embedder,
-    settings: Settings,
-) -> list[Passage]:
-    """Rank passages from ready documents in the collection. 503 when search is unavailable."""
-    document_ids = ready_document_ids(db, collection_id)
-    if not document_ids:
-        return []
-    try:
-        return _run_search(str(collection_id), document_ids, body, embedder, settings)
-    except EmbeddingError as exc:
-        _log_provider_failure("search_embed", exc)
-        record_provider_error("jina", exc.__cause__ or exc)
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
-    except OpenSearchException as exc:
-        _log_provider_failure("search_opensearch", exc)
-        raise HTTPException(status_code=503, detail=SEARCH_UNAVAILABLE) from exc
-
-
-def search_reranked(
-    db: Db, collection_id: UUID, body: SearchIn, embedder: Embedder,
-    settings: Settings,
-) -> list[Passage]:
-    """Return the top body.top_k passages: fused candidates, reranked against the question."""
-    candidates = body.model_copy(update={"top_k": settings.rerank_candidates})
-    passages = search_passages(db, collection_id, candidates, embedder, settings)
-    ranked = rerank_sources(passages, body.query, body.top_k, settings)
-    return [source.passage for source in ranked]
-
-
-def _run_search(
-    collection_id: str, document_ids: list[str], body: SearchIn, embedder: Embedder,
-    settings: Settings,
-) -> list[Passage]:
-    """Open the search client, run the vector and BM25 branches, and return fused passages."""
-    with search_client(settings) as client:
-        store = build_vector_store(client, embedder.dimension, settings)
-        index = VectorStoreIndex.from_vector_store(
-            store,
-            embed_model=JinaLlamaEmbedding(
-                embedder, embedder, settings.embed_batch_size, settings.jina_embedding_model
-            ),
-        )
-        matches = fused_search(
-            index, client, collection_id, document_ids, body.top_k, body.query, settings,
-            multihop=body.multihop,
-        )
-    return drop_excluded([to_passage(match) for match in matches], settings)
-
-
-def rerank_sources(
-    passages: list[Passage], query: str, top_n: int, settings: Settings
-) -> list[CitedPassage]:
-    """Rerank passages for citation. Empty input gives no sources. 503 when reranking fails."""
-    if not passages:
-        return []
-    candidate_ids = [str(passage.chunk_id) for passage in passages]
-    try:
-        ranked = rerank_passages(passages, query, top_n, settings)
-    except RerankError as exc:
-        _log_provider_failure("rerank", exc)
-        record_provider_error("jina", exc.__cause__ or exc)
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
-    logger.info(
-        "rerank_candidates", candidate_chunk_ids=candidate_ids,
-        reranked_chunk_ids=[str(source.passage.chunk_id) for source in ranked],
-    )
-    return ranked
-
-
-def generate_answer(
-    db: Db, collection_id: UUID, question: str, sources: list[CitedPassage],
-    settings: Settings,
-) -> GeneratedAnswer:
-    """Ask Gemini for a structured, cited answer. 502 when the reply does not parse."""
-    preferences = collection_prompt_settings(db, collection_id)
-    response = _call_structured_llm(settings, preferences, question, sources)
-    try:
-        return GeneratedAnswer.model_validate_json(response.message.content or "")
-    except ValidationError:
-        raise HTTPException(status_code=502, detail="Gemini returned an invalid answer.") from None
-
-
-def _answer_llm(settings: Settings) -> GoogleGenAI:
-    """Return the answer model with the answer thinking level, for /ask and chat answers."""
-    return build_llm(settings, thinking_level=settings.answer_thinking_level)
-
-
-def _call_structured_llm(
-    settings: Settings, preferences: dict, question: str, sources: list[CitedPassage],
-) -> ChatResponse:
-    """Send the question and passages to Gemini with a JSON response schema."""
-    try:
-        with llm_stage("answer"):
-            response = _answer_llm(settings).chat(
-                make_messages(
-                    with_style(SYSTEM_INSTRUCTION, preferences),
-                    _question_payload(question, sources),
-                ),
-                generation_config={
-                    "response_mime_type": "application/json",
-                    "response_schema": GeneratedAnswer,
-                },
-            )
-    except (errors.APIError, GoogleAuthError, RequestError) as exc:
-        _log_provider_failure("answer_generation", exc)
-        record_provider_error("gemini", exc)
-        raise HTTPException(status_code=503, detail=GENERATION_UNAVAILABLE) from exc
-    return response
-
-
-def _question_payload(question: str, sources: list[CitedPassage]) -> str:
-    """Serialize the numbered passages, then the question, as the model's user message.
-
-    The question goes last: passages that repeat between questions then form a shared prefix
-    that Gemini's prompt cache can reuse.
-    """
-    return json.dumps(
-        {
-            "passages": [
-                {"source_id": source.source_id, "text": model_text(source.passage)}
-                for source in sources
-            ],
-            "question": question,
-        }
-    )
-
-
-def answer_from_generated(
-    generated: GeneratedAnswer, sources: list[CitedPassage], include_contexts: bool
-) -> Answer:
-    """Check the citations in a generated answer and build the response."""
-    retrieved_contexts = sources if include_contexts else None
-    source_ids = list(dict.fromkeys(generated.source_ids))
-    if not source_ids:
-        return Answer(
-            answer=INSUFFICIENT_EVIDENCE, sources=[], retrieved_contexts=retrieved_contexts
-        )
-    valid_sources = all(1 <= index <= len(sources) for index in source_ids)
-    if not generated.answer.strip() or not valid_sources:
-        raise HTTPException(status_code=502, detail="Gemini returned an invalid cited answer.")
-    return Answer(
-        answer=strip_citation_markers(generated.answer),
-        sources=[sources[index - 1] for index in source_ids], retrieved_contexts=retrieved_contexts,
-    )
 
 
 def resolve_conversation(
@@ -283,29 +90,6 @@ def _create_conversation(
         collection_id=collection_id, user_id=user_id, title=body.query[:80],
     )
     return conversation_id
-
-
-def retrieve_for_question(
-    db: Db, embedder: Embedder, collection_id: UUID, query: str,
-    settings: Settings, multihop: bool = False,
-) -> list[CitedPassage]:
-    """Return the reranked passages that may support an answer. Empty when nothing matched."""
-    passages = search_passages(
-        db, collection_id,
-        SearchIn(query=query, top_k=settings.rerank_candidates, multihop=multihop), embedder,
-        settings,
-    )
-    return rerank_sources(passages, query, settings.answer_top_k, settings)
-
-
-def answer_deltas(
-    llm: GoogleGenAI | None, contents: str, sources: list[CitedPassage], instruction: str
-) -> Iterator[str]:
-    """Yield answer text. With no passages there is nothing to send to the model."""
-    if not sources or llm is None:
-        yield INSUFFICIENT_EVIDENCE
-        return
-    yield from stream_answer(llm, contents, instruction)
 
 
 def persist_turn(
@@ -479,19 +263,23 @@ def chat_events(
     db: Db, embedder: Embedder, collection_id: UUID, workspace_id: str,
     body: ChatIn, settings: Settings, user_id: UUID, *, turn: ChatTurn | None = None,
     search_query: str | None = None, multihop: bool = False, clock: StageClock | None = None,
+    search: SearchIn | None = None,
 ) -> Iterator[str]:
     """Prepare one chat turn (conversation, history, retrieval, model) and return its events.
 
     turn is the already opened turn, if any. search_query is the question passages are
     searched for (a rewritten follow-up); the model still sees the user's own words. clock is
     the request's clock, started when the request arrived; without one a new clock starts here.
-    multihop (from the router) makes the graph branch read more chunks.
+    multihop (from the router) makes the graph branch read more chunks; search holds the
+    router's other search choices (spread, named document).
     """
     clock = clock or StageClock()
     turn = turn or open_chat_turn(db, body, collection_id, workspace_id, settings, user_id)
     record_query_route("chat")
     query = search_query or body.query
-    sources = retrieve_for_question(db, embedder, collection_id, query, settings, multihop)
+    sources = retrieve_for_question(
+        db, embedder, collection_id, query, settings, multihop, search
+    )
     clock.mark("retrieval")
     question = _with_standalone(body.query, query)
     return turn_events(
