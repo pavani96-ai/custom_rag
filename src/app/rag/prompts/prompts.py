@@ -351,6 +351,11 @@ RETRY_NOTE = (
     "\n\nYour earlier SQL for this question failed.\nSQL:\n{code}\nError: {error}\n"
     "Write corrected SQL. Check the table and column names above."
 )
+NO_ROWS_NOTE = (
+    "\n\nYour earlier SQL for this question ran but matched no rows.\nSQL:\n{code}\n"
+    "Write different SQL: a join or filter may be too strict (for example, rows of two entities "
+    "rarely share the same date), so compare their values side by side instead."
+)
 
 
 # Value extraction from a documents step answer (api/question_router.py).

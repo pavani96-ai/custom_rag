@@ -31,7 +31,13 @@ from app.exception_handling.exceptions import UnsafeQueryError
 from app.guardrails.untrusted import user_question
 from app.observability.metrics import llm_stage, record_table_query_failure
 from app.observability.tracing import json_value, record_query, record_step, timed_stage
-from app.rag.prompts.prompts import NOT_FOUND_MARKER, PARAMS_RULE, RETRY_NOTE, SQL_PROMPT
+from app.rag.prompts.prompts import (
+    NO_ROWS_NOTE,
+    NOT_FOUND_MARKER,
+    PARAMS_RULE,
+    RETRY_NOTE,
+    SQL_PROMPT,
+)
 from app.rag.structured.sql_guard import guard
 from app.rag.structured.table_ingest import MAIN_TABLE, ROW_KEY, child_name, safe_name
 
@@ -375,8 +381,8 @@ async def ask_dataset_sql(
 
     db is a rag_readonly connection. Everything runs in one collection session, so the SQL
     can read only this collection's tables. Return None when the model says the tables lack the
-    data, when the query returns no rows, or when every attempt fails. One model call per
-    attempt; no call writes a sentence.
+    data, when the query returns no rows twice (the first empty result is retried once, with a
+    note), or when every attempt fails. One model call per attempt; no call writes a sentence.
     """
     params = params or {}
     bound = bind_params(params)
@@ -385,6 +391,7 @@ async def ask_dataset_sql(
         with timed_stage("table_describe"):
             schema = await describe_tables(session, tables.tables, settings.table_sample_rows)
         note = ""
+        empty_retried = False  # a query that matched no rows is retried once, not every time
         for attempt in range(settings.table_query_retries + 1):
             code = await _write_sql(
                 llm, schema, question, params, note, tables.row_count, attempt
@@ -407,7 +414,13 @@ async def ask_dataset_sql(
                 note = RETRY_NOTE.format(code=code, error=_error_text(error))
                 continue
             record_query(code, result.columns, result.rows)
-            return _finished(result, code, question, tables.row_count)
+            answer = _finished(result, code, question, tables.row_count)
+            if answer is not None:
+                return answer
+            note = NO_ROWS_NOTE.format(code=code)
+            if empty_retried:
+                return None
+            empty_retried = True
     return None
 
 

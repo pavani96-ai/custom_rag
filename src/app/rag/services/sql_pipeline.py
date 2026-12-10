@@ -21,7 +21,10 @@ from app.schema.models import Answer, DatasetSummary, RouteDecision
 logger = structlog.get_logger(__name__)
 
 
-TABLE_FAILED = "The query on {table} failed. Try again shortly."
+TABLE_FAILED = (
+    "I could not get an answer from {table}: the query failed or matched no rows. "
+    "Rephrase the question, or try again shortly."
+)
 
 
 NAME_A_TABLE = "Name the table this question is about:"

@@ -256,6 +256,20 @@ async def test_retries_stop_at_the_limit() -> None:
     assert len(llm.prompts) == 3
 
 
+async def test_a_query_matching_no_rows_is_retried_once() -> None:
+    """An empty result goes back to the model once; a second empty result ends with None."""
+    result, llm, _ = await ask(
+        sales_tables(), ["SELECT a FROM t", "SELECT b FROM t"], [(["a"], []), (["b"], [(7,)])]
+    )
+    assert result is not None and result.value == 7
+    assert "matched no rows" in llm.prompts[1]
+    empty, llm, _ = await ask(
+        sales_tables(), ["SELECT a FROM t"] * 3, [(["a"], [])] * 3,
+        settings=Settings(table_query_retries=2),
+    )
+    assert empty is None and len(llm.prompts) == 2
+
+
 async def test_not_found_reply_returns_none() -> None:
     """NOT_FOUND means the table lacks the column or record, so there is no table answer."""
     result, _, conn = await ask(sales_tables(), ["NOT_FOUND"], [])
