@@ -107,3 +107,25 @@ def test_rebuilding_a_graph_keeps_the_chunk_nodes() -> None:
     for query in store.queries:
         assert "DETACH DELETE c" not in query and "DETACH DELETE n" not in query
     assert "DELETE m" in store.queries[1]
+
+
+def test_entities_with_empty_names_are_dropped() -> None:
+    """A name that is blank after normalizing never reaches the embedder or the graph."""
+    from llama_index.core.graph_stores.types import (
+        KG_NODES_KEY,
+        KG_RELATIONS_KEY,
+        EntityNode,
+        Relation,
+    )
+
+    from app.rag.ingestion.graph_build import NormalizeEntities
+
+    chunk = TextNode(text="x")
+    chunk.metadata[KG_NODES_KEY] = [EntityNode(name="  Sherlock  Holmes "), EntityNode(name=" \n ")]
+    chunk.metadata[KG_RELATIONS_KEY] = [
+        Relation(label="knows", source_id="Sherlock Holmes", target_id="Watson"),
+        Relation(label="knows", source_id="Sherlock Holmes", target_id="  "),
+    ]
+    NormalizeEntities()([chunk])
+    assert [entity.name for entity in chunk.metadata[KG_NODES_KEY]] == ["sherlock holmes"]
+    assert [relation.target_id for relation in chunk.metadata[KG_RELATIONS_KEY]] == ["watson"]

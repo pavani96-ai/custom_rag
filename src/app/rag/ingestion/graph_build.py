@@ -51,6 +51,8 @@ class NormalizeEntities(TransformComponent):
     """Rename every entity (and relation end) to its normalized name before it is stored.
 
     An entity's ID is its name, so "Sherlock  Holmes" and "sherlock holmes" become one node.
+    An entity or relation whose name is empty after that is dropped: Vertex returns no vector for
+    an empty text, which failed the whole embedding batch (2026-12-10).
     """
 
     def __call__(self, nodes: list[BaseNode], **kwargs: Any) -> list[BaseNode]:
@@ -61,7 +63,20 @@ class NormalizeEntities(TransformComponent):
             for relation in node.metadata.get(KG_RELATIONS_KEY, []):
                 relation.source_id = normalize_name(relation.source_id)
                 relation.target_id = normalize_name(relation.target_id)
+            drop_empty_names(node)
         return nodes
+
+
+def drop_empty_names(node: BaseNode) -> None:
+    """Remove the node's entities, and relations with an end, whose normalized name is empty."""
+    entities = node.metadata.get(KG_NODES_KEY)
+    if entities is not None:
+        node.metadata[KG_NODES_KEY] = [entity for entity in entities if entity.name]
+    relations = node.metadata.get(KG_RELATIONS_KEY)
+    if relations is not None:
+        node.metadata[KG_RELATIONS_KEY] = [
+            relation for relation in relations if relation.source_id and relation.target_id
+        ]
 
 
 def graph_identity(chunks: list[tuple[str, str]], model: str, max_paths: int) -> str:
