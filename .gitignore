@@ -10,7 +10,10 @@ data/
 *.tsbuildinfo
 .playwright-mcp/
 src/tests
-evals/
+evals/*
+!evals/agent/
+evals/agent/report-*
+evals/agent/api-logs-*
 
 # Claude Code hook logs (file changes, tool errors, compaction snapshots)
 .claude/audit/
