@@ -5,29 +5,29 @@ chunk for the first TITLE_EXTRACT_NODES chunks, then one call that picks the tit
 stored on the document (migration 0013) with the identity of the text it was read from, so a
 reindex with the same text makes no model call. A table file's title is its file name.
 
-A chunk's section kind is "references" when one of its Docling headings is a reference list
+A chunk's section kind is "references" when one of its layout headings is a reference list
 (References, Bibliography). The graph never reads those chunks (2026-12-08); search reads them
 like any other chunk (the section filter was removed, owner 2026-12-08).
 """
 
 import re
 
+import structlog
 from llama_index.core.extractors import TitleExtractor
 from llama_index.core.schema import TextNode
 
 from app.config.settings import Settings
 from app.db.database import Db
 from app.db.document_titles import store_title, stored_title
-from app.observability import get_logger
 from app.observability.metrics import llm_stage
 from app.rag.prompts.prompts import TITLE_COMBINE_PROMPT, TITLE_NODE_PROMPT
 from app.rag.providers.llm import build_llm
 from app.utils.fingerprint import fingerprint_parts
 
-logger = get_logger(__name__)
+logger = structlog.get_logger(__name__)
 
 # Bump when the title prompts or inputs change, so stored titles are read again.
-# 2: chunks are read with their headings (Docling keeps a paper's title line there).
+# 2: chunks are read with their headings (the layout reader keeps a paper's title line there).
 TITLE_VERSION = "2"
 MAX_TITLE_CHARS = 300
 REFERENCES = "references"
@@ -47,8 +47,8 @@ def section_kind(headings: str) -> str:
 def title_text(text: str, headings: str) -> str:
     """Return a chunk as the title reader sees it: its headings, then its text.
 
-    Docling puts a paper's title line in the first chunk's headings, not in its text (CRAG's
-    title was missed and GraphRAG's was invented without them; 2026-12-08).
+    The reader may put a paper's title line in the first chunk's headings, not in its text
+    (CRAG's title was missed and GraphRAG's was invented without them; 2026-12-08).
     """
     return f"{headings}\n\n{text}" if headings else text
 

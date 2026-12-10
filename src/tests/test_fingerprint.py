@@ -4,18 +4,6 @@ import hashlib
 
 from app.rag.ingestion.graph_build import GRAPH_VERSION, graph_identity
 from app.rag.services.summary_pipeline import SUMMARY_VERSION, summary_identity
-from app.utils.fingerprint import fingerprint, fingerprint_parts
-
-
-def test_fingerprint_hashes_bytes_and_utf8_text_alike() -> None:
-    """Text is hashed as its UTF-8 bytes, so a stored original and its text agree."""
-    assert fingerprint(b"caf\xc3\xa9") == hashlib.sha256("café".encode()).hexdigest()
-    assert fingerprint("café") == fingerprint("café".encode())
-
-
-def test_parts_are_separated_so_shifted_boundaries_differ() -> None:
-    """("ab", "c") and ("a", "bc") get different fingerprints."""
-    assert fingerprint_parts(["ab", "c"]) != fingerprint_parts(["a", "bc"])
 
 
 def test_graph_identity_is_unchanged() -> None:

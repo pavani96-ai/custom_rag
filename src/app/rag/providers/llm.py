@@ -3,9 +3,11 @@
 Used by /ask and by the chat stream.
 """
 
-
+import aiohttp
+import httpx
 from fastapi import HTTPException
-from google.genai import types
+from google.auth.exceptions import GoogleAuthError
+from google.genai import errors, types
 from llama_index.core.embeddings import BaseEmbedding
 from llama_index.core.llms import LLM, ChatMessage, MessageRole
 from llama_index.llms.google_genai import GoogleGenAI
@@ -13,6 +15,13 @@ from pydantic import BaseModel, PrivateAttr
 
 from app.config.settings import Settings, ThinkingLevel
 from app.rag.providers.embedder import Embedder
+from app.utils.retry import RETRY_STATUS
+
+# What a Gemini call can raise: an API error, a credentials error, or a transport failure. The
+# async client (aiohttp) reports a call past its timeout as a plain TimeoutError.
+GENERATION_ERRORS = (
+    errors.APIError, GoogleAuthError, httpx.RequestError, aiohttp.ClientError, TimeoutError,
+)
 
 
 def build_llm(
@@ -24,11 +33,14 @@ def build_llm(
     A thinking level limits how long the model reasons before answering; every call defaults to
     low (owner's decision, 2026-12-06). Uses Vertex AI when GEMINI_VERTEX is true or no API key
     is set (a project is then required), otherwise the API key (Google AI Studio). timeout_ms
-    overrides GENERATION_TIMEOUT_MS (Vertex also enforces it on its side, as a 504).
+    overrides GENERATION_TIMEOUT_MS (Vertex also enforces it on its side, as a 504). The SDK
+    retries a passing failure (GENERATION_RETRY_ATTEMPTS in all), so no call site loops.
     """
     name = model or settings.gemini_model
     timeout = timeout_ms or settings.generation_timeout_ms
-    options = types.HttpOptions(api_version="v1", timeout=timeout)
+    options = types.HttpOptions(
+        api_version="v1", timeout=timeout, retry_options=_retry_options(settings)
+    )
     config = thinking_config(thinking_level)
     key = settings.gemini_api_key.get_secret_value().strip()
     if key and not settings.gemini_vertex:
@@ -46,6 +58,14 @@ def build_llm(
     raise HTTPException(
         status_code=503,
         detail="Set GOOGLE_CLOUD_PROJECT and Vertex AI credentials, or GEMINI_API_KEY.",
+    )
+
+
+def _retry_options(settings: Settings) -> types.HttpRetryOptions:
+    """Return the SDK retry rule for a Gemini call: the same statuses as app.utils.retry."""
+    return types.HttpRetryOptions(
+        attempts=settings.generation_retry_attempts, initial_delay=settings.generation_retry_base_s,
+        max_delay=settings.generation_retry_max_s, http_status_codes=sorted(RETRY_STATUS),
     )
 
 
@@ -81,6 +101,14 @@ def json_chat(llm: LLM, prompt: str, schema: type[BaseModel]) -> str:
     messages = [ChatMessage(role=MessageRole.USER, content=prompt)]
     config = {"response_mime_type": "application/json", "response_schema": schema}
     response = llm.chat(messages, generation_config=config)
+    return str(response.message.content or "")
+
+
+async def ajson_chat(llm: LLM, prompt: str, schema: type[BaseModel]) -> str:
+    """Async twin of json_chat: ask for a JSON reply that matches the schema, return its text."""
+    messages = [ChatMessage(role=MessageRole.USER, content=prompt)]
+    config = {"response_mime_type": "application/json", "response_schema": schema}
+    response = await llm.achat(messages, generation_config=config)
     return str(response.message.content or "")
 
 
@@ -138,7 +166,7 @@ def make_messages(system: str, user: str) -> list[ChatMessage]:
     ]
 
 
-class JinaLlamaEmbedding(BaseEmbedding):
+class VertexLlamaEmbedding(BaseEmbedding):
     """Embed index writes with the passage embedder and queries with the query embedder."""
 
     _index_embedder: Embedder = PrivateAttr()
@@ -149,7 +177,7 @@ class JinaLlamaEmbedding(BaseEmbedding):
         model_name: str,
     ) -> None:
         """Keep both embedders. Batches are sized to match our provider calls; model_name is
-        the label LlamaIndex reports (JINA_EMBEDDING_MODEL)."""
+        the label LlamaIndex reports (EMBEDDING_MODEL)."""
         super().__init__(embed_batch_size=batch_size, model_name=model_name)
         self._index_embedder = index_embedder
         self._query_embedder = query_embedder
@@ -159,8 +187,8 @@ class JinaLlamaEmbedding(BaseEmbedding):
         return self._query_embedder.embed([query])[0]
 
     async def _aget_query_embedding(self, query: str) -> list[float]:
-        """Async callers use the same synchronous provider call."""
-        return self._get_query_embedding(query)
+        """Embed one question with the query task without blocking the event loop."""
+        return (await self._query_embedder.aembed([query]))[0]
 
     def _get_text_embedding(self, text: str) -> list[float]:
         """Embed one chunk with the passage task."""

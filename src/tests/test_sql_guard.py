@@ -9,9 +9,7 @@ TABLES = {"t": "d_main", "items": "d_items"}
 PARAMS = {"sku": "A1", "ids": [1, 2]}
 
 
-@pytest.mark.parametrize(
-    ("text", "expected"),
-    [
+ALLOWED_QUERIES_ARE_REWRITTEN_TO_STORED_TABLES_CASES = [
         ("SELECT SUM(amount) FROM t", 'SELECT SUM(amount) FROM ds."d_main" AS t'),
         (
             "SELECT t.x FROM t JOIN items i ON i.source_row = t.source_row",
@@ -35,11 +33,13 @@ PARAMS = {"sku": "A1", "ids": [1, 2]}
             'SELECT region, ROUND(CAST(AVG(amount) AS DECIMAL), 2) FROM ds."d_main" AS t '
             "GROUP BY region",
         ),
-    ],
-)
-def test_allowed_queries_are_rewritten_to_stored_tables(text: str, expected: str) -> None:
+    ]
+
+
+def test_allowed_queries_are_rewritten_to_stored_tables() -> None:
     """Listed short names become the stored ds tables; aliases and CTE names are kept."""
-    assert guard(text, TABLES, PARAMS).sql == expected
+    for text, expected in ALLOWED_QUERIES_ARE_REWRITTEN_TO_STORED_TABLES_CASES:
+        assert guard(text, TABLES, PARAMS).sql == expected
 
 
 def test_parameters_become_psycopg_placeholders() -> None:
@@ -53,9 +53,7 @@ def test_parameters_become_psycopg_placeholders() -> None:
     assert guarded.params == ("sku", "ids")
 
 
-@pytest.mark.parametrize(
-    ("text", "reason"),
-    [
+UNSAFE_QUERIES_ARE_REFUSED_CASES = [
         ("SELECT * FROM ds.d_other", "without a schema"),
         ("SELECT * FROM d_other", "Unknown table d_other"),
         ("SELECT * FROM pg_stat_activity", "Unknown table pg_stat_activity"),
@@ -74,12 +72,14 @@ def test_parameters_become_psycopg_placeholders() -> None:
         ("SELECT 1 FROM t; DROP TABLE t", "exactly one statement"),
         ("SELECT * FROM t WHERE sku = $other", r"Unknown parameter \$other"),
         ("WITH t AS (SELECT 1) SELECT * FROM t", "not a table"),
-    ],
-)
-def test_unsafe_queries_are_refused(text: str, reason: str) -> None:
+    ]
+
+
+def test_unsafe_queries_are_refused() -> None:
     """Other tables, catalogs, unsafe functions, role changes, and writes are refused."""
-    with pytest.raises(UnsafeQueryError, match=reason):
-        guard(text, TABLES, PARAMS)
+    for text, reason in UNSAFE_QUERIES_ARE_REFUSED_CASES:
+        with pytest.raises(UnsafeQueryError, match=reason):
+            guard(text, TABLES, PARAMS)
 
 
 def test_refusal_names_the_allowed_tables() -> None:

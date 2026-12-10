@@ -14,15 +14,18 @@ from llama_index.core.utils import get_tokenizer
 from psycopg.types.json import Jsonb
 
 from app.config.settings import Settings
-from app.db.database import connect_db
+from app.db.database import connect_async_db
 from app.rag.prompts.prompts import MEMORY_SUMMARY_PROMPT
 from app.rag.providers.llm import build_llm
+
+ASYNC_ONLY = "PostgresChatStore is async only (no threads on the request path): use a* methods"
 
 
 class PostgresChatStore(BaseChatStore):
     """Chat store that keeps each conversation's working copy in conversation_memory.
 
-    Each key is a conversation ID. Messages are stored as JSON, oldest first.
+    Each key is a conversation ID. Messages are stored as JSON, oldest first. Every method that
+    does work is async; the sync methods LlamaIndex's base class requires refuse to run.
     """
 
     database_url: str
@@ -32,20 +35,20 @@ class PostgresChatStore(BaseChatStore):
         """Return the name used when the store is serialized."""
         return "PostgresChatStore"
 
-    def get_messages(self, key: str) -> list[ChatMessage]:
+    async def aget_messages(self, key: str) -> list[ChatMessage]:
         """Return the stored messages for the conversation, oldest first."""
-        with connect_db(self.database_url) as db:
-            stored = db.query_value(
+        async with connect_async_db(self.database_url) as db:
+            stored = await db.query_value(
                 "SELECT messages FROM conversation_memory WHERE conversation_id = %s",
                 (UUID(key),),
             )
         return [ChatMessage.model_validate(item) for item in stored or []]
 
-    def set_messages(self, key: str, messages: list[ChatMessage]) -> None:
+    async def aset_messages(self, key: str, messages: list[ChatMessage]) -> None:
         """Replace the conversation's stored messages with the given list."""
         payload = [message.model_dump(mode="json") for message in messages]
-        with connect_db(self.database_url) as db:
-            db.execute(
+        async with connect_async_db(self.database_url) as db:
+            await db.execute(
                 """
                 INSERT INTO conversation_memory (conversation_id, messages, updated_at)
                 VALUES (%s, %s, now())
@@ -55,11 +58,11 @@ class PostgresChatStore(BaseChatStore):
                 (UUID(key), Jsonb(payload)),
             )
 
-    def add_message(self, key: str, message: ChatMessage) -> None:
+    async def async_add_message(self, key: str, message: ChatMessage) -> None:
         """Append one message to the conversation's stored messages."""
         payload = [message.model_dump(mode="json")]
-        with connect_db(self.database_url) as db:
-            db.execute(
+        async with connect_async_db(self.database_url) as db:
+            await db.execute(
                 """
                 INSERT INTO conversation_memory (conversation_id, messages, updated_at)
                 VALUES (%s, %s, now())
@@ -70,40 +73,108 @@ class PostgresChatStore(BaseChatStore):
                 (UUID(key), Jsonb(payload)),
             )
 
-    def delete_messages(self, key: str) -> None:
+    async def adelete_messages(self, key: str) -> None:  # type: ignore[override]
         """Remove the conversation's working copy. The next read reseeds it from the transcript."""
-        with connect_db(self.database_url) as db:
-            db.execute("DELETE FROM conversation_memory WHERE conversation_id = %s", (UUID(key),))
+        async with connect_async_db(self.database_url) as db:
+            await db.execute(
+                "DELETE FROM conversation_memory WHERE conversation_id = %s", (UUID(key),)
+            )
 
-    def delete_message(self, key: str, idx: int) -> ChatMessage | None:
+    async def adelete_message(self, key: str, idx: int) -> ChatMessage | None:
         """Remove one message by index and return it."""
-        messages = self.get_messages(key)
+        messages = await self.aget_messages(key)
         if not 0 <= idx < len(messages):
             return None
         removed = messages.pop(idx)
-        self.set_messages(key, messages)
+        await self.aset_messages(key, messages)
         return removed
 
-    def delete_last_message(self, key: str) -> ChatMessage | None:
+    async def adelete_last_message(self, key: str) -> ChatMessage | None:
         """Remove and return the last stored message."""
-        messages = self.get_messages(key)
+        messages = await self.aget_messages(key)
         if not messages:
             return None
-        return self.delete_message(key, len(messages) - 1)
+        return await self.adelete_message(key, len(messages) - 1)
 
-    def get_keys(self) -> list[str]:
+    async def aget_keys(self) -> list[str]:
         """Return the conversation IDs that have a working copy."""
-        with connect_db(self.database_url) as db:
-            rows = db.query("SELECT conversation_id FROM conversation_memory")
+        async with connect_async_db(self.database_url) as db:
+            rows = await db.query("SELECT conversation_id FROM conversation_memory")
         return [str(row["conversation_id"]) for row in rows]
 
+    def get_messages(self, key: str) -> list[ChatMessage]:
+        """Refuse: async only."""
+        raise NotImplementedError(ASYNC_ONLY)
 
-def build_memory(settings: Settings, conversation_id: UUID) -> ChatSummaryMemoryBuffer:
+    def set_messages(self, key: str, messages: list[ChatMessage]) -> None:
+        """Refuse: async only."""
+        raise NotImplementedError(ASYNC_ONLY)
+
+    def add_message(self, key: str, message: ChatMessage) -> None:
+        """Refuse: async only."""
+        raise NotImplementedError(ASYNC_ONLY)
+
+    def delete_messages(self, key: str) -> list[ChatMessage] | None:
+        """Refuse: async only."""
+        raise NotImplementedError(ASYNC_ONLY)
+
+    def delete_message(self, key: str, idx: int) -> ChatMessage | None:
+        """Refuse: async only."""
+        raise NotImplementedError(ASYNC_ONLY)
+
+    def delete_last_message(self, key: str) -> ChatMessage | None:
+        """Refuse: async only."""
+        raise NotImplementedError(ASYNC_ONLY)
+
+    def get_keys(self) -> list[str]:
+        """Refuse: async only."""
+        raise NotImplementedError(ASYNC_ONLY)
+
+
+class AsyncSummaryMemory(ChatSummaryMemoryBuffer):
+    """LlamaIndex's summary buffer with an async get: the same split and prompt, awaited.
+
+    The library's `get` summarizes with a sync model call, which would block the event loop
+    (its `aput` shows the same pattern). aset and aget are the async twins of `set` and `get`.
+    """
+
+    async def aset(self, messages: list[ChatMessage]) -> None:
+        """Replace the stored history."""
+        await self.chat_store.aset_messages(self.chat_store_key, messages)
+
+    async def aget(self) -> list[ChatMessage]:
+        """Return the history within the token budget, summarizing and storing the rest."""
+        history = await self.chat_store.aget_messages(self.chat_store_key)
+        if not history:
+            return []
+        full_text, to_summarize = self._split_messages_summary_or_full_text(history)
+        if self.llm is None or not to_summarize:
+            updated = full_text
+        else:
+            updated = [await self._asummarize_oldest(to_summarize), *full_text]
+        self._token_count = 0
+        await self.aset(updated)
+        return updated
+
+    async def _asummarize_oldest(self, to_summarize: list[ChatMessage]) -> ChatMessage:
+        """Summarize the messages that no longer fit, as one SYSTEM message."""
+        assert self.llm is not None
+        if len(to_summarize) == 1 and to_summarize[0].role == MessageRole.SYSTEM:
+            return to_summarize[0]  # only the earlier summary: nothing new to add
+        prompt = [
+            ChatMessage(role=MessageRole.SYSTEM, content=self.summarize_prompt),
+            ChatMessage(role=MessageRole.USER, content=self._get_prompt_to_summarize(to_summarize)),
+        ]
+        reply = await self.llm.achat(prompt)
+        return ChatMessage(role=MessageRole.SYSTEM, content=reply.message.content)
+
+
+def build_memory(settings: Settings, conversation_id: UUID) -> AsyncSummaryMemory:
     """Return the summary buffer for one conversation, backed by the PostgreSQL chat store.
 
     Summaries use the small summary model from settings.
     """
-    return ChatSummaryMemoryBuffer(
+    return AsyncSummaryMemory(
         token_limit=settings.chat_memory_token_limit,
         llm=build_llm(settings, settings.gemini_summary_model), tokenizer_fn=get_tokenizer(),
         summarize_prompt=MEMORY_SUMMARY_PROMPT,
@@ -129,14 +200,18 @@ def split_memory(messages: list[ChatMessage]) -> tuple[str, list[dict[str, str]]
     return summary, history
 
 
-def seed_memory(settings: Settings, conversation_id: UUID, rows: list[dict[str, str]]) -> None:
+async def seed_memory(
+    settings: Settings, conversation_id: UUID, rows: list[dict[str, str]]
+) -> None:
     """Fill an empty working copy from the transcript, then compact it to the token budget."""
     memory = build_memory(settings, conversation_id)
-    memory.set(transcript_as_chat(rows))
-    memory.get()
+    await memory.aset(transcript_as_chat(rows))
+    await memory.aget()
 
 
-def record_turn(settings: Settings, conversation_id: UUID, question: str, answer: str) -> None:
+async def record_turn(
+    settings: Settings, conversation_id: UUID, question: str, answer: str
+) -> None:
     """Add a saved turn to the working copy and compact it. Summaries call the model once.
 
     If anything fails, the working copy is deleted so the next read reseeds it from the
@@ -144,9 +219,10 @@ def record_turn(settings: Settings, conversation_id: UUID, question: str, answer
     """
     try:
         memory = build_memory(settings, conversation_id)
-        memory.put(ChatMessage(role=MessageRole.USER, content=question))
-        memory.put(ChatMessage(role=MessageRole.ASSISTANT, content=answer))
-        memory.get()
+        await memory.aput(ChatMessage(role=MessageRole.USER, content=question))
+        await memory.aput(ChatMessage(role=MessageRole.ASSISTANT, content=answer))
+        await memory.aget()
     except Exception:
-        PostgresChatStore(database_url=settings.database_url).delete_messages(str(conversation_id))
+        store = PostgresChatStore(database_url=settings.database_url)
+        await store.adelete_messages(str(conversation_id))
         raise

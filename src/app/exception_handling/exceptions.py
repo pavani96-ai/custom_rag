@@ -14,11 +14,7 @@ class EmbeddingError(Exception):
 
 
 class RerankError(Exception):
-    """Jina did not return a usable reranking result."""
-
-
-class IndexingError(Exception):
-    """Raised when OpenSearch reports a shard failure while counting chunks."""
+    """Vertex AI did not return a usable reranking result."""
 
 
 class PlanError(ValueError):

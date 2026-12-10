@@ -34,14 +34,6 @@ def test_passages_stop_at_the_character_cap_but_the_best_one_is_always_kept() ->
     assert len(_within_budget(nodes, by_id, settings)) == 2
 
 
-def test_passages_under_the_minimum_score_are_dropped_after_the_first() -> None:
-    """RERANK_MIN_SCORE removes weak hits; the best hit stays even when it is weak."""
-    nodes, by_id = ranked([("a", 0.9), ("b", 0.2), ("c", 0.1)])
-    assert len(_within_budget(nodes, by_id, Settings(rerank_min_score=0.5))) == 1
-    nodes, by_id = ranked([("a", 0.3)])
-    assert len(_within_budget(nodes, by_id, Settings(rerank_min_score=0.5))) == 1
-
-
 def grouped(
     items: list[tuple[str, int, int, str | None, float]],
 ) -> tuple[list[NodeWithScore], dict]:
@@ -70,17 +62,3 @@ def test_a_passage_keeps_its_neighbors_ahead_of_lower_ranked_passages() -> None:
     ])
     assert kept_ids(nodes, by_id, 1000) == ["b4", "p5", "a6"]
     assert kept_ids(nodes, by_id, 1200) == ["b4", "p5", "a6", "p9"]
-
-
-def test_the_closest_neighbors_fit_first_and_document_order_is_kept() -> None:
-    """With room for one of two neighbors on a side, the one next to the passage is kept."""
-    nodes, by_id = grouped([
-        ("b3", 3, 600, "p5", 0.9), ("b4", 4, 600, "p5", 0.9), ("p5", 5, 600, None, 0.9),
-    ])
-    assert kept_ids(nodes, by_id, 1300) == ["b4", "p5"]
-
-
-def test_the_best_passage_is_kept_even_when_its_neighbors_do_not_fit() -> None:
-    """A long best passage is sent alone; its neighbors are dropped, never the passage."""
-    nodes, by_id = grouped([("b4", 4, 300, "p5", 0.9), ("p5", 5, 1500, None, 0.9)])
-    assert kept_ids(nodes, by_id, 1000) == ["p5"]

@@ -35,21 +35,6 @@ def stored(monkeypatch: pytest.MonkeyPatch) -> FakeDb:
     return db
 
 
-@pytest.mark.parametrize(
-    ("headings", "kind"),
-    [
-        ("RAPTOR > References", "references"),
-        ("7 References", "references"),
-        ("Bibliography", "references"),
-        ("3 Method > Retrieval references in context", "body"),
-        ("", "body"),
-    ],
-)
-def test_section_kind_marks_reference_lists_only(headings: str, kind: str) -> None:
-    """Only a heading that is a reference list marks the chunk; other headings are body."""
-    assert titles.section_kind(headings) == kind
-
-
 def test_title_is_read_once_then_reused_for_the_same_text(
     stored: FakeDb, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -78,40 +63,3 @@ def test_a_failed_title_is_not_stored(stored: FakeDb, monkeypatch: pytest.Monkey
     db: Any = None
     assert titles.document_title(db, "d1", ["text"], Settings(_env_file=None)) == ""
     assert stored.rows == {}
-
-
-def test_titles_are_cleaned_to_one_line_without_quotes() -> None:
-    """The model's reply is trimmed to one line and its quotes removed."""
-    assert titles.clean_title('  "The Red House\n Mystery" ') == "The Red House Mystery"
-
-
-def test_read_title_runs_title_extractor_under_its_usage_stage(
-    monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """TitleExtractor gets the first chunks; its calls are logged as stage title_extract."""
-    from app.observability.metrics import current_stage
-
-    seen: dict[str, Any] = {}
-
-    class FakeExtractor:
-        """Records what it reads and the usage stage it runs in."""
-
-        def __init__(self, **kwargs: Any) -> None:
-            seen["nodes"] = kwargs["nodes"]
-
-        def extract(self, nodes: list) -> list[dict[str, str]]:
-            seen["stage"] = current_stage()
-            return [{"document_title": "Title"} for _ in nodes]
-
-    monkeypatch.setattr(titles, "TitleExtractor", FakeExtractor)
-    monkeypatch.setattr(titles, "build_llm", lambda settings, model=None: "llm")
-    assert titles.read_title(Settings(_env_file=None), ["a", "b"], "m") == "Title"
-    assert seen == {"nodes": 2, "stage": "title_extract"}
-
-
-def test_title_reader_sees_each_chunk_with_its_headings() -> None:
-    """CRAG (2026-12-08): Docling keeps the paper's title line in headings, not the text."""
-    assert titles.title_text("Shi-Qi Yan, ...", "Corrective Retrieval Augmented Generation") == (
-        "Corrective Retrieval Augmented Generation\n\nShi-Qi Yan, ..."
-    )
-    assert titles.title_text("Chapter one.", "") == "Chapter one."

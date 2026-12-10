@@ -18,14 +18,17 @@ name their stage with `llm_stage`.
 
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any
 
+import aiohttp
 import httpx
 import psycopg
 import redis
+import structlog
+from google.api_core import exceptions
 from llama_index.core.instrumentation import get_dispatcher
 from llama_index.core.instrumentation.event_handlers import BaseEventHandler
 from llama_index.core.instrumentation.events import BaseEvent
@@ -45,16 +48,17 @@ from opentelemetry.sdk.resources import Resource
 
 from app.config.settings import Settings, get_settings
 from app.db.database import connect_db
-from app.observability.logs import get_logger
 
 # OpenTelemetry instruments and recorders.
 
 METER_NAME = "rag"
 CLOUD_EXPORT_INTERVAL_MS = 60_000
 MS_PER_SECOND = 1000
+# HTTP statuses that mean the provider's deadline passed (Vertex answers 504 DEADLINE_EXCEEDED).
+TIMEOUT_CODES = frozenset({408, 504})
 TOKENS_PER_MILLION = 1_000_000
 
-logger = get_logger(__name__)
+logger = structlog.get_logger(__name__)
 _started = False
 
 
@@ -243,7 +247,7 @@ def record_rate_limited(provider: str) -> None:
 
 
 def record_query_route(route: str) -> None:
-    """Count one question by its route: hybrid, sql, summary, multistep, off_topic, or chat."""
+    """Count one question by its route (hybrid, sql, summary, multistep, off_topic, blocked)."""
     _instruments.query_routes.add(1, {"route": route})
 
 
@@ -269,10 +273,16 @@ def llm_cost_usd(
 
 
 def error_kind(error: BaseException) -> str:
-    """Classify a provider failure as 'timeout' or 'error' for the error counter."""
-    if isinstance(error, (TimeoutError, httpx.TimeoutException)):
+    """Classify a provider failure as 'timeout' or 'error' for the error counter.
+
+    A Vertex deadline arrives as HTTP 504 (SDK errors) or DeadlineExceeded (gRPC), and a call past
+    its own timeout as a plain TimeoutError, httpx's timeout, or aiohttp's.
+    """
+    if isinstance(error, (TimeoutError, httpx.TimeoutException, aiohttp.ServerTimeoutError)):
         return "timeout"
-    return "error"
+    if isinstance(error, exceptions.DeadlineExceeded):
+        return "timeout"
+    return "timeout" if getattr(error, "code", None) in TIMEOUT_CODES else "error"
 
 
 def _seconds(duration_ms: float) -> float:
@@ -286,7 +296,7 @@ def record_answer_outcome(route: str, outcome: str) -> None:
 
 
 def record_ingest_path(path: str) -> None:
-    """Count one indexed text document by its reader: docling, plain, ocr, or no_text."""
+    """Count one indexed text document by its reader: layout, plain, ocr, or no_text."""
     _instruments.ingest_paths.add(1, {"path": path})
 
 
@@ -314,7 +324,12 @@ FRESHNESS_SQL = (
 
 
 def register_api_gauges(settings: Settings) -> None:
-    """Register the scrape-time gauges. Call once per process, after the meter provider is set."""
+    """Register the scrape-time gauges. Call once per process, after the meter provider is set.
+
+    OpenTelemetry calls these callbacks (plain functions) on the metric reader's own thread at
+    scrape time, never on the event loop, so they use the sync Redis and `Db` clients with short
+    timeouts; the request path never calls them.
+    """
     meter = otel_metrics.get_meter(METER_NAME)
     meter.create_observable_gauge(
         "rag_ingest_queue_depth", callbacks=[_queue_depth_callback(settings)], unit="{job}",
@@ -438,6 +453,19 @@ def stream_text(llm: LLM, prompt: str, stage: str) -> Iterator[str]:
     return (response.delta for response in stream if response.delta)
 
 
+async def astream_text(llm: LLM, prompt: str, stage: str) -> AsyncIterator[str]:
+    """Stream one completion under a stage label as text pieces, without blocking.
+
+    The stage is set only while the stream is created, as in stream_text: the usage event that
+    reads it is emitted then.
+    """
+    with llm_stage(stage):
+        stream = await llm.astream_complete(prompt)
+    async for response in stream:
+        if response.delta:
+            yield response.delta
+
+
 def current_stage() -> str:
     """Return the stage label of the model calls made now."""
     return _stage.get()
@@ -458,6 +486,26 @@ def model_prices(settings: Settings, model: str) -> tuple[float, float]:
     return 0.0, 0.0
 
 
+def _call_cost(
+    settings: Settings, model: str, input_tokens: int, output_tokens: int, cached_tokens: int,
+) -> float:
+    """Return one call's USD cost; cached input tokens are billed at a fraction of the price."""
+    saved = cached_tokens * (1 - settings.gemini_cached_input_price_factor)
+    billed_input = max(0.0, input_tokens - saved)
+    return llm_cost_usd(billed_input, output_tokens, *model_prices(settings, model))
+
+
+def call_cost_usd(settings: Settings, model: str, raw: object) -> float:
+    """Return the cost of a finished call from its raw response; 0 when it reports no tokens."""
+    # Imported here for the same reason as in _record_end: rag.providers imports this module.
+    from app.rag.providers.llm import cached_input_tokens, token_usage
+
+    usage = token_usage(raw)
+    if usage is None:
+        return 0.0
+    return _call_cost(settings, model, usage[0], usage[1], cached_input_tokens(raw))
+
+
 def record_call(
     stage: str, model: str, input_tokens: int | None, output_tokens: int | None,
     duration_ms: float | None = None, cached_tokens: int = 0,
@@ -469,10 +517,7 @@ def record_call(
     """
     cost = None
     if input_tokens is not None and output_tokens is not None:
-        settings = get_settings()
-        saved = cached_tokens * (1 - settings.gemini_cached_input_price_factor)
-        billed_input = max(0.0, input_tokens - saved)
-        cost = llm_cost_usd(billed_input, output_tokens, *model_prices(settings, model))
+        cost = _call_cost(get_settings(), model, input_tokens, output_tokens, cached_tokens)
         record_llm_usage(model, stage, input_tokens, output_tokens, cost)
     logger.info(
         "llm_usage", stage=stage, model=model.removeprefix(MODEL_PREFIX), input_tokens=input_tokens,

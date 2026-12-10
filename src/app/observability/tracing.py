@@ -4,8 +4,8 @@ Spans are created in-process so log lines carry trace IDs; no exporter is attach
 LANGFUSE_TRACING_ENABLED is true, Langfuse gets one trace per `/ask` request or chat turn (a
 root `chain` observation with the question as input and the answer as output, the conversation
 as session, the user as user ID) and one per worker indexing job. Pipeline stages
-(`timed_stage`) become child observations, and every LlamaIndex model, embedding, and rerank
-call becomes a generation through the OpenInference instrumentor, with model and tokens.
+(`timed_stage`, including embedding and rerank) become child observations, and every LlamaIndex
+model call becomes a generation through the OpenInference instrumentor, with model and tokens.
 Embedding vectors and embedded chunk text are not sent. Langfuse adds its span processor to the
 app's global tracer provider (`configure_tracing` runs first), so log lines keep their trace
 IDs. Off by default: question text, retrieved passages, and table rows leave the process when
@@ -20,12 +20,13 @@ appends to the same list.
 import datetime
 import json
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar
 from decimal import Decimal
 from typing import Any
 
+import structlog
 from opentelemetry import context as otel_context
 from opentelemetry import trace
 from opentelemetry.sdk.resources import Resource
@@ -33,13 +34,12 @@ from opentelemetry.sdk.trace import ReadableSpan, Span, SpanProcessor, TracerPro
 from opentelemetry.trace import Tracer
 
 from app.config.settings import Settings
-from app.observability.logs import get_logger
 from app.observability.metrics import record_stage
 from app.schema.models import ExecutedQuery
 
 # OpenTelemetry tracer and stage spans.
 
-logger = get_logger(__name__)
+logger = structlog.get_logger(__name__)
 
 
 def configure_tracing(service_name: str) -> None:
@@ -49,6 +49,12 @@ def configure_tracing(service_name: str) -> None:
         return
     provider = TracerProvider(resource=Resource.create({"service.name": service_name}))
     trace.set_tracer_provider(provider)
+
+
+def current_trace_id() -> str | None:
+    """Return the active span's trace ID as 32 hex characters, or None outside a span."""
+    context = trace.get_current_span().get_span_context()
+    return format(context.trace_id, "032x") if context.is_valid else None
 
 
 def get_tracer(name: str) -> Tracer:
@@ -86,10 +92,13 @@ ROOT_TYPE = "chain"
 # Observation type per pipeline stage; stages not listed are plain spans.
 STAGE_TYPES = {
     "hybrid_search": "retriever", "vector_search": "retriever", "keyword_search": "retriever",
-    "table_sql_run": "tool", "neighbors": "retriever", "guard_question": "guardrail",
-    "guard_answer": "guardrail", "scan_chunks": "guardrail",
+    "table_sql_run": "tool", "neighbors": "retriever", "rerank": "retriever",
+    "embed_chunks": "embedding", "guard_answer": "guardrail", "scan_chunks": "guardrail",
 }
-LLM_METHODS = ("complete", "chat", "stream_complete", "stream_chat", "acomplete", "achat")
+LLM_METHODS = (
+    "complete", "chat", "stream_complete", "stream_chat",
+    "acomplete", "achat", "astream_complete", "astream_chat",
+)
 INSTRUMENTOR_SCOPE = "openinference"
 DEFAULT_STAGE = "other"
 PROMPT_TOKENS = "llm.token_count.prompt"
@@ -306,12 +315,12 @@ class RequestTrace:
             self._observation.update(output=output, metadata=metadata)
         self._observation.end()
 
-    def stream(self, frames: Iterator[str]) -> Iterator[str]:
+    async def stream(self, frames: AsyncIterator[str]) -> AsyncIterator[str]:
         """Yield SSE frames, producing each inside the trace; end it with the final frame."""
         try:
             while True:
                 with self.active():
-                    frame = next(frames, None)
+                    frame = await anext(frames, None)
                 if frame is None:
                     break
                 self._note_final(frame)

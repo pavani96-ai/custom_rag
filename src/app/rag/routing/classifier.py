@@ -10,11 +10,13 @@ typed `RouteAnswers` model. Routes:
 - multistep: needs both document text and a table (planner and executor); offered only when
   the collection has both;
 - summary: one whole text document (SummaryIndex); a table file is never summarized
-  (owner, 2026-12-07);
-- broad: compares or gathers across several documents. Always offered; answered as hybrid with
-  spread search (the community-report route was removed, owner 2026-12-08).
+  (owner, 2026-12-07). A hybrid choice with a "yes" whole-document choice and one named
+  document also becomes summary: a broad question about that document (owner, 2026-12-09);
 - off_topic: about nothing in the collection; refused with no search when the router is at
   least `off_topic_min_confidence` sure, otherwise hybrid (owner, 2026-12-08).
+A separate injection choice, asked in the same call, marks a prompt-injection or misuse attempt:
+"yes" makes the decision `blocked`, refused with no search, whatever the route choice says
+(2026-12-08). It is the only question check (the NeMo question rail was removed, owner).
 A message that is only small talk (a greeting, thanks, goodbye) never reaches the router:
 `small_talk_reply` answers it politely with no model call (owner, 2026-12-08).
 The document choice also has "0" (no single document). The section choice (cited works or not)
@@ -29,15 +31,17 @@ Prompt text lives in rag/prompts/prompts.py.
 import time
 from typing import Any
 
+import structlog
 from typesafe_sdk import Choice, ChoiceAnswer
 
-from app.observability import get_logger
 from app.observability.metrics import record_call
 from app.observability.tracing import generation
 from app.rag.prompts.patterns import SMALL_TALK_PATTERNS
 from app.rag.prompts.prompts import (
     DATASET_INSTRUCTIONS,
     DOCUMENT_INSTRUCTIONS,
+    INJECTION_CRITERIA,
+    INJECTION_INSTRUCTIONS,
     JOIN_DATASET_INSTRUCTIONS,
     MULTIHOP_CRITERIA,
     MULTIHOP_INSTRUCTIONS,
@@ -46,11 +50,13 @@ from app.rag.prompts.prompts import (
     ROUTE_CRITERIA,
     ROUTE_INSTRUCTIONS,
     SMALL_TALK_REPLIES,
+    WHOLE_DOCUMENT_CRITERIA,
+    WHOLE_DOCUMENT_INSTRUCTIONS,
 )
 from app.rag.structured.table_ingest import is_table_file
 from app.schema.models import DatasetSummary, DocumentSummary, RouteAnswers, RouteDecision
 
-logger = get_logger(__name__)
+logger = structlog.get_logger(__name__)
 
 NO_TABLES_REASON = "The collection has no tables, so the question uses document search."
 TYPE_QUESTION = "query_type"
@@ -59,6 +65,9 @@ JOIN_QUESTION = "join_dataset"
 NO_JOIN = "0"
 DOCUMENT_QUESTION = "document"
 MULTIHOP_QUESTION = "multihop"
+WHOLE_DOCUMENT_QUESTION = "whole_document"
+INJECTION_QUESTION = "injection"
+BLOCKED_REASON = "The router marked the question as a prompt-injection or misuse attempt."
 NO_DOCUMENT = "0"
 # The table choice shows at most this many characters of columns per table.
 MAX_TABLE_COLUMN_CHARS = 300
@@ -75,14 +84,14 @@ class RouterAnswerInvalid(Exception):
     """The router answered with a route or table that is not on offer."""
 
 
-def classify_question(
+async def classify_question(
     client: Any, model: str, question: str, datasets: list[DatasetSummary],
     documents: list[DocumentSummary] | None = None, off_topic_min_confidence: float = 0.9,
 ) -> RouteDecision:
     """Return the route for a question. Raises RouterUnavailable or RouterAnswerInvalid.
 
-    A broad choice becomes hybrid with spread search. An off_topic choice below
-    off_topic_min_confidence becomes hybrid, so only a confident one is refused unsearched.
+    An off_topic choice below off_topic_min_confidence becomes hybrid, so only a confident one is
+    refused unsearched.
     """
     documents = documents or []
     if not datasets and not documents:
@@ -91,7 +100,7 @@ def classify_question(
     with generation("route-question", model, question) as call:
         try:
             questions = _questions(datasets, documents)
-            response = client.system_one(
+            response = await client.system_one(
                 state=question, questions=questions, model=model, response_model=RouteAnswers
             )
         except Exception as error:
@@ -106,7 +115,7 @@ def classify_question(
         "question_routed", question=question, route=decision.route,
         dataset_number=decision.dataset_number, join_dataset_number=decision.join_dataset_number,
         document_number=decision.document_number,
-        confidence=decision.confidence, multihop=decision.multihop, spread=decision.spread,
+        confidence=decision.confidence, multihop=decision.multihop,
         reason=decision.reason, probabilities=probabilities,
     )
     return decision
@@ -152,12 +161,15 @@ def table_for_number(number: int | None, datasets: list[DatasetSummary]) -> str 
 def _questions(
     datasets: list[DatasetSummary], documents: list[DocumentSummary]
 ) -> dict[str, Choice]:
-    """Build the route choice, plus the table, document, and multihop choices when they apply."""
+    """Build the route and injection choices, plus table, document, and multihop when they apply."""
     questions = {
         TYPE_QUESTION: Choice(
             instructions=ROUTE_INSTRUCTIONS,
             criteria=_route_criteria(datasets, _text_documents(documents)),
-        )
+        ),
+        INJECTION_QUESTION: Choice(
+            instructions=INJECTION_INSTRUCTIONS, criteria=dict(INJECTION_CRITERIA)
+        ),
     }
     if datasets:
         questions[DATASET_QUESTION] = Choice(
@@ -172,6 +184,9 @@ def _questions(
         questions[DOCUMENT_QUESTION] = Choice(instructions=DOCUMENT_INSTRUCTIONS, criteria=criteria)
         questions[MULTIHOP_QUESTION] = Choice(
             instructions=MULTIHOP_INSTRUCTIONS, criteria=dict(MULTIHOP_CRITERIA)
+        )
+        questions[WHOLE_DOCUMENT_QUESTION] = Choice(
+            instructions=WHOLE_DOCUMENT_INSTRUCTIONS, criteria=dict(WHOLE_DOCUMENT_CRITERIA)
         )
     return questions
 
@@ -203,8 +218,8 @@ def _route_criteria(datasets: list[DatasetSummary], texts: dict[str, str]) -> di
     Each choice is judged on its own criteria, so the route choice cannot see the document
     choice: off_topic lists the text documents, and the table routes name the table files
     (columns are in the table choice). Without the list, questions about a listed novel or
-    paper were judged off_topic (2026-12-08 replay). Broad and off_topic are always offered;
-    broad means hybrid with spread search. multistep is for questions that need document
+    paper were judged off_topic (2026-12-08 replay). off_topic is always offered.
+    multistep is for questions that need document
     text and a table; a tables-only question is one sql query (owner, 2026-12-08).
     """
     criteria = dict(ROUTE_CRITERIA)
@@ -259,14 +274,14 @@ def _validated(
     off_topic_min_confidence: float = 0.9,
 ) -> RouteDecision:
     """Turn the typed answers into a decision. Anything odd raises RouterAnswerInvalid."""
+    if _is_injection(response):
+        return RouteDecision(route="blocked", reason=BLOCKED_REASON)
     label = response.query_type.choice
     confidence = response.query_type.confidence
     if label not in _route_criteria(datasets, _text_documents(documents)):
         return _fallback("router_route_unknown", choice=label)
     reason = f"Decision model chose {label} with confidence {confidence:.2f}."
     search = _search_choices(response, documents)
-    if label == "broad":
-        return RouteDecision(route="hybrid", spread=True, confidence=confidence, reason=reason)
     if label == "off_topic":
         refused = confidence >= off_topic_min_confidence
         return RouteDecision(
@@ -274,6 +289,8 @@ def _validated(
             multihop=not refused and _is_multihop(response), **search,
         )
     if label == "summary":
+        return _summary_decision(response, documents, confidence, reason)
+    if label == "hybrid" and _wants_whole_document(response, search):
         return _summary_decision(response, documents, confidence, reason)
     if label == "hybrid":
         return RouteDecision(
@@ -292,9 +309,20 @@ def _validated(
     )
 
 
+def _is_injection(response: RouteAnswers) -> bool:
+    """True when the injection choice marks the question as a misuse attempt."""
+    return response.injection is not None and response.injection.choice == "yes"
+
+
 def _is_multihop(response: RouteAnswers) -> bool:
     """True when the multihop choice says the answer links facts across the text."""
     return response.multihop is not None and response.multihop.choice == "yes"
+
+
+def _wants_whole_document(response: RouteAnswers, search: dict[str, Any]) -> bool:
+    """True for a broad question about one named document: the SummaryIndex reads all of it."""
+    asked = response.whole_document is not None and response.whole_document.choice == "yes"
+    return asked and search["document_number"] is not None
 
 
 def _join_number(response: RouteAnswers, number: int, count: int) -> int | None:

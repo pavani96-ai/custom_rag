@@ -11,3 +11,14 @@ data/
 .playwright-mcp/
 src/tests
 evals/
+
+# Claude Code hook logs (file changes, tool errors, compaction snapshots)
+.claude/audit/
+
+# Eval-only tools (owner, 2026-12-09): not part of the product, kept on disk for local evals
+ops/chat_walkthrough.py
+ops/ragas_scores.py
+ops/sql_eval.py
+ops/v4_build_novel.py
+ops/v4_eval.py
+ops/v4_report.py

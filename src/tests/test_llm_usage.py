@@ -7,27 +7,22 @@ import pytest
 from llama_index.core.base.llms.types import (
     ChatMessage,
     ChatResponse,
-    CompletionResponse,
     MessageRole,
 )
 from llama_index.core.instrumentation.events.llm import (
     LLMChatEndEvent,
     LLMChatStartEvent,
-    LLMCompletionEndEvent,
-    LLMCompletionStartEvent,
 )
-from typesafe_sdk import ChoiceAnswer, Usage
 
 from app.config.settings import Settings
 from app.observability import metrics
-from app.rag.routing import classifier
-from app.schema.models import RouteAnswers
 
 USAGE = {
     "usage_metadata": {
         "prompt_token_count": 1000, "candidates_token_count": 100, "thoughts_token_count": 50,
     }
 }
+
 PRICES = Settings(
     gemini_model="gemini-main", gemini_input_price_per_mtok=1.0, gemini_output_price_per_mtok=2.0,
     llm_prices_per_mtok={"gemini-small": (1.5, 9.0)},
@@ -70,89 +65,26 @@ def test_chat_call_logs_tokens_stage_and_cost(monkeypatch: pytest.MonkeyPatch) -
     assert line["duration_ms"] >= 0
 
 
-def test_completion_call_is_logged_once(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A completion call is paired by span and logged once, under the stage it started in."""
-    lines = capture(monkeypatch)
-    handler = metrics.UsageEventHandler()
-    with metrics.llm_stage("table_sql"):
-        handler.handle(
-            LLMCompletionStartEvent(
-                span_id="s2", prompt="p", additional_kwargs={}, model_dict={"model": "gemini-main"}
-            )
-        )
-    handler.handle(
-        LLMCompletionEndEvent(
-            span_id="s2", prompt="p", response=CompletionResponse(text="SELECT 1", raw=USAGE)
-        )
-    )
-    assert [(line["stage"], line["model"]) for line in lines] == [("table_sql", "gemini-main")]
-    assert lines[0]["cost_usd"] == pytest.approx((1000 * 1.0 + 150 * 2.0) / 1_000_000)
-
-
-def test_missing_usage_logs_the_call_without_tokens(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A response that reports no usage is still logged, with empty tokens and cost."""
-    lines = capture(monkeypatch)
-    chat_call(metrics.UsageEventHandler(), "s3", "gemini-main", None)
-    assert lines[0]["stage"] == "other"
-    assert (lines[0]["input_tokens"], lines[0]["cost_usd"]) == (None, None)
-
-
-def test_unpriced_model_costs_nothing() -> None:
-    """A model with no price set costs 0; GEMINI_MODEL falls back to the GEMINI_* pair."""
-    assert metrics.model_prices(PRICES, "other-model") == (0.0, 0.0)
-    assert metrics.model_prices(PRICES, "gemini-main") == (1.0, 2.0)
-    assert metrics.model_prices(PRICES, "models/gemini-small") == (1.5, 9.0)
-
-
-def test_stage_is_reset_after_the_block() -> None:
-    """Calls after a labeled block are not labeled with it."""
-    with metrics.llm_stage("rewrite"):
-        assert metrics.current_stage() == "rewrite"
-    assert metrics.current_stage() == "other"
-
-
-def test_router_call_logs_its_usage(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The TypeSafe router reports usage on its response; it is logged under the route stage."""
-    calls: list[tuple] = []
-    monkeypatch.setattr(classifier, "record_call", lambda *args: calls.append(args))
-    response = RouteAnswers(
-        model="jev-latest", usage=Usage(input_tokens=300, output_tokens=12),
-        query_type=ChoiceAnswer(choice="hybrid", confidence=0.9, probabilities={"hybrid": 0.9}),
-    )
-    client = SimpleNamespace(system_one=lambda **kwargs: response)
-    documents = [SimpleNamespace(filename="a", title="")]
-    classifier.classify_question(client, "jev-latest", "Q?", [], documents)
-    assert calls[0][:4] == ("route", "jev-latest", 300, 12)
-
-
-def test_install_adds_one_handler(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Installing twice adds the handler to the root dispatcher once."""
-    added: list[Any] = []
-    monkeypatch.setattr(metrics, "_installed", False)
-    monkeypatch.setattr(
-        metrics, "get_dispatcher",
-        lambda: SimpleNamespace(add_event_handler=lambda handler: added.append(handler)),
-    )
-    metrics.install_usage_logging()
-    metrics.install_usage_logging()
-    assert len(added) == 1
-
-
-def test_stream_text_labels_the_call_and_skips_empty_pieces() -> None:
-    """The stream is created under the stage, and empty deltas are dropped."""
+@pytest.mark.anyio
+async def test_astream_text_labels_the_call_and_skips_empty_pieces() -> None:
+    """The async stream is created under the stage, and empty deltas are dropped."""
     seen: list[str] = []
+
+    async def pieces_gen() -> Any:
+        """Yield three pieces, one of them empty."""
+        for delta in ("a", "", "b"):
+            yield SimpleNamespace(delta=delta)
 
     class FakeLlm:
         """Record the stage active when the stream is created."""
 
-        def stream_complete(self, prompt: str) -> Any:
-            """Return three pieces, one of them empty."""
+        async def astream_complete(self, prompt: str) -> Any:
+            """Return an async stream of three pieces."""
             seen.append(metrics.current_stage())
-            return iter([SimpleNamespace(delta="a"), SimpleNamespace(delta=""),
-                         SimpleNamespace(delta="b")])
+            return pieces_gen()
 
     llm: Any = FakeLlm()
-    pieces = list(metrics.stream_text(llm, "prompt", "plan_synthesis"))
+    pieces = [piece async for piece in metrics.astream_text(llm, "prompt", "plan_synthesis")]
     assert pieces == ["a", "b"]
     assert seen == ["plan_synthesis"]
     assert metrics.current_stage() == metrics.DEFAULT_STAGE

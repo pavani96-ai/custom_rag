@@ -4,13 +4,13 @@ from uuid import UUID
 
 from psycopg.types.json import Jsonb
 
-from app.db.database import Db
+from app.db.database import AsyncDb
 from app.schema.models import CollectionIn, DocumentOut, DocumentSummary
 
 
-def insert_collection(db: Db, workspace_id: UUID, body: CollectionIn) -> dict:
+async def insert_collection(db: AsyncDb, workspace_id: UUID, body: CollectionIn) -> dict:
     """Insert a collection row and return its id, workspace, and title."""
-    return db.query_one(
+    return await db.query_one(
         """
         INSERT INTO collections
             (id, workspace_id, title, description, instructions, response_preferences)
@@ -24,9 +24,9 @@ def insert_collection(db: Db, workspace_id: UUID, body: CollectionIn) -> dict:
     )
 
 
-def list_collections(db: Db, workspace_id: UUID) -> list[dict]:
+async def list_collections(db: AsyncDb, workspace_id: UUID) -> list[dict]:
     """Return the workspace's collections, newest first, as id, workspace, and title."""
-    return db.query(
+    return await db.query(
         """
         SELECT id, workspace_id, title
         FROM collections
@@ -37,9 +37,11 @@ def list_collections(db: Db, workspace_id: UUID) -> list[dict]:
     )
 
 
-def collection_membership(db: Db, collection_id: UUID, user_id: UUID) -> tuple[str, str] | None:
+async def collection_membership(
+    db: AsyncDb, collection_id: UUID, user_id: UUID
+) -> tuple[str, str] | None:
     """Return (workspace_id, role) when the user is a member of the collection's workspace."""
-    row = db.query_one(
+    row = await db.query_one(
         """
         SELECT c.workspace_id, wm.role
         FROM collections c
@@ -53,18 +55,18 @@ def collection_membership(db: Db, collection_id: UUID, user_id: UUID) -> tuple[s
     return str(row["workspace_id"]), str(row["role"])
 
 
-def workspace_role(db: Db, workspace_id: UUID, user_id: UUID) -> str | None:
+async def workspace_role(db: AsyncDb, workspace_id: UUID, user_id: UUID) -> str | None:
     """Return the user's role in the workspace, or None when they are not a member."""
-    role = db.query_value(
+    role = await db.query_value(
         "SELECT role FROM workspace_members WHERE workspace_id = %s AND user_id = %s",
         (workspace_id, user_id),
     )
     return None if role is None else str(role)
 
 
-def ready_documents(db: Db, collection_id: UUID) -> list[DocumentSummary]:
+async def ready_documents(db: AsyncDb, collection_id: UUID) -> list[DocumentSummary]:
     """Return the ready documents ordered by filename, so the router's numbers are stable."""
-    rows = db.query(
+    rows = await db.query(
         "SELECT id, filename, title FROM documents WHERE collection_id = %s AND status = 'ready' "
         "ORDER BY filename, id",
         (collection_id,),
@@ -77,9 +79,9 @@ def ready_documents(db: Db, collection_id: UUID) -> list[DocumentSummary]:
     ]
 
 
-def list_documents(db: Db, collection_id: UUID) -> list[DocumentOut]:
+async def list_documents(db: AsyncDb, collection_id: UUID) -> list[DocumentOut]:
     """Return every document of the collection with its status, newest change first."""
-    rows = db.query(
+    rows = await db.query(
         "SELECT id AS document_id, filename, status, error_message, updated_at FROM documents "
         "WHERE collection_id = %s ORDER BY updated_at DESC, id",
         (collection_id,),
@@ -87,9 +89,9 @@ def list_documents(db: Db, collection_id: UUID) -> list[DocumentOut]:
     return [DocumentOut(**row) for row in rows]
 
 
-def ready_document_ids(db: Db, collection_id: UUID) -> list[str]:
+async def ready_document_ids(db: AsyncDb, collection_id: UUID) -> list[str]:
     """Return the IDs of the collection's documents that are ready to search."""
-    rows = db.query(
+    rows = await db.query(
         "SELECT id FROM documents WHERE collection_id = %s AND status = 'ready'",
         (collection_id,),
     )

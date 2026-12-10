@@ -6,6 +6,7 @@ import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 
+import structlog
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
@@ -13,7 +14,7 @@ from opentelemetry.trace import Span
 
 from app.api.routes import router
 from app.config.settings import get_settings
-from app.observability import configure_logging, get_logger, start_log_context
+from app.observability import configure_logging, start_log_context
 from app.observability.metrics import (
     install_usage_logging,
     record_request,
@@ -26,6 +27,7 @@ from app.observability.tracing import (
     get_tracer,
     shutdown_langfuse,
 )
+from app.rag.storage.chunk_store import close_async_chunk_stores
 
 # Methods and headers the web UI (another origin) sends to the API.
 CORS_METHODS = ["GET", "POST", "DELETE"]
@@ -38,7 +40,7 @@ configure_tracing("rag-api")
 configure_langfuse(settings)
 install_usage_logging()
 tracer = get_tracer(__name__)
-logger = get_logger(__name__)
+logger = structlog.get_logger(__name__)
 
 
 @asynccontextmanager
@@ -47,6 +49,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     setup_metrics("rag-api")
     register_api_gauges(settings)
     yield
+    await close_async_chunk_stores()
     shutdown_langfuse()
 
 

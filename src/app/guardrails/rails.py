@@ -1,37 +1,46 @@
-"""Run the NeMo rails on questions, answers, and document chunks, and return plain verdicts.
+"""Run the answer rail (TypeSafe) and the document rail (NeMo), and return plain verdicts.
 
-Question and answer rails use the "conversation" config; chunks use the "document" config, whose
-policy allows story text such as "ignore him". A rail that cannot run (model outage, bad reply)
-never fails the request: the verdict is allowed with `failed` set, and the caller decides what
-that means (questions and answers pass; a chunk that already matched an injection pattern stays
-flagged). Verdicts are cached by text, so a repeated question costs no model call.
+The answer rail is one yes/no TypeSafe choice on the question and answer (owner, 2026-12-09;
+replaces the NeMo output rail, which took 3.8 s a call against 0.29 s). Chunks use the NeMo
+"document" config, whose policy allows story text such as "ignore him". A rail that cannot run
+(model outage, timeout, bad reply) never fails the request: the verdict is allowed with
+`failed` set, and the caller decides what that means (answers pass; a chunk that already
+matched an injection pattern stays flagged). Verdicts are cached by text, so a repeated answer
+costs no model call.
+
+Questions have no answer rail: the router's injection choice blocks prompt injection in the
+routing call (owner, 2026-12-08: one model call fewer per question).
 """
 
 import asyncio
-import contextvars
-import threading
-from collections.abc import Callable
-from concurrent.futures import Future, ThreadPoolExecutor
+import time
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
-from typing import Literal
 
+import structlog
 from nemoguardrails import LLMRails, RailsConfig
 from nemoguardrails.rails.llm.options import RailStatus, RailType
+from typesafe_sdk import Choice
 
 from app.config.settings import Settings
+from app.guardrails.leaks import has_leak
 from app.guardrails.provider import register_guard_provider
-from app.observability import get_logger
-from app.observability.metrics import llm_stage
+from app.observability.metrics import llm_stage, record_call
 from app.observability.tracing import record_step, timed_stage
+from app.rag.prompts.prompts import ANSWER_RAIL_CRITERIA, ANSWER_RAIL_INSTRUCTIONS
+from app.rag.providers.typesafe import open_rail_client
+from app.schema.models import AnswerRailAnswers
 from app.utils.fingerprint import fingerprint
 
-logger = get_logger(__name__)
+logger = structlog.get_logger(__name__)
 
 CONFIG_DIR = Path(__file__).parent / "config"
 
-ConfigName = Literal["conversation", "document"]
+# Routes whose answers skip the model rail: a whole-document summary reads like a "file dump" to
+# it, and the router's fixed refusal has nothing to check.
+RAIL_SKIPPED_ROUTES = frozenset({"summary", "blocked"})
 
 
 @dataclass(frozen=True)
@@ -45,57 +54,41 @@ class Verdict:
 _cache: dict[str, Verdict] = {}
 
 
-_build_lock = threading.Lock()
-
-
-@lru_cache(maxsize=2)
-def _build_rails(name: ConfigName) -> LLMRails:
-    """Build the rails of one config once per process."""
-    register_guard_provider()
-    return LLMRails(RailsConfig.from_path(str(CONFIG_DIR / name)))
-
-
-def _rails(name: ConfigName) -> LLMRails:
-    """Return the rails of one config; one lock stops two first requests building at once."""
-    with _build_lock:
-        return _build_rails(name)
-
-
-def check_question(settings: Settings, question: str) -> Verdict:
-    """Check a user's question with the input rail."""
-    if not settings.guardrails_enabled:
-        return Verdict(True)
-    with timed_stage("guard_question"):
-        record_step(input=question)
-        verdict = _checked(settings, "question", question, lambda: _run_question(question))
-        record_step(output={"allowed": verdict.allowed, "failed": verdict.failed})
-    return verdict
-
-
 @lru_cache(maxsize=1)
-def _question_pool(workers: int) -> ThreadPoolExecutor:
-    """Return the process's question-rail thread pool (GUARDRAILS_QUESTION_WORKERS threads)."""
-    return ThreadPoolExecutor(max_workers=workers, thread_name_prefix="question-rail")
+def _document_rails() -> LLMRails:
+    """Build the document rails once per process."""
+    register_guard_provider()
+    return LLMRails(RailsConfig.from_path(str(CONFIG_DIR / "document")))
 
 
-def start_question_check(settings: Settings, question: str) -> Future[Verdict]:
-    """Start check_question in a worker thread so it overlaps the rewrite; read `.result()`."""
-    context = contextvars.copy_context()
-    pool = _question_pool(settings.guardrails_question_workers)
-    return pool.submit(context.run, check_question, settings, question)
-
-
-def check_answer(settings: Settings, question: str, answer: str) -> Verdict:
+async def check_answer(settings: Settings, question: str, answer: str) -> Verdict:
     """Check an answer, in the light of its question, with the output rail."""
     if not settings.guardrails_enabled:
         return Verdict(True)
     with timed_stage("guard_answer"):
         record_step(input={"question": question, "answer": answer})
-        verdict = _checked(
-            settings, "answer", f"{question}\n{answer}", lambda: _run_answer(question, answer)
+        verdict = await _checked(
+            settings, "answer", f"{question}\n{answer}",
+            lambda: _run_answer(settings, question, answer),
         )
         record_step(output={"allowed": verdict.allowed, "failed": verdict.failed})
     return verdict
+
+
+async def answer_refused(settings: Settings, question: str, answer: str, route: str | None) -> bool:
+    """Return True when an answer leaks internal names or fails the output rail.
+
+    /ask and chat both end every answer here, so they refuse the same answers.
+    """
+    if has_leak(answer):
+        logger.warning("guard_blocked", rail="leak_check", route=route)
+        return True
+    if route in RAIL_SKIPPED_ROUTES:
+        return False
+    if not (await check_answer(settings, question, answer)).allowed:
+        logger.warning("guard_blocked", rail="answer_rail", route=route)
+        return True
+    return False
 
 
 def check_chunks(settings: Settings, texts: list[str]) -> list[Verdict]:
@@ -106,14 +99,14 @@ def check_chunks(settings: Settings, texts: list[str]) -> list[Verdict]:
         return asyncio.run(_run_chunks(texts, settings.guardrails_doc_concurrency))
 
 
-def _checked(
-    settings: Settings, kind: str, text: str, run: Callable[[], Verdict]
+async def _checked(
+    settings: Settings, kind: str, text: str, run: Callable[[], Awaitable[Verdict]]
 ) -> Verdict:
     """Return the cached verdict for the text, or run the rail and cache its verdict."""
     key = f"{kind}:{fingerprint(text)}"
     if key in _cache:
         return _cache[key]
-    verdict = _safely(run)
+    verdict = await _safely(run)
     if not verdict.failed:
         _remember(key, verdict, settings.guardrails_cache_size)
     return verdict
@@ -128,37 +121,34 @@ def _remember(key: str, verdict: Verdict, max_size: int) -> None:
     _cache[key] = verdict
 
 
-def _safely(run: Callable[[], Verdict]) -> Verdict:
+async def _safely(run: Callable[[], Awaitable[Verdict]]) -> Verdict:
     """Run a rail; a failure is logged and returned as an allowed, failed verdict."""
     try:
-        return run()
+        return await run()
     except Exception as caught:
         logger.warning("guardrail_failed", error_type=type(caught).__name__)
         return Verdict(True, failed=True)
 
 
-def _run_question(question: str) -> Verdict:
-    """Run the input rail on one question."""
-    with llm_stage("guard_input"):
-        result = asyncio.run(
-            _rails("conversation").check_async(
-                [{"role": "user", "content": question}], rail_types=[RailType.INPUT]
-            )
+async def _run_answer(settings: Settings, question: str, answer: str) -> Verdict:
+    """Ask TypeSafe whether to block one answer; "yes" blocks it."""
+    questions = {"block": Choice(
+        instructions=ANSWER_RAIL_INSTRUCTIONS, criteria=dict(ANSWER_RAIL_CRITERIA)
+    )}
+    started = time.perf_counter()
+    async with open_rail_client(settings) as client:
+        if client is None:
+            raise RuntimeError("no TypeSafe API key")
+        response = await client.system_one(
+            state=f"Question: {question}\n\nAnswer: {answer}", questions=questions,
+            model=settings.typesafe_router_model, response_model=AnswerRailAnswers,
         )
-    return _verdict(result.status)
-
-
-def _run_answer(question: str, answer: str) -> Verdict:
-    """Run the output rail on one answer."""
-    messages = [
-        {"role": "user", "content": question},
-        {"role": "assistant", "content": answer},
-    ]
-    with llm_stage("guard_output"):
-        result = asyncio.run(
-            _rails("conversation").check_async(messages, rail_types=[RailType.OUTPUT])
-        )
-    return _verdict(result.status)
+    usage = response.usage
+    record_call(
+        "guard_output", response.model or settings.typesafe_router_model, usage.input_tokens,
+        usage.output_tokens, (time.perf_counter() - started) * 1000,
+    )
+    return Verdict(allowed=response.block.choice != "yes")
 
 
 async def _run_chunks(texts: list[str], concurrency: int) -> list[Verdict]:
@@ -170,7 +160,7 @@ async def _run_chunks(texts: list[str], concurrency: int) -> list[Verdict]:
         """Check one chunk; a failure keeps the other chunks' results."""
         async with gate:
             try:
-                result = await _rails("document").check_async(
+                result = await _document_rails().check_async(
                     [{"role": "user", "content": text}], rail_types=[RailType.INPUT]
                 )
             except Exception as caught:

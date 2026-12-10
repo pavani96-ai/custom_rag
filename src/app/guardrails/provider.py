@@ -1,12 +1,11 @@
 """The model NeMo Guardrails calls: our LlamaIndex Gemini model, so guard calls are logged.
 
-NeMo 0.25 takes any class with `generate_async` registered by name. This one builds the model
-with `build_llm` and runs its blocking `chat` in a worker thread, because the Gemini async
-client is tied to one event loop and each guard check runs in its own loop. The caller names
-the stage with `llm_stage`; the thread inherits it, so each call is logged as `llm_usage`.
+NeMo 0.25 takes any class with `generate_async` registered by name. This one builds a fresh
+model with `build_llm` for each call and awaits its async chat, so it works in the API's one
+event loop and in the worker's short-lived loops alike. The caller names the stage with
+`llm_stage`; the call inherits it, so each call is logged as `llm_usage`.
 """
 
-import asyncio
 from typing import Any
 
 from llama_index.core.llms import ChatMessage, MessageRole
@@ -34,7 +33,7 @@ class GuardModel:
         settings = get_settings()
         model = settings.guardrails_model or settings.gemini_summary_model
         llm = build_llm(settings, model, GUARD_THINKING_LEVEL)
-        reply = await asyncio.to_thread(llm.chat, _messages(prompt))
+        reply = await llm.achat(_messages(prompt))
         return LLMResponse(content=str(reply.message.content or ""))
 
     async def stream_async(self, prompt: str | list[Any], **_: Any) -> Any:

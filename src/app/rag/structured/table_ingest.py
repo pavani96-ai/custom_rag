@@ -24,6 +24,7 @@ from pathlib import PurePosixPath
 from typing import Any
 
 import pandas as pd
+import structlog
 from psycopg import sql
 from psycopg.types.json import Jsonb
 
@@ -31,7 +32,6 @@ from app.config.settings import Settings
 from app.db.database import Db
 from app.db.dataset_access import ensure_collection_role, grant_table
 from app.exception_handling.exceptions import DatasetLimitError
-from app.observability import get_logger
 
 # Parsing: uploads into typed sheets.
 
@@ -353,7 +353,7 @@ def cell_text(value: Any) -> str | None:
 
 # Loading: typed tables in the ds schema.
 
-logger = get_logger(__name__)
+logger = structlog.get_logger(__name__)
 
 SQL_TYPES = {KIND_NUMERIC: "NUMERIC", KIND_DATE: "DATE", KIND_TEXT: "TEXT"}
 

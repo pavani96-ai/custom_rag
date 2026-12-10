@@ -9,23 +9,23 @@ whole document fits in one prompt (usual with Gemini), that is a single model ca
 returns the text; stream_summary streams the last call.
 """
 
-from collections.abc import Callable, Iterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Literal
 from uuid import UUID
 
+import structlog
 from fastapi import HTTPException
 from llama_index.core import PromptTemplate, SummaryIndex
-from llama_index.core.base.response.schema import StreamingResponse
+from llama_index.core.base.response.schema import AsyncStreamingResponse
 from llama_index.core.llms import LLM
 from llama_index.core.query_engine import BaseQueryEngine
 from llama_index.core.response_synthesizers import ResponseMode
 from llama_index.core.schema import TextNode
 
 from app.config.settings import Settings
-from app.db.database import Db
+from app.db.database import AsyncDb
 from app.db.document_summaries import cached_summary, store_summary
 from app.guardrails.untrusted import user_question
-from app.observability import get_logger
 from app.observability.metrics import llm_stage, record_summary_cache
 from app.observability.tracing import timed_stage
 from app.rag.prompts.prompts import (
@@ -33,15 +33,15 @@ from app.rag.prompts.prompts import (
     SUMMARY_FOCUS_PROMPT,
     SUMMARY_INSTRUCTIONS,
 )
-from app.rag.providers.llm import build_llm, json_chat
+from app.rag.providers.llm import ajson_chat, build_llm
 from app.rag.routing.classifier import document_for
-from app.rag.storage.vectorstore import load_all_chunks, search_client
+from app.rag.storage.chunk_store import get_async_chunk_store
 from app.rag.structured.table_ingest import is_table_file
 from app.schema.models import Answer, DocumentSummary, RouteDecision, SummaryFocus
-from app.utils.chat_stream import raise_in_stream
+from app.utils.chat_stream import raise_in_stream, text_stream
 from app.utils.fingerprint import fingerprint_parts
 
-logger = get_logger(__name__)
+logger = structlog.get_logger(__name__)
 
 
 # Owner (2026-12-07): a summary is a short overview of the whole document, not a section-by-section
@@ -58,10 +58,9 @@ SUMMARY_TEMPLATE = PromptTemplate(
 )
 
 
-def load_document_texts(settings: Settings, document_id: str) -> list[str]:
+async def load_document_texts(settings: Settings, document_id: str) -> list[str]:
     """Return the text of every chunk of one document, in document order (no cap)."""
-    with search_client(settings) as client:
-        chunks = load_all_chunks(client, document_id, settings)
+    chunks = await get_async_chunk_store(settings).all_chunks(document_id)
     return [text for _, text in chunks if text.strip()]
 
 
@@ -70,34 +69,37 @@ def summary_engine(llm: LLM, texts: list[str], streaming: bool) -> BaseQueryEngi
     index = SummaryIndex([TextNode(text=text) for text in texts])
     return index.as_query_engine(
         llm=llm, response_mode=ResponseMode.TREE_SUMMARIZE, summary_template=SUMMARY_TEMPLATE,
-        use_async=True, streaming=streaming,
+        streaming=streaming,
     )
 
 
-def answer_summary(settings: Settings, question: str, texts: list[str]) -> str:
+async def answer_summary(settings: Settings, question: str, texts: list[str]) -> str:
     """Answer a summary question over all of the document's chunk texts."""
     engine = summary_engine(summary_llm(settings), texts, streaming=False)
     with timed_stage("summary_answer"), llm_stage("summary"):
-        return str(engine.query(user_question(question)))
+        return str(await engine.aquery(user_question(question)))
 
 
-def stream_summary(settings: Settings, question: str, texts: list[str]) -> Iterator[str]:
+async def stream_summary(
+    settings: Settings, question: str, texts: list[str]
+) -> AsyncIterator[str]:
     """Like answer_summary, but stream the final call's text.
 
-    Any earlier levels run inside query(); only the last call streams. The stage is set only
-    while the query runs: a generator resumed across yields can run in another context, where
-    resetting the context variable raises ValueError.
+    Any earlier levels run inside aquery(); only the last call streams. The query runs now (a
+    failure raises here, not while streaming), and the stage is set only while it runs: a
+    generator resumed across yields can run in another context, where resetting the context
+    variable raises ValueError.
     """
     engine = summary_engine(summary_llm(settings), texts, streaming=True)
     with llm_stage("summary"):
-        response = engine.query(user_question(question))
+        response = await engine.aquery(user_question(question))
     return _stream_text(response)
 
 
-def _stream_text(response: object) -> Iterator[str]:
+async def _stream_text(response: object) -> AsyncIterator[str]:
     """Yield the text pieces of a streaming response (or the whole text of a plain one)."""
-    if isinstance(response, StreamingResponse):
-        for delta in response.response_gen:
+    if isinstance(response, AsyncStreamingResponse):
+        async for delta in response.async_response_gen():
             if delta:
                 yield delta
         return
@@ -129,13 +131,13 @@ def summary_identity(texts: list[str], model: str) -> str:
     return fingerprint_parts([SUMMARY_VERSION, model, *texts], separator="\0")
 
 
-def summary_focus(settings: Settings, question: str, filename: str) -> Focus:
+async def summary_focus(settings: Settings, question: str, filename: str) -> Focus:
     """Return off_topic, generic, or focused for a summary question ("focused" on failure)."""
     prompt = SUMMARY_FOCUS_PROMPT.format(filename=filename, question=user_question(question))
     try:
         with timed_stage("summary_focus"), llm_stage("summary_focus"):
             llm = build_llm(settings, model=settings.gemini_summary_model)
-            reply = json_chat(llm, prompt, SummaryFocus)
+            reply = await ajson_chat(llm, prompt, SummaryFocus)
         focus = SummaryFocus.model_validate_json(reply)
     except Exception:
         logger.exception("summary_focus_failed")
@@ -145,9 +147,9 @@ def summary_focus(settings: Settings, question: str, filename: str) -> Focus:
     return "generic" if focus.generic else "focused"
 
 
-def generic_summary(
-    db: Db, document_id: str, texts: list[str], model: str,
-    summarize: Callable[[str], str],
+async def generic_summary(
+    db: AsyncDb, document_id: str, texts: list[str], model: str,
+    summarize: Callable[[str], Awaitable[str]],
 ) -> str:
     """Return the document's stored generic summary, writing and storing it on a miss.
 
@@ -155,14 +157,14 @@ def generic_summary(
     and the summary is still returned.
     """
     identity = summary_identity(texts, model)
-    cached = cached_summary(db, document_id, identity)
+    cached = await cached_summary(db, document_id, identity)
     record_summary_cache(hit=cached is not None)
     if cached is not None:
         logger.info("summary_cache_hit", document_id=document_id)
         return cached
-    text = summarize(GENERIC_SUMMARY_QUESTION)
+    text = await summarize(GENERIC_SUMMARY_QUESTION)
     try:
-        store_summary(db, document_id, identity, model, text)
+        await store_summary(db, document_id, identity, model, text)
     except Exception:
         logger.exception("summary_store_failed", document_id=document_id)
     return text
@@ -180,8 +182,8 @@ SUMMARY_NO_TEXT = "No text was found in {filename} to summarize."
 SUMMARY_FAILED = "The summary of {filename} failed ({error}). Try again shortly."
 
 
-def answer_summary_route(
-    db: Db, settings: Settings, collection_id: UUID, decision: RouteDecision,
+async def answer_summary_route(
+    db: AsyncDb, settings: Settings, collection_id: UUID, decision: RouteDecision,
     documents: list[DocumentSummary], question: str,
 ) -> Answer | None:
     """Summarize the document the router named, or ask the user to name one.
@@ -193,16 +195,16 @@ def answer_summary_route(
     document = document_for(decision, documents)
     if document is None:
         return Answer(answer=_document_prompt(documents), sources=[], retrieved_contexts=None)
-    focus = summary_focus(settings, question, document.filename)
+    focus = await summary_focus(settings, question, document.filename)
     if focus == "off_topic":
         logger.info("summary_not_about_document", filename=document.filename)
         return None
-    texts = _document_texts(settings, document.document_id)
+    texts = await _document_texts(settings, document.document_id)
     if not texts:
         text = SUMMARY_NO_TEXT.format(filename=document.filename)
         return Answer(answer=text, sources=[], retrieved_contexts=None)
     try:
-        text = _summary_text(db, settings, document.document_id, question, texts, focus)
+        text = await _summary_text(db, settings, document.document_id, question, texts, focus)
     except Exception as error:  # no hybrid fallback: a failed summary is reported as one
         logger.exception("summary_answer_failed")
         detail = SUMMARY_FAILED.format(filename=document.filename, error=type(error).__name__)
@@ -210,23 +212,23 @@ def answer_summary_route(
     return Answer(answer=f"## {document.filename}\n\n{text}", sources=[], retrieved_contexts=None)
 
 
-def _summary_text(
-    db: Db, settings: Settings, document_id: str, question: str,
+async def _summary_text(
+    db: AsyncDb, settings: Settings, document_id: str, question: str,
     texts: list[str], focus: Focus,
 ) -> str:
     """Answer a summary question: the stored generic summary, or tree_summarize for a focus."""
     if focus != "generic":
-        return answer_summary(settings, question, texts)
-    return generic_summary(
+        return await answer_summary(settings, question, texts)
+    return await generic_summary(
         db, document_id, texts, summary_model(settings),
         lambda generic: answer_summary(settings, generic, texts),
     )
 
 
-def stream_summary_route(
-    db: Db, settings: Settings, collection_id: UUID, decision: RouteDecision,
+async def stream_summary_route(
+    db: AsyncDb, settings: Settings, collection_id: UUID, decision: RouteDecision,
     documents: list[DocumentSummary], question: str,
-) -> Iterator[str] | None:
+) -> AsyncIterator[str] | None:
     """Stream the summary of the named document: heading, then the summary text.
 
     A question about another work or topic returns None with no summary call, so the document
@@ -237,51 +239,52 @@ def stream_summary_route(
     """
     document = document_for(decision, documents)
     if document is None:
-        return iter([_document_prompt(documents)])
-    focus = summary_focus(settings, question, document.filename)
+        return text_stream(_document_prompt(documents))
+    focus = await summary_focus(settings, question, document.filename)
     if focus == "off_topic":
         logger.info("summary_not_about_document", filename=document.filename)
         return None
-    texts = _document_texts(settings, document.document_id)
+    texts = await _document_texts(settings, document.document_id)
     if not texts:
-        return iter([SUMMARY_NO_TEXT.format(filename=document.filename)])
+        return text_stream(SUMMARY_NO_TEXT.format(filename=document.filename))
     try:
-        return _summary_deltas(db, settings, document, question, texts, focus)
+        return await _summary_deltas(db, settings, document, question, texts, focus)
     except Exception as error:  # no hybrid fallback: a failed summary is reported as one
         logger.exception("summary_answer_failed")
         detail = SUMMARY_FAILED.format(filename=document.filename, error=type(error).__name__)
         return raise_in_stream(HTTPException(status_code=502, detail=detail))
 
 
-def _summary_deltas(
-    db: Db, settings: Settings, document: DocumentSummary, question: str,
+async def _summary_deltas(
+    db: AsyncDb, settings: Settings, document: DocumentSummary, question: str,
     texts: list[str], focus: Focus,
-) -> Iterator[str]:
+) -> AsyncIterator[str]:
     """Return the heading and summary text: the stored generic one, or a streamed focused one."""
     heading = f"## {document.filename}\n\n"
     if focus == "generic":
-        text = generic_summary(
+        text = await generic_summary(
             db, document.document_id, texts, summary_model(settings),
             lambda generic: answer_summary(settings, generic, texts),
         )
-        return iter([heading, text])
-    return _framed(heading, stream_summary(settings, question, texts), "")
+        return text_stream(heading, text)
+    return _framed(heading, await stream_summary(settings, question, texts), "")
 
 
-def _document_texts(settings: Settings, document_id: str) -> list[str]:
+async def _document_texts(settings: Settings, document_id: str) -> list[str]:
     """Return every chunk text of the document in order ([] when there is none or the read
     fails)."""
     try:
-        return load_document_texts(settings, document_id)
+        return await load_document_texts(settings, document_id)
     except Exception:
         logger.exception("summary_chunks_failed", document_id=document_id)
         return []
 
 
-def _framed(head: str, deltas: Iterator[str], tail: str) -> Iterator[str]:
+async def _framed(head: str, deltas: AsyncIterator[str], tail: str) -> AsyncIterator[str]:
     """Yield the head, every delta, then the tail when there is one."""
     yield head
-    yield from deltas
+    async for delta in deltas:
+        yield delta
     if tail:
         yield tail
 

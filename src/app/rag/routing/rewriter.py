@@ -11,17 +11,18 @@ but never fail it.
 
 import json
 
+import structlog
+
 from app.config.settings import Settings
-from app.observability import get_logger
 from app.observability.metrics import llm_stage
 from app.observability.tracing import timed_stage
 from app.rag.prompts.prompts import REWRITE_PROMPT
 from app.rag.providers.llm import build_llm, make_messages
 from app.schema.models import DatasetSummary, DocumentSummary
 
-logger = get_logger(__name__)
+logger = structlog.get_logger(__name__)
 
-def rewrite_question(
+async def rewrite_question(
     settings: Settings, question: str, history: list[dict[str, str]], summary: str = "",
     catalog: str = "",
 ) -> str:
@@ -35,7 +36,7 @@ def rewrite_question(
     try:
         with timed_stage("rewrite_question"):
             payload = rewrite_input(settings, question, history, summary, catalog)
-            reply = _ask_model(settings, payload)
+            reply = await _ask_model(settings, payload)
     except Exception as caught:
         logger.warning("question_rewrite_failed", error_type=type(caught).__name__)
         return question
@@ -90,10 +91,10 @@ def clean_rewrite(settings: Settings, reply: str, question: str) -> str:
     return text
 
 
-def _ask_model(settings: Settings, payload: str) -> str:
+async def _ask_model(settings: Settings, payload: str) -> str:
     """Send the rewrite prompt and the chat to the rewrite model and return its text."""
     model = settings.rewrite_model or settings.gemini_summary_model
     llm = build_llm(settings, model, settings.rewrite_thinking_level)
     with llm_stage("rewrite"):
-        response = llm.chat(make_messages(REWRITE_PROMPT, payload))
+        response = await llm.achat(make_messages(REWRITE_PROMPT, payload))
     return str(response.message.content or "")

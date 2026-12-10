@@ -43,12 +43,12 @@ def original_key(collection_id: UUID, upload_id: str, suffix: str) -> str:
     return f"collections/{collection_id}/originals/{upload_id}{suffix}"
 
 
-def require_original(
+async def require_original(
     storage: "ObjectStorage", collection_id: UUID, upload_id: str, filename: str
 ) -> str:
     """Return the key of a stored original, or raise OriginalNotStoredError."""
     key = original_key(collection_id, upload_id, file_suffix(filename))
-    if not storage.exists(key):
+    if not await storage.aexists(key):
         raise OriginalNotStoredError(upload_id)
     return key
 
@@ -66,6 +66,18 @@ class ObjectStorage(Protocol):
 
     def exists(self, key: str) -> bool:
         """Return True when an object is stored under the key."""
+        ...
+
+    async def asave(self, key: str, data: bytes) -> None:
+        """Async twin of save, for the API request path."""
+        ...
+
+    async def aload(self, key: str) -> bytes:
+        """Async twin of load, for the API request path."""
+        ...
+
+    async def aexists(self, key: str) -> bool:
+        """Async twin of exists, for the API request path."""
         ...
 
 
@@ -108,6 +120,18 @@ class LocalStorage:
         """Return True when root/key is a file."""
         return self._path(key).is_file()
 
+    async def asave(self, key: str, data: bytes) -> None:
+        """Write the bytes to root/key. Local disk writes are short, so they run inline."""
+        self.save(key, data)
+
+    async def aload(self, key: str) -> bytes:
+        """Read root/key. Local disk reads are short, so they run inline."""
+        return self.load(key)
+
+    async def aexists(self, key: str) -> bool:
+        """Return True when root/key is a file."""
+        return self.exists(key)
+
 
 class CloudStorage:
     """Placeholder for the Google Cloud Storage adapter. Not implemented yet."""
@@ -124,6 +148,18 @@ class CloudStorage:
         """Cloud lookups are not built yet."""
         raise NotImplementedError("Cloud Storage adapter is not implemented yet")
 
+    async def asave(self, key: str, data: bytes) -> None:
+        """Cloud writes are not built yet."""
+        raise NotImplementedError("Cloud Storage adapter is not implemented yet")
+
+    async def aload(self, key: str) -> bytes:
+        """Cloud reads are not built yet."""
+        raise NotImplementedError("Cloud Storage adapter is not implemented yet")
+
+    async def aexists(self, key: str) -> bool:
+        """Cloud lookups are not built yet."""
+        raise NotImplementedError("Cloud Storage adapter is not implemented yet")
+
 
 def build_storage(settings: Settings) -> ObjectStorage:
     """Pick local folder storage for local mode, Cloud Storage in the cloud."""
@@ -137,14 +173,14 @@ def get_storage(settings: Settings = Depends(get_settings)) -> ObjectStorage:
     return build_storage(settings)
 
 
-def store_original(
+async def store_original(
     storage: ObjectStorage, collection_id: UUID, filename: str, data: bytes
 ) -> UploadResult:
     """Store one validated original under a key derived from its SHA-256 hash."""
     digest = fingerprint(data)
     key = original_key(collection_id, digest, file_suffix(filename))
     try:
-        storage.save(key, data)
+        await storage.asave(key, data)
     except (StorageError, NotImplementedError) as error:
         return UploadResult(filename=filename, status="failed", error=str(error))
     return UploadResult(filename=filename, status="stored", upload_id=digest)

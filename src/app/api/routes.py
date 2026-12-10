@@ -5,10 +5,11 @@ answer_pipeline.py and upload_pipeline.py, and data access lives in app/db/.
 """
 
 import mimetypes
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Iterator
 from contextlib import contextmanager
 from uuid import UUID
 
+import structlog
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, status
 from fastapi.responses import Response, StreamingResponse
 
@@ -33,6 +34,7 @@ from app.api.question_router import (
 )
 from app.api.upload_pipeline import (
     check_batch_size,
+    process_link,
     process_upload,
     queue_one,
     retry_one,
@@ -47,13 +49,12 @@ from app.db.conversations import (
     document_storage_key,
     list_conversations,
 )
-from app.db.database import Db
+from app.db.database import AsyncDb
 from app.db.jobs import job_status
 from app.exception_handling.exceptions import StorageError
-from app.guardrails.leaks import has_leak
-from app.guardrails.rails import check_answer, start_question_check
-from app.guardrails.refusals import ANSWER_REFUSAL, QUESTION_REFUSAL, answer_outcome
-from app.observability import get_logger, log_context_value
+from app.guardrails.rails import answer_refused
+from app.guardrails.refusals import ANSWER_REFUSAL, answer_outcome
+from app.observability import log_context_value
 from app.observability.metrics import record_answer_outcome
 from app.observability.tracing import (
     RequestTrace,
@@ -79,19 +80,21 @@ from app.schema.models import (
     IngestIn,
     IngestOut,
     JobOut,
+    LinkUpload,
     MessageOut,
     Passage,
     SearchIn,
     UploadResult,
 )
+from app.utils.chat_stream import text_stream
 
-logger = get_logger(__name__)
+logger = structlog.get_logger(__name__)
 
 router = APIRouter()
 
 
 @router.get("/health")
-def health() -> dict[str, str]:
+async def health() -> dict[str, str]:
     """Report that the API process is running."""
     return {"status": "ok"}
 
@@ -99,86 +102,100 @@ def health() -> dict[str, str]:
 @router.post(
     "/workspaces/{workspace_id}/collections", status_code=201, response_model=CollectionOut
 )
-def create_collection(
-    workspace_id: UUID, body: CollectionIn, db: Db = Depends(get_db),
+async def create_collection(
+    workspace_id: UUID, body: CollectionIn, db: AsyncDb = Depends(get_db),
     user_id: UUID = Depends(current_user_id),
 ) -> dict:
     """Create a collection in the workspace. Owners and editors only."""
-    authorize_workspace_write(db, workspace_id, user_id)
-    return insert_collection(db, workspace_id, body)
+    await authorize_workspace_write(db, workspace_id, user_id)
+    return await insert_collection(db, workspace_id, body)
 
 
 @router.get("/workspaces/{workspace_id}/collections", response_model=list[CollectionOut])
-def list_workspace_collections(
-    workspace_id: UUID, db: Db = Depends(get_db),
+async def list_workspace_collections(
+    workspace_id: UUID, db: AsyncDb = Depends(get_db),
     user_id: UUID = Depends(current_user_id),
 ) -> list[dict]:
     """List the workspace's collections, newest first. Any workspace member may read."""
-    authorize_workspace_read(db, workspace_id, user_id)
-    return list_collections(db, workspace_id)
+    await authorize_workspace_read(db, workspace_id, user_id)
+    return await list_collections(db, workspace_id)
 
 
 @router.post("/collections/{collection_id}/uploads", response_model=list[UploadResult])
 async def upload_files(
-    collection_id: UUID, files: list[UploadFile], db: Db = Depends(get_db),
+    collection_id: UUID, files: list[UploadFile], db: AsyncDb = Depends(get_db),
     storage: ObjectStorage = Depends(get_storage), settings: Settings = Depends(get_settings),
     user_id: UUID = Depends(current_user_id),
 ) -> list[UploadResult]:
     """Store each uploaded PDF and report the outcome per file. Nothing is indexed here."""
-    authorize_collection(db, collection_id, user_id, write=True)
+    await authorize_collection(db, collection_id, user_id, write=True)
     check_batch_size(files, settings)
     return [await process_upload(storage, collection_id, upload, settings) for upload in files]
+
+
+@router.post("/collections/{collection_id}/uploads/link", response_model=UploadResult)
+async def upload_link(
+    collection_id: UUID, body: LinkUpload, db: AsyncDb = Depends(get_db),
+    storage: ObjectStorage = Depends(get_storage), settings: Settings = Depends(get_settings),
+    user_id: UUID = Depends(current_user_id),
+) -> UploadResult:
+    """Download a web link and store it like an upload. Nothing is indexed here."""
+    await authorize_collection(db, collection_id, user_id, write=True)
+    return await process_link(storage, collection_id, body.url, settings)
 
 
 @router.post(
     "/collections/{collection_id}/documents/ingest", status_code=status.HTTP_202_ACCEPTED,
     response_model=list[IngestOut],
 )
-def ingest_documents(
-    collection_id: UUID, body: IngestIn, db: Db = Depends(get_db),
+async def ingest_documents(
+    collection_id: UUID, body: IngestIn, db: AsyncDb = Depends(get_db),
     storage: ObjectStorage = Depends(get_storage), settings: Settings = Depends(get_settings),
     user_id: UUID = Depends(current_user_id),
 ) -> list[IngestOut]:
     """Queue indexing for stored originals. Each file must already be in storage."""
     _check_batch_size(body, settings)
-    workspace_id = authorize_collection(db, collection_id, user_id, write=True)
-    return [queue_one(db, storage, collection_id, workspace_id, item) for item in body.documents]
+    workspace_id = await authorize_collection(db, collection_id, user_id, write=True)
+    return [
+        await queue_one(db, storage, collection_id, workspace_id, item)
+        for item in body.documents
+    ]
 
 
 @router.post(
     "/collections/{collection_id}/documents/{document_id}/retry",
     status_code=status.HTTP_202_ACCEPTED, response_model=IngestOut,
 )
-def retry_document(
-    collection_id: UUID, document_id: UUID, db: Db = Depends(get_db),
+async def retry_document(
+    collection_id: UUID, document_id: UUID, db: AsyncDb = Depends(get_db),
     settings: Settings = Depends(get_settings), user_id: UUID = Depends(current_user_id),
 ) -> IngestOut:
     """Queue a failed document, or one with no searchable text, for indexing again."""
-    authorize_collection(db, collection_id, user_id, write=True)
-    return retry_one(db, settings, collection_id, document_id)
+    await authorize_collection(db, collection_id, user_id, write=True)
+    return await retry_one(db, settings, collection_id, document_id)
 
 
 @router.post(
     "/collections/{collection_id}/documents/{document_id}/reingest",
     status_code=status.HTTP_202_ACCEPTED, response_model=IngestOut,
 )
-def reingest_document(
-    collection_id: UUID, document_id: UUID, db: Db = Depends(get_db),
+async def reingest_document(
+    collection_id: UUID, document_id: UUID, db: AsyncDb = Depends(get_db),
     settings: Settings = Depends(get_settings), user_id: UUID = Depends(current_user_id),
 ) -> IngestOut:
     """Index a stored document again from its original, replacing its chunks and tables."""
-    authorize_collection(db, collection_id, user_id, write=True)
-    return retry_one(db, settings, collection_id, document_id, reingest=True)
+    await authorize_collection(db, collection_id, user_id, write=True)
+    return await retry_one(db, settings, collection_id, document_id, reingest=True)
 
 
 @router.get("/collections/{collection_id}/documents", response_model=list[DocumentOut])
-def get_documents(
-    collection_id: UUID, db: Db = Depends(get_db),
+async def get_documents(
+    collection_id: UUID, db: AsyncDb = Depends(get_db),
     user_id: UUID = Depends(current_user_id),
 ) -> list[DocumentOut]:
     """List the collection's documents with their indexing status, for the documents panel."""
-    authorize_collection(db, collection_id, user_id)
-    return list_documents(db, collection_id)
+    await authorize_collection(db, collection_id, user_id)
+    return await list_documents(db, collection_id)
 
 
 def _check_batch_size(body: IngestIn, settings: Settings) -> None:
@@ -191,16 +208,16 @@ def _check_batch_size(body: IngestIn, settings: Settings) -> None:
 
 
 @router.post("/collections/{collection_id}/search", response_model=list[Passage])
-def search_collection(
-    collection_id: UUID, body: SearchIn, db: Db = Depends(get_db),
+async def search_collection(
+    collection_id: UUID, body: SearchIn, db: AsyncDb = Depends(get_db),
     embedder: Embedder = Depends(get_embedder), settings: Settings = Depends(get_settings),
     user_id: UUID = Depends(current_user_id),
 ) -> list[Passage]:
     """Rank passages from ready documents: semantic and keyword search, then reranking."""
-    authorize_collection(db, collection_id, user_id)
+    await authorize_collection(db, collection_id, user_id)
     trace = _trace("search-passages", body.query, collection_id, user_id, None)
     with _ended_on_error(trace), trace.active():
-        passages = search_reranked(db, collection_id, body, embedder, settings)
+        passages = await search_reranked(db, collection_id, body, embedder, settings)
     trace.end(
         [{"filename": item.filename, "page": item.page, "score": item.score} for item in passages]
     )
@@ -210,8 +227,8 @@ def search_collection(
 @router.post(
     "/collections/{collection_id}/ask", response_model=Answer, response_model_exclude_none=True
 )
-def ask_collection(
-    collection_id: UUID, body: AskIn, db: Db = Depends(get_db),
+async def ask_collection(
+    collection_id: UUID, body: AskIn, db: AsyncDb = Depends(get_db),
     embedder: Embedder = Depends(get_embedder), include_contexts: bool = False,
     include_sql: bool = False, settings: Settings = Depends(get_settings),
     user_id: UUID = Depends(current_user_id),
@@ -223,31 +240,28 @@ def ask_collection(
     changed. With include_sql, the answer also
     lists the table queries that ran and their rows (for evals).
     """
-    authorize_collection(db, collection_id, user_id)
+    await authorize_collection(db, collection_id, user_id)
     trace = _trace("answer-question", body.query, collection_id, user_id, body.conversation_id)
     reply = small_talk_reply(body.query)
     if reply is not None:
         return _small_talk_answer(trace, reply)
     with _ended_on_error(trace), trace.active():
-        verdict = start_question_check(settings, body.query)
-        history, summary = ask_history(db, settings, body, collection_id, user_id)
-        catalog = collection_catalog(db, collection_id, settings)
-        question = rewrite_question(settings, body.query, history, summary, catalog)
-        if not verdict.result().allowed:
-            logger.warning("guard_blocked", rail="question_rail", route="ask")
-            _record_outcome(trace, "blocked", answer_outcome(QUESTION_REFUSAL))
-            trace.end(QUESTION_REFUSAL, metadata={"blocked": "question"})
-            return Answer(answer=QUESTION_REFUSAL, sources=[])
+        history, summary = await ask_history(db, settings, body, collection_id, user_id)
+        catalog = await collection_catalog(db, collection_id, settings)
+        question = await rewrite_question(settings, body.query, history, summary, catalog)
         asked = SearchIn(query=question, top_k=body.top_k)
         with capture_sql() as queries:
-            answer = answer_routed(db, embedder, collection_id, asked, include_contexts, settings)
-        answer = _checked_answer(settings, body.query, answer)
+            answer = await answer_routed(
+                db, embedder, collection_id, asked, include_contexts, settings
+            )
+        answer = await _checked_answer(settings, body.query, answer)
     _record_outcome(trace, answer.route or "hybrid", answer_outcome(answer.answer))
     trace.end(
         answer.answer,
         metadata={
             "route": answer.route, "standalone_question": question,
-            "guardrails": settings.guardrails_enabled, "answer_top_k": settings.answer_top_k,
+            "guardrails": settings.guardrails_enabled, "blocked": answer.route == "blocked",
+            "answer_top_k": settings.answer_top_k,
         },
     )
     if include_sql:
@@ -265,22 +279,16 @@ def _small_talk_answer(trace: RequestTrace, reply: str) -> Answer:
     return Answer(answer=reply, sources=[], route="small_talk")
 
 
-def _checked_answer(settings: Settings, question: str, answer: Answer) -> Answer:
+async def _checked_answer(settings: Settings, question: str, answer: Answer) -> Answer:
     """Replace an answer that leaks internal names or fails the output rail with a refusal."""
-    if has_leak(answer.answer):
-        logger.warning("guard_blocked", rail="leak_check", route=answer.route)
-        return Answer(answer=ANSWER_REFUSAL, sources=[], route=answer.route)
-    if answer.route == "summary":
-        return answer  # a whole-document summary reads like a "file dump" to the model rail
-    if not check_answer(settings, question, answer.answer).allowed:
-        logger.warning("guard_blocked", rail="answer_rail", route=answer.route)
+    if await answer_refused(settings, question, answer.answer, answer.route):
         return Answer(answer=ANSWER_REFUSAL, sources=[], route=answer.route)
     return answer
 
 
 @router.post("/collections/{collection_id}/chat/stream")
-def chat_stream(
-    collection_id: UUID, body: ChatIn, db: Db = Depends(get_db),
+async def chat_stream(
+    collection_id: UUID, body: ChatIn, db: AsyncDb = Depends(get_db),
     embedder: Embedder = Depends(get_embedder), settings: Settings = Depends(get_settings),
     user_id: UUID = Depends(current_user_id),
 ) -> StreamingResponse:
@@ -290,21 +298,24 @@ def chat_stream(
     goes as it is); the turn is saved with the user's own words.
     """
     clock = StageClock()
-    workspace_id = authorize_collection(db, collection_id, user_id)
+    workspace_id = await authorize_collection(db, collection_id, user_id)
     trace = _trace("chat-turn", body.query, collection_id, user_id, body.conversation_id)
     with _ended_on_error(trace), trace.active():
-        turn = open_chat_turn(db, body, collection_id, workspace_id, settings, user_id)
+        turn = await open_chat_turn(db, body, collection_id, workspace_id, settings, user_id)
     trace.set_session(str(turn.conversation_id))
     with _ended_on_error(trace), trace.active():
-        question, search, routed = _route_turn(db, embedder, collection_id, body, settings, turn)
+        question, search, routed = await _route_turn(
+            db, embedder, collection_id, body, settings, turn
+        )
     route = "hybrid" if routed is None else routed.route
     trace.annotate(
         {
             "route": route, "standalone_question": question,
             "guardrails": settings.guardrails_enabled, "blocked": route == "blocked",
+            "answer_top_k": settings.answer_top_k,
         }
     )
-    events = _turn_events(
+    events = await _turn_events(
         db, embedder, collection_id, workspace_id, body, settings, user_id, turn, search, routed,
         clock,
     )
@@ -314,9 +325,11 @@ def chat_stream(
     )
 
 
-def _counted(frames: Iterator[str], route: str, trace: RequestTrace) -> Iterator[str]:
+async def _counted(
+    frames: AsyncIterator[str], route: str, trace: RequestTrace
+) -> AsyncIterator[str]:
     """Pass a chat turn's frames through, recording its outcome from the done or error frame."""
-    for frame in frames:
+    async for frame in frames:
         event, data = _final_frame(frame)
         if event == "done":
             _record_outcome(trace, route, answer_outcome(str(data.get("answer", ""))))
@@ -339,42 +352,39 @@ def _record_outcome(trace: RequestTrace, route: str, outcome: str) -> None:
     trace.score("outcome", outcome)
 
 
-def _route_turn(
-    db: Db, embedder: Embedder, collection_id: UUID, body: ChatIn, settings: Settings,
+async def _route_turn(
+    db: AsyncDb, embedder: Embedder, collection_id: UUID, body: ChatIn, settings: Settings,
     turn: ChatTurn,
 ) -> tuple[str, SearchIn, RoutedChat | None]:
-    """Check and rewrite the question, then route it: (question, search, routed answer).
+    """Rewrite and route the turn: (question, search, routed).
 
-    The question rail runs while the follow-up is rewritten; a blocked question gets the fixed
-    refusal. A message that is only small talk gets its polite fixed reply with no model call.
-    A None routed answer means the document chat path answers.
+    Prompt injection is caught by the router's injection choice (route `blocked`), in the same
+    call. A message that is only small talk gets its polite fixed reply with no model call. A
+    None routed answer means the document chat path answers.
     """
     reply = small_talk_reply(body.query)
     if reply is not None:
         logger.info("question_small_talk")
-        return body.query, SearchIn(query=body.query), RoutedChat("small_talk", iter([reply]))
-    verdict = start_question_check(settings, body.query)
-    catalog = collection_catalog(db, collection_id, settings)
-    question = rewrite_question(settings, body.query, turn.history, turn.summary, catalog)
+        return body.query, SearchIn(query=body.query), RoutedChat("small_talk", text_stream(reply))
+    catalog = await collection_catalog(db, collection_id, settings)
+    question = await rewrite_question(settings, body.query, turn.history, turn.summary, catalog)
     search = SearchIn(query=question)
-    if not verdict.result().allowed:
-        return question, search, RoutedChat(route="blocked", deltas=iter([QUESTION_REFUSAL]))
-    routed = routed_chat_answer(db, embedder, collection_id, question, settings, search)
+    routed = await routed_chat_answer(db, embedder, collection_id, question, settings, search)
     return question, search, routed
 
 
-def _turn_events(
-    db: Db, embedder: Embedder, collection_id: UUID, workspace_id: str, body: ChatIn,
+async def _turn_events(
+    db: AsyncDb, embedder: Embedder, collection_id: UUID, workspace_id: str, body: ChatIn,
     settings: Settings, user_id: UUID, turn: ChatTurn, search: SearchIn,
     routed: RoutedChat | None, clock: StageClock,
-) -> Iterator[str]:
+) -> AsyncIterator[str]:
     """Return the server-sent events of the routed answer, or of document chat."""
     if routed is not None:
-        return routed_chat_events(
+        return await routed_chat_events(
             db, collection_id, workspace_id, body, settings, user_id, routed.deltas, turn=turn,
             route=routed.route, clock=clock,
         )
-    return chat_events(
+    return await chat_events(
         db, embedder, collection_id, workspace_id, body, settings, user_id, turn=turn,
         search_query=search.query, multihop=search.multihop, clock=clock, search=search,
     )
@@ -407,31 +417,31 @@ def _ended_on_error(trace: RequestTrace) -> Iterator[None]:
 
 
 @router.get("/collections/{collection_id}/conversations", response_model=list[ConversationOut])
-def list_collection_conversations(
-    collection_id: UUID, db: Db = Depends(get_db),
+async def list_collection_conversations(
+    collection_id: UUID, db: AsyncDb = Depends(get_db),
     user_id: UUID = Depends(current_user_id),
 ) -> list[dict]:
     """List the signed-in user's conversations in the collection, newest first."""
-    authorize_collection(db, collection_id, user_id)
-    return list_conversations(db, collection_id, user_id)
+    await authorize_collection(db, collection_id, user_id)
+    return await list_conversations(db, collection_id, user_id)
 
 
 @router.get(
     "/collections/{collection_id}/conversations/{conversation_id}",
     response_model=ConversationDetail,
 )
-def get_collection_conversation(
-    collection_id: UUID, conversation_id: UUID, db: Db = Depends(get_db),
+async def get_collection_conversation(
+    collection_id: UUID, conversation_id: UUID, db: AsyncDb = Depends(get_db),
     user_id: UUID = Depends(current_user_id),
 ) -> dict:
     """Return one conversation with its messages and their citations."""
-    authorize_collection(db, collection_id, user_id)
-    title = conversation_title(db, conversation_id, collection_id, user_id)
+    await authorize_collection(db, collection_id, user_id)
+    title = await conversation_title(db, conversation_id, collection_id, user_id)
     if title is None:
         raise HTTPException(status_code=404, detail="Unknown conversation.")
     messages = [
         MessageOut.model_validate(message)
-        for message in conversation_messages(db, conversation_id)
+        for message in await conversation_messages(db, conversation_id)
     ]
     return {"id": conversation_id, "title": title, "messages": messages}
 
@@ -440,13 +450,13 @@ def get_collection_conversation(
     "/collections/{collection_id}/conversations/{conversation_id}",
     status_code=204,
 )
-def delete_collection_conversation(
-    collection_id: UUID, conversation_id: UUID, db: Db = Depends(get_db),
+async def delete_collection_conversation(
+    collection_id: UUID, conversation_id: UUID, db: AsyncDb = Depends(get_db),
     user_id: UUID = Depends(current_user_id),
 ) -> Response:
     """Delete one of the user's conversations with its messages. Unknown IDs return 404."""
-    authorize_collection(db, collection_id, user_id)
-    if not delete_conversation(db, conversation_id, collection_id, user_id):
+    await authorize_collection(db, collection_id, user_id)
+    if not await delete_conversation(db, conversation_id, collection_id, user_id):
         raise HTTPException(status_code=404, detail="Unknown conversation.")
     return Response(status_code=204)
 
@@ -462,30 +472,30 @@ def original_response(key: str, data: bytes) -> Response:
 
 
 @router.get("/collections/{collection_id}/documents/{document_id}/original")
-def document_original(
-    collection_id: UUID, document_id: UUID, db: Db = Depends(get_db),
+async def document_original(
+    collection_id: UUID, document_id: UUID, db: AsyncDb = Depends(get_db),
     storage: ObjectStorage = Depends(get_storage), user_id: UUID = Depends(current_user_id),
 ) -> Response:
     """Return the stored original so the source viewer can open it."""
-    authorize_collection(db, collection_id, user_id)
-    key = document_storage_key(db, collection_id, document_id)
+    await authorize_collection(db, collection_id, user_id)
+    key = await document_storage_key(db, collection_id, document_id)
     if key is None:
         raise HTTPException(status_code=404, detail="Unknown document.")
     try:
-        data = storage.load(key)
+        data = await storage.aload(key)
     except StorageError as exc:
         raise HTTPException(status_code=404, detail="Original file is not available.") from exc
     return original_response(key, data)
 
 
 @router.get("/collections/{collection_id}/jobs/{job_id}", response_model=JobOut)
-def get_job(
-    collection_id: UUID, job_id: UUID, db: Db = Depends(get_db),
+async def get_job(
+    collection_id: UUID, job_id: UUID, db: AsyncDb = Depends(get_db),
     user_id: UUID = Depends(current_user_id),
 ) -> dict:
     """Return the status of one ingest job in the collection, for the upload page to poll."""
-    authorize_collection(db, collection_id, user_id)
-    status_row = job_status(db, collection_id, job_id)
+    await authorize_collection(db, collection_id, user_id)
+    status_row = await job_status(db, collection_id, job_id)
     if status_row is None:
         raise HTTPException(status_code=404, detail="Unknown job.")
     return status_row

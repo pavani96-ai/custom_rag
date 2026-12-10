@@ -9,6 +9,9 @@ import pytest
 
 os.environ.setdefault("GUARDRAILS_ENABLED", "false")
 
+# Fixtures for the agent tests (src/agents): settings, a span collector, RAG payloads.
+pytest_plugins = ["agent_fixtures"]
+
 SearchClientFactory = Callable[..., AbstractContextManager[Any]]
 
 

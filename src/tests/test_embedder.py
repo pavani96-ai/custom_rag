@@ -1,125 +1,90 @@
-"""Verify the Jina embedding request and response without a live key."""
+"""Verify the Vertex embedding request, retries, and errors without a live service."""
+
+from types import SimpleNamespace
+from typing import Any
 
 import pytest
-import requests
-from pydantic import SecretStr
+from google.genai import errors
 
 from app.config.settings import Settings
 from app.exception_handling.exceptions import EmbeddingError
-from app.rag.providers.embedder import JinaEmbedder
+from app.rag.providers import embedder as embedder_module
+from app.rag.providers.embedder import VertexEmbedder
+
+SIZE = 512
 
 
-class FakeResponse:
-    """Stands in for a requests response with a JSON body."""
+class FakeModels:
+    """Stands in for client.models and client.aio.models: fails a set number of times."""
 
-    def __init__(self, payload: dict) -> None:
-        self._payload = payload
-
-    def json(self) -> dict:
-        """Return the canned JSON payload."""
-        return self._payload
-
-
-@pytest.mark.parametrize("task", ["retrieval.passage", "retrieval.query"])
-def test_jina_embedder_sends_task_and_keeps_input_order(monkeypatch, task) -> None:
-    """Each request names its retrieval task and vectors come back in input order."""
-    seen: dict = {}
-
-    def post(session, url, *, json, **kwargs):  # type: ignore[no-untyped-def]
-        seen.update(url=url, body=json, auth=session.headers["Authorization"])
-        return FakeResponse(
-            {
-                "data": [
-                    {"index": 1, "embedding": [0.2] * 512},
-                    {"index": 0, "embedding": [0.1] * 512},
-                ]
-            }
-        )
-
-    monkeypatch.setattr(requests.Session, "post", post)
-    embedder = JinaEmbedder(Settings(jina_api_key=SecretStr("test-key")), task)
-    vectors = embedder.embed(["first", "second"])
-    assert vectors == [[0.1] * 512, [0.2] * 512]
-    assert seen["url"].endswith("/embeddings")
-    assert seen["auth"] == "Bearer test-key"
-    assert seen["body"]["task"] == task
-    assert seen["body"]["dimensions"] == 512
-    assert seen["body"]["input"] == ["first", "second"]
-
-
-def test_missing_key_only_errors_when_embedding_is_needed() -> None:
-    """Empty input needs no key, but any text fails fast without a key."""
-    embedder = JinaEmbedder(Settings(jina_api_key=SecretStr("")), "retrieval.passage")
-    assert embedder.embed([]) == []
-    with pytest.raises(EmbeddingError, match="JINA_API_KEY"):
-        embedder.embed(["some text"])
-
-
-class RateLimitedModel:
-    """Fails with Jina's rate-limit message a set number of times, then returns vectors."""
-
-    def __init__(self, failures: int) -> None:
-        self.calls = 0
+    def __init__(self, failures: int = 0, error: Exception | None = None, size: int = SIZE) -> None:
+        self.calls: list[dict[str, Any]] = []
         self._failures = failures
+        self._error = error
+        self._size = size
 
-    def get_text_embedding_batch(self, texts: list[str]) -> list[list[float]]:
-        """Raise the rate-limit error until the failures are used up."""
-        self.calls += 1
-        if self.calls <= self._failures:
-            raise RuntimeError("Token rate limit exceeded: 103,098/100,000 tokens per minute.")
-        return [[0.1] * 512 for _ in texts]
+    def _reply(self, **request: Any) -> SimpleNamespace:
+        """Record the request, raise while failures remain, else return one vector per text."""
+        self.calls.append(request)
+        if len(self.calls) <= self._failures and self._error is not None:
+            raise self._error
+        values = [SimpleNamespace(values=[0.1 * (i + 1)] * self._size)
+                  for i, _ in enumerate(request["contents"])]
+        return SimpleNamespace(embeddings=values)
+
+    def embed_content(self, **request: Any) -> SimpleNamespace:
+        """Sync call."""
+        return self._reply(**request)
+
+    async def aembed_content(self, **request: Any) -> SimpleNamespace:
+        """Async call."""
+        return self._reply(**request)
 
 
-def test_rate_limit_is_retried_after_waiting(monkeypatch) -> None:  # type: ignore[no-untyped-def]
-    """A rate-limit error waits and retries, and the vectors are returned once it clears."""
-    waits: list[float] = []
-    monkeypatch.setattr("app.rag.providers.embedder.time.sleep", waits.append)
-    embedder = JinaEmbedder(Settings(jina_api_key=SecretStr("test-key")), "retrieval.passage")
-    model = RateLimitedModel(failures=2)
-    embedder._model = model
-    assert embedder.embed(["a"]) == [[0.1] * 512]
-    assert model.calls == 3
-    assert len(waits) == 2
+def _embedder(monkeypatch, models: FakeModels, task: str = "document") -> VertexEmbedder:  # type: ignore[no-untyped-def]
+    """Build an embedder whose Vertex client is the fake, with no wait between retries."""
+    aio = SimpleNamespace(models=SimpleNamespace(embed_content=models.aembed_content))
+    client = SimpleNamespace(models=models, aio=aio)
+    monkeypatch.setattr(embedder_module, "_client", lambda *args: client)
+    settings = Settings(google_cloud_project="p", embedding_retry_base_s=0)
+    return VertexEmbedder(settings, task)  # type: ignore[arg-type]
 
 
-def test_rate_limit_gives_up_after_the_retry_budget(monkeypatch) -> None:  # type: ignore[no-untyped-def]
-    """Persistent rate limiting ends in EmbeddingError after the last attempt."""
-    monkeypatch.setattr("app.rag.providers.embedder.time.sleep", lambda seconds: None)
-    embedder = JinaEmbedder(Settings(jina_api_key=SecretStr("test-key")), "retrieval.passage")
-    model = RateLimitedModel(failures=99)
-    embedder._model = model
+def test_embed_sends_task_size_and_keeps_input_order(monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    """Each task has its own Gemini task type; the size is set; vectors keep input order."""
+    for task, task_type in (("document", "RETRIEVAL_DOCUMENT"), ("query", "RETRIEVAL_QUERY")):
+        models = FakeModels()
+        vectors = _embedder(monkeypatch, models, task).embed(["first", "second"])
+        request = models.calls[0]
+        assert [v[0] for v in vectors] == pytest.approx([0.1, 0.2])
+        assert request["contents"] == ["first", "second"]
+        assert request["model"] == "gemini-embedding-001"
+        assert request["config"].task_type == task_type
+        assert request["config"].output_dimensionality == SIZE
+
+
+def test_embed_retries_a_rate_limit_and_fails_on_a_wrong_size(monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    """A 429 is retried; a reply with the wrong vector size is an EmbeddingError."""
+    limited = FakeModels(failures=2, error=errors.ClientError(429, {"error": {"message": "x"}}))
+    assert len(_embedder(monkeypatch, limited).embed(["a"])) == 1
+    assert len(limited.calls) == 3
     with pytest.raises(EmbeddingError):
-        embedder.embed(["a"])
-    assert model.calls == 3
+        _embedder(monkeypatch, FakeModels(size=8)).embed(["a"])
 
 
-def test_rate_limit_attempts_and_wait_come_from_settings(monkeypatch) -> None:  # type: ignore[no-untyped-def]
-    """EMBED_RATE_LIMIT_ATTEMPTS and EMBED_RATE_LIMIT_WAIT_S set the retry budget and wait."""
-    waits: list[float] = []
-    monkeypatch.setattr("app.rag.providers.embedder.time.sleep", waits.append)
-    settings = Settings(
-        jina_api_key=SecretStr("test-key"), embed_rate_limit_attempts=2, embed_rate_limit_wait_s=5
-    )
-    embedder = JinaEmbedder(settings, "retrieval.passage")
-    model = RateLimitedModel(failures=99)
-    embedder._model = model
+@pytest.mark.anyio
+async def test_aembed_retries_a_timeout_and_gives_up_after_the_attempts(monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    """The async path retries a timeout, then raises EmbeddingError once attempts are used."""
+    flaky = FakeModels(failures=1, error=TimeoutError())
+    assert len(await _embedder(monkeypatch, flaky).aembed(["a"])) == 1
+    assert len(flaky.calls) == 2
+    down = FakeModels(failures=99, error=errors.ServerError(503, {"error": {"message": "x"}}))
     with pytest.raises(EmbeddingError):
-        embedder.embed(["a"])
-    assert model.calls == 2
-    assert waits == [5]
+        await _embedder(monkeypatch, down).aembed(["a"])
+    assert len(down.calls) == 4
 
 
-def test_other_runtime_errors_are_not_retried(monkeypatch) -> None:  # type: ignore[no-untyped-def]
-    """Errors that are not rate limits fail on the first attempt without waiting."""
-    waits: list[float] = []
-    monkeypatch.setattr("app.rag.providers.embedder.time.sleep", waits.append)
-    embedder = JinaEmbedder(Settings(jina_api_key=SecretStr("test-key")), "retrieval.passage")
-
-    class BrokenModel:
-        def get_text_embedding_batch(self, texts):  # type: ignore[no-untyped-def]
-            raise RuntimeError("invalid api key")
-
-    embedder._model = BrokenModel()
+def test_embed_needs_a_project() -> None:
+    """Without GOOGLE_CLOUD_PROJECT the embedder says so instead of calling Vertex."""
     with pytest.raises(EmbeddingError):
-        embedder.embed(["a"])
-    assert waits == []
+        VertexEmbedder(Settings(google_cloud_project=""), "query").embed(["a"])

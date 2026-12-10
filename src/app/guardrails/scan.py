@@ -12,15 +12,15 @@ flagged, since marking it only changes its wording for the model.
 from collections.abc import Sequence
 from typing import Any
 
+import structlog
 from llama_index.core.schema import BaseNode, TransformComponent
 from pydantic import PrivateAttr
 
 from app.config.settings import Settings
 from app.guardrails.patterns import injection_reason
 from app.guardrails.rails import Verdict, check_chunks
-from app.observability import get_logger
 
-logger = get_logger(__name__)
+logger = structlog.get_logger(__name__)
 
 RISK_KEY = "injection_risk"
 REASON_KEY = "injection_reason"

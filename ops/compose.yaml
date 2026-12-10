@@ -5,6 +5,8 @@ x-api-build: &api-build
   context: ../src
   dockerfile: ../ops/api.Dockerfile
   target: runtime
+  args:
+    PIP_INDEX_URL: ${PIP_INDEX_URL:-https://pypi.org/simple}
 
 x-app-env: &app-env
   APP_MODE: local
@@ -13,7 +15,6 @@ x-app-env: &app-env
   LOCAL_STORAGE_PATH: /data/storage
   DATABASE_URL: postgresql://rag:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/rag
   READONLY_DATABASE_URL: postgresql://rag_readonly:${RAG_READONLY_PASSWORD:?Set RAG_READONLY_PASSWORD in .env}@postgres:5432/rag
-  OPENSEARCH_URL: http://opensearch:9200
   NEO4J_URI: bolt://neo4j:7687
   NEO4J_USER: neo4j
   NEO4J_PASSWORD: ${NEO4J_PASSWORD:-neo4j-local-password}
@@ -27,7 +28,10 @@ x-app-env: &app-env
   SUMMARY_ANSWER_MODEL: ${SUMMARY_ANSWER_MODEL:-}
   SUMMARY_ANSWER_TIMEOUT_MS: ${SUMMARY_ANSWER_TIMEOUT_MS:-120000}
   SUMMARY_THINKING_LEVEL: ${SUMMARY_THINKING_LEVEL:-low}
-  JINA_API_KEY: ${JINA_API_KEY:-}
+  EMBEDDING_MODEL: ${EMBEDDING_MODEL:-gemini-embedding-001}
+  EMBEDDING_LOCATION: ${EMBEDDING_LOCATION:-us-central1}
+  EMBEDDING_DIMENSION: ${EMBEDDING_DIMENSION:-512}
+  RERANK_MODEL: ${RERANK_MODEL:-semantic-ranker-default@latest}
   RERANK_CANDIDATES: ${RERANK_CANDIDATES:-40}
   ANSWER_TOP_K: ${ANSWER_TOP_K:-20}
   RERANK_MIN_SCORE: ${RERANK_MIN_SCORE:-0}
@@ -94,31 +98,16 @@ services:
       interval: 5s
       retries: 10
 
-  opensearch:
-    image: opensearchproject/opensearch:2.18.0
-    mem_limit: 2g
-    environment:
-      discovery.type: single-node
-      DISABLE_SECURITY_PLUGIN: "true"
-      OPENSEARCH_JAVA_OPTS: "-Xms1g -Xmx1g"
-    volumes:
-      - opensearch-data:/usr/share/opensearch/data
-    healthcheck:
-      test: ["CMD-SHELL", "curl -sf http://localhost:9200/_cluster/health"]
-      interval: 10s
-      retries: 30
-      start_period: 30s
-
-
   neo4j:
     image: neo4j:5.26-community
-    mem_limit: 1536m
+    mem_limit: 3g
     environment:
       NEO4J_AUTH: neo4j/${NEO4J_PASSWORD:-neo4j-local-password}
       # LlamaIndex's Neo4j graph store calls APOC procedures.
       NEO4J_PLUGINS: '["apoc"]'
-      NEO4J_server_memory_heap_max__size: 768m
-      NEO4J_server_memory_pagecache_size: 256m
+      # Chunk text, vectors, the keyword index, and the graph all live here (2026-12-09).
+      NEO4J_server_memory_heap_max__size: 1g
+      NEO4J_server_memory_pagecache_size: 1g
     volumes:
       - neo4j-data:/data
     ports:
@@ -149,11 +138,90 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
-      opensearch:
+      neo4j:
         condition: service_healthy
 
-  # The RAG tools over streamable HTTP for other agents (QueryMesh), at http://mcp:8765/mcp on
-  # the rag-mcp network (QueryMesh's Compose joins it as an external network) and at
+  # QueryMesh agents (src/agents). Not started by `make up`; `make ask` runs one question here.
+  # They call the API over HTTP only, as the local dev user (no token in local mode).
+  agents:
+    profiles: ["agents"]
+    build:
+      context: ../src
+      dockerfile: ../ops/api.Dockerfile
+      target: agents
+      args:
+        PIP_INDEX_URL: ${PIP_INDEX_URL:-https://pypi.org/simple}
+    image: rag-agents:local
+    environment:
+      <<: *generation-env
+      APP_MODE: local
+      RAG_BASE_URL: http://api:8000
+      # The paper registry (agents.papers) that `make ingest` reads and writes as role agents_rw.
+      DATABASE_URL: postgresql://rag:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/rag
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      # Google credentials for Gemini on Vertex AI (GEMINI_VERTEX=true), read-only: the grader
+      # and the answer writer call Gemini like the API does.
+      GOOGLE_APPLICATION_CREDENTIALS: /secrets/gcp-credentials.json
+    volumes:
+      - ${DOCUMENT_AI_CREDENTIALS_FILE:-./no-credentials.json}:/secrets/gcp-credentials.json:ro
+    depends_on:
+      - api
+
+  # The daily arXiv fetch (milestone 2): a Celery worker with beat that runs agents.arxiv_daily at
+  # ARXIV_DAILY_HOUR_UTC. It ingests each new paper of ARXIV_CATEGORIES into RAG_COLLECTION_ID
+  # through the API and records it in the agents.papers registry (needs `make migrate` first).
+  arxiv-daily:
+    profiles: ["agents"]
+    build:
+      context: ../src
+      dockerfile: ../ops/api.Dockerfile
+      target: agents
+      args:
+        PIP_INDEX_URL: ${PIP_INDEX_URL:-https://pypi.org/simple}
+    image: rag-agents:local
+    entrypoint: ["celery", "-A", "agents.scheduler", "worker", "--beat", "--concurrency=1", "--loglevel=INFO"]
+    environment:
+      APP_MODE: local
+      RAG_BASE_URL: http://api:8000
+      REDIS_URL: redis://redis:6379/0
+      DATABASE_URL: postgresql://rag:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/rag
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    depends_on:
+      api:
+        condition: service_started
+      redis:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+
+  # The QueryMesh gateway for the web app's Research mode: POST /query/stream (server-sent
+  # events) at http://127.0.0.1:8100. It calls the RAG API like any client and Gemini on Vertex
+  # AI for the grader and the answer writer. No sign-in locally (milestone 7 adds it).
+  gateway:
+    profiles: ["agents"]
+    build:
+      context: ../src
+      dockerfile: ../ops/api.Dockerfile
+      target: agents
+      args:
+        PIP_INDEX_URL: ${PIP_INDEX_URL:-https://pypi.org/simple}
+    image: rag-agents:local
+    entrypoint: ["python", "-m", "uvicorn", "agents.gateway:create_default_app", "--factory", "--host", "0.0.0.0", "--port", "8100"]
+    environment:
+      <<: *generation-env
+      APP_MODE: local
+      RAG_BASE_URL: http://api:8000
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      GOOGLE_APPLICATION_CREDENTIALS: /secrets/gcp-credentials.json
+    volumes:
+      - ${DOCUMENT_AI_CREDENTIALS_FILE:-./no-credentials.json}:/secrets/gcp-credentials.json:ro
+    ports:
+      - "127.0.0.1:8100:8100"
+    depends_on:
+      - api
+
+  # The RAG tools over streamable HTTP for MCP clients, at http://mcp:8765/mcp on the rag-mcp
+  # network (another Compose project can join it as an external network) and at
   # http://127.0.0.1:8765/mcp on the host. It calls the API like any client. It has no sign-in
   # of its own, so it is reachable only from this machine and the rag-mcp network.
   mcp:
@@ -161,6 +229,8 @@ services:
       context: ../src
       dockerfile: ../ops/api.Dockerfile
       target: mcp
+      args:
+        PIP_INDEX_URL: ${PIP_INDEX_URL:-https://pypi.org/simple}
     image: rag-mcp:local
     environment:
       MCP_TRANSPORT: streamable-http
@@ -196,20 +266,29 @@ services:
       DOCUMENT_AI_LOCATION: ${DOCUMENT_AI_LOCATION:-us}
       DOCUMENT_AI_PROCESSOR_ID: ${DOCUMENT_AI_PROCESSOR_ID:-}
       GOOGLE_APPLICATION_CREDENTIALS: /secrets/gcp-credentials.json
-      # The eval user is the host UID, which cannot write the app-owned hf-cache volume.
-      # Docling models download into /tmp each run instead.
-      HF_HOME: /tmp/hf-cache
-      XDG_CACHE_HOME: /tmp/cache
     user: "${EVAL_UID:-1000}:${EVAL_GID:-1000}"
     volumes:
       - ../ops/sql_eval.py:/app/sql_eval.py:ro
       - ../ops/v4_build_novel.py:/app/v4_build_novel.py:ro
       - ../ops/v4_eval.py:/app/v4_eval.py:ro
+      - ../ops/chat_walkthrough.py:/app/chat_walkthrough.py:ro
       - ../ops/v4_report.py:/app/v4_report.py:ro
       - ../ops/ragas_scores.py:/app/ragas_scores.py:ro
       - ../evals:/evals
       - ${DOCUMENT_AI_CREDENTIALS_FILE:-./no-credentials.json}:/secrets/gcp-credentials.json:ro
     entrypoint: ["python", "/app/v4_eval.py"]
+
+  ingestor:
+    # Layout reader for the worker (llmsherpa's nlm-ingestor; owner, 2026-12-09).
+    # No published port: only the worker reaches it, at http://ingestor:5001. It starts a Java
+    # (Tika) process, so it needs about 2 GB after a few large PDFs.
+    image: ghcr.io/nlmatics/nlm-ingestor:v0.1.9
+    mem_limit: 3g
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:5001/"]
+      interval: 10s
+      retries: 12
+      start_period: 20s
 
   worker:
     build: *api-build
@@ -228,12 +307,14 @@ services:
       GOOGLE_APPLICATION_CREDENTIALS: /secrets/gcp-credentials.json
     volumes:
       - ../data/storage:/data/storage
-      # Keeps Docling and OCR models across container recreations, so they are not downloaded again.
-      - hf-cache:/home/app/.cache/huggingface
       # Document AI credentials, read-only. DOCUMENT_AI_CREDENTIALS_FILE in .env points at the host file.
       - ${DOCUMENT_AI_CREDENTIALS_FILE:-./no-credentials.json}:/secrets/gcp-credentials.json:ro
     depends_on:
       redis:
+        condition: service_healthy
+      neo4j:
+        condition: service_healthy
+      ingestor:
         condition: service_healthy
 
   flower:
@@ -287,15 +368,13 @@ services:
     depends_on:
       - prometheus
 
-# Shared with QueryMesh: its agents reach the mcp service here and nothing else of this stack.
+# For MCP clients in other Compose projects: they reach the mcp service here and nothing else.
 networks:
   rag-mcp:
     name: rag-mcp
 
 volumes:
   postgres-data:
-  opensearch-data:
   neo4j-data:
-  hf-cache:
   prometheus-data:
   grafana-data:

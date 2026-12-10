@@ -1,3 +1,5 @@
+
+
 """Pydantic models for HTTP requests and responses, and provider response payloads."""
 
 from datetime import datetime
@@ -34,6 +36,12 @@ class CollectionOut(BaseModel):
     id: UUID
     workspace_id: UUID
     title: str
+
+
+class LinkUpload(BaseModel):
+    """A web link to download and store as one document."""
+
+    url: str = Field(min_length=8, max_length=2048)
 
 
 class UploadResult(BaseModel):
@@ -79,9 +87,6 @@ class SearchIn(BaseModel):
     # Set by the router for a question that needs several linked facts: the graph branch then
     # reads more chunks with its multihop weight. Plain callers leave it off.
     multihop: bool = False
-    # Set by the router for a question across several documents: each ready text document is
-    # searched on its own and keeps a few passages (spread search, 2026-12-08).
-    spread: bool = False
     # Search only this ready document (the router sets it when the question names a document).
     document_id: UUID | None = None
 
@@ -159,7 +164,7 @@ class Answer(BaseModel):
     sources: list[CitedPassage]
     retrieved_contexts: list[CitedPassage] | None = None
     route: Literal[
-        "hybrid", "sql", "summary", "multistep", "off_topic", "small_talk"
+        "hybrid", "sql", "summary", "multistep", "off_topic", "small_talk", "blocked"
     ] | None = None
     standalone_question: str | None = None
     executed_sql: list[ExecutedQuery] | None = None
@@ -229,7 +234,7 @@ class ConversationDetail(BaseModel):
     messages: list[MessageOut]
 
 
-RouteKind = Literal["hybrid", "sql", "summary", "multistep", "off_topic"]
+RouteKind = Literal["hybrid", "sql", "summary", "multistep", "off_topic", "blocked"]
 
 
 class DatasetSummary(BaseModel):
@@ -317,6 +322,14 @@ class RouteAnswers(SystemOneResponse):
     join_dataset: ChoiceAnswer | None = None
     document: ChoiceAnswer | None = None
     multihop: ChoiceAnswer | None = None
+    whole_document: ChoiceAnswer | None = None
+    injection: ChoiceAnswer | None = None
+
+
+class AnswerRailAnswers(SystemOneResponse):
+    """The answer rail's TypeSafe response: one yes/no choice, "yes" blocks the answer."""
+
+    block: ChoiceAnswer
 
 
 class RouteDecision(BaseModel):
@@ -328,6 +341,7 @@ class RouteDecision(BaseModel):
     multistep: several parts, or one part needs another's answer, from tables, documents, or
     both. Answered by plan-and-execute.
     off_topic: about nothing in the collection; refused with no search (2026-12-08).
+    blocked: the router's injection choice said yes; refused with no search (2026-12-08).
     """
 
     route: RouteKind
@@ -340,5 +354,3 @@ class RouteDecision(BaseModel):
     # True when the answer needs facts linked across the text. Document search then reads more
     # graph chunks (not a route: the question still uses hybrid search).
     multihop: bool = False
-    # True for a question across several documents: hybrid search keeps passages from each one.
-    spread: bool = False

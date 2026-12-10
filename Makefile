@@ -9,7 +9,7 @@ export QUERY TOP_K COLLECTION_ID
 export EVAL_UID := $(shell id -u)
 export EVAL_GID := $(shell id -g)
 
-.PHONY: env up down prune-old migrate logs document-status demo-ingest demo-search demo-ask eval-build eval-sql eval-v4-novel eval-v4-run eval-v4-ragas eval-v4-compare graph injection-scan metadata-backfill check metrics metrics-targets metrics-raw
+.PHONY: env up down prune-old migrate logs document-status demo-ingest demo-search demo-ask ask ingest research-up eval-build eval-sql eval-v4-novel eval-v4-run eval-walkthrough eval-v4-ragas eval-v4-compare graph check metrics metrics-targets metrics-raw
 
 # Create .env from the template once, then edit the placeholder values.
 env:
@@ -21,13 +21,18 @@ up: env
 	$(MAKE) prune-old
 	$(MAKE) migrate
 
-# Remove images replaced by a rebuild, stopped containers, and all build cache. Runs after every
-# image build (up, check, eval-build): the cache grew past 5 GB (owner, 2026-12-08). Images in
-# use by running containers are kept; the next build starts without cache.
+# Remove images replaced by a rebuild and stopped containers, and trim the build cache to
+# BUILD_CACHE_KEEP (owner, 2026-12-09: wiping all of it made every `make check` download torch
+# and the other wheels again; the 2026-12-08 rule came from a cache past 5 GB). The cache holds
+# the pip download cache of the Dockerfile too. Images in use by running containers are kept.
+BUILD_CACHE_KEEP ?= 8GB
+# Package index for the image builds (Dockerfile build arg). Use a mirror when PyPI is slow:
+# `make check PIP_INDEX_URL=<mirror simple URL>`.
+PIP_INDEX_URL ?= https://pypi.org/simple
 prune-old:
 	docker image prune -f
 	docker container prune -f
-	docker builder prune -af
+	docker builder prune -f --reserved-space $(BUILD_CACHE_KEEP)
 
 # Apply pending SQL migrations inside the API container. Safe to run repeatedly.
 migrate:
@@ -55,7 +60,7 @@ demo-search demo-ask:
 		"http://localhost:8000/collections/$$COLLECTION_ID/$(patsubst demo-%,%,$@)"
 
 eval-build:
-	docker build -f ops/api.Dockerfile --target eval -t rag-eval:local src
+	docker build -f ops/api.Dockerfile --build-arg PIP_INDEX_URL=$(PIP_INDEX_URL) --target eval -t rag-eval:local src
 	$(MAKE) prune-old
 
 # Golden-SQL eval on the v4 table questions: the SQL the workflow ran must return the golden
@@ -73,17 +78,6 @@ eval-sql: eval-build
 graph:
 	@test -n "$$COLLECTION_ID" || (echo "Set COLLECTION_ID"; exit 1)
 	$(COMPOSE) exec -T api python - "$$COLLECTION_ID" $$DOCUMENT_IDS < ops/backfill_graph.py
-
-# Scan chunks indexed earlier for instructions aimed at an AI assistant and mark them in place.
-injection-scan:
-	@test -n "$$COLLECTION_ID" || (echo "Set COLLECTION_ID"; exit 1)
-	$(COMPOSE) exec -T api python - "$$COLLECTION_ID" < ops/backfill_injection_scan.py
-
-# Add document titles (TitleExtractor, small model, once per document) and section kinds
-# (reference lists) to chunks indexed earlier, in place, with no re-embedding.
-metadata-backfill:
-	@test -n "$$COLLECTION_ID" || (echo "Set COLLECTION_ID"; exit 1)
-	$(COMPOSE) exec -T api python - "$$COLLECTION_ID" < ops/backfill_metadata.py
 
 # Print where to look at metrics. Prometheus and Grafana run in `make up`.
 metrics:
@@ -104,10 +98,29 @@ metrics-raw:
 
 # Runs lint and tests for the API and the web type check and build, all in Docker.
 check:
-	docker build -f ops/api.Dockerfile --target test -t rag-api-test src; \
+	docker build -f ops/api.Dockerfile --build-arg PIP_INDEX_URL=$(PIP_INDEX_URL) --target test -t rag-api-test src; \
 		status=$$?; $(MAKE) prune-old; test $$status -eq 0
 	docker build --target build -t rag-web-build apps/web; \
 		status=$$?; $(MAKE) prune-old; test $$status -eq 0
+
+# Ask the QueryMesh agents one question (src/agents) against the running API: needs `make up`.
+# Prints the cited answer as JSON. Example: make ask Q="What is attention?" COLLECTION_ID=<uuid>
+export Q
+ask:
+	@test -n "$$Q" || { echo 'Usage: make ask Q="your question" [COLLECTION_ID=<uuid>]' >&2; exit 2; }
+	@$(COMPOSE) build --quiet agents >&2
+	@$(COMPOSE) run --rm --no-deps -T agents "$$Q" --collection-id "$$COLLECTION_ID"
+
+# Start the QueryMesh gateway (http://127.0.0.1:8100) for the web app's Research mode.
+research-up:
+	$(COMPOSE) --profile agents up -d --build gateway
+
+# Fetch recent arXiv papers and ingest them into a collection through the running API:
+# make ingest COLLECTION_ID=<uuid> [INGEST_ARGS="--category cs.CL --days 7 --limit 5"]
+ingest:
+	@test -n "$$COLLECTION_ID" || { echo 'Usage: make ingest COLLECTION_ID=<uuid> [INGEST_ARGS="..."]' >&2; exit 2; }
+	@$(COMPOSE) build --quiet agents >&2
+	@$(COMPOSE) run --rm --no-deps -T --entrypoint python agents -m agents.ingest_cli --collection-id "$$COLLECTION_ID" $(INGEST_ARGS)
 
 # Eval v4 (novel + finance + scans). Model calls go to Vertex AI only.
 V4_SIZE ?= 90
@@ -122,6 +135,13 @@ V4_RUN ?= $(shell date -u +%Y%m%d-%H%M)-$(shell git rev-parse --short HEAD)
 V4_PASSES ?= 2
 # Questions file under evals/v4; set to a subset file to run only some kinds.
 V4_QUESTIONS ?= questions.json
+# Every question in one chat, in file order, for reading (no scoring): V4_RUN names the file.
+eval-walkthrough: eval-build
+	@test -n "$$COLLECTION_ID" || (echo "Set COLLECTION_ID"; exit 1)
+	GEMINI_VERTEX=true $(COMPOSE) run --rm --no-deps --entrypoint python eval \
+		/app/chat_walkthrough.py /evals/v4/$(V4_QUESTIONS) /evals/v4/walkthrough-$(V4_RUN).md \
+		--collection-id "$$COLLECTION_ID" $(V4_ARGS)
+
 eval-v4-run: eval-build
 	@test -n "$$COLLECTION_ID" || (echo "Set COLLECTION_ID"; exit 1)
 	@date -u +%Y-%m-%dT%H:%M:%SZ > evals/v4/.run-start

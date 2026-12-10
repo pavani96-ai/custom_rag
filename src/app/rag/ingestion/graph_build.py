@@ -3,7 +3,7 @@
 LlamaIndex's PropertyGraphIndex does the work: a small model reads each chunk and writes
 (entity, relation, entity) paths (SimpleLLMPathExtractor), and the index stores the chunk and
 its entities in Neo4j. Only the entity names are embedded (so a question can find entities by
-meaning); chunk text is not, because the chunk vectors stay in OpenSearch.
+meaning); chunk text is not, because the chunk vectors live on the chunk nodes (chunk_store.py).
 Every chunk node carries collection_id and source_document_id; searches filter on them.
 
 LlamaIndex writes a chunk-to-entity MENTIONS link only when it first inserts an entity, so a
@@ -14,30 +14,29 @@ second chunk that names the same entity would get no link. MentionRecorder remem
 import re
 from typing import Any
 
+import structlog
 from llama_index.core import PropertyGraphIndex
 from llama_index.core.graph_stores.types import KG_NODES_KEY, KG_RELATIONS_KEY
 from llama_index.core.indices.property_graph import SimpleLLMPathExtractor
 from llama_index.core.schema import BaseNode, TextNode, TransformComponent
 from llama_index.graph_stores.neo4j.neo4j_property_graph import BASE_ENTITY_LABEL, BASE_NODE_LABEL
-from opensearchpy import OpenSearch
 from pydantic import PrivateAttr
 
 from app.config.settings import Settings
-from app.observability import get_logger
 from app.observability.metrics import llm_stage
 from app.observability.tracing import timed_stage
-from app.rag.providers.embedder import JinaEmbedder
-from app.rag.providers.llm import JinaLlamaEmbedding, build_llm
+from app.rag.providers.embedder import VertexEmbedder
+from app.rag.providers.llm import VertexLlamaEmbedding, build_llm
+from app.rag.storage.chunk_store import ChunkStore
 from app.rag.storage.graph_store import (
     delete_document_graph,
     get_graph_store,
     save_identity,
     stored_identity,
 )
-from app.rag.storage.vectorstore import load_all_chunks
 from app.utils.fingerprint import fingerprint, fingerprint_parts
 
-logger = get_logger(__name__)
+logger = structlog.get_logger(__name__)
 LINK_BATCH = 500
 # Bump when the extraction settings or the entity naming below change, so graphs rebuild.
 GRAPH_VERSION = "2"
@@ -127,7 +126,7 @@ def link_mentions(settings: Settings, pairs: list[tuple[str, str]]) -> None:
         )
 
 
-def embed_entities(store: Any, embedder: JinaEmbedder, names: list[str], batch: int) -> None:
+def embed_entities(store: Any, embedder: VertexEmbedder, names: list[str], batch: int) -> None:
     """Embed the entity names (short strings) and store each vector on its Neo4j entity node."""
     unique = sorted(set(names))
     for start in range(0, len(unique), batch):
@@ -145,13 +144,13 @@ def embed_entities(store: Any, embedder: JinaEmbedder, names: list[str], batch: 
 
 
 def build_document_graph(
-    search: OpenSearch, settings: Settings, document_id: str, collection_id: str
+    chunk_store: ChunkStore, settings: Settings, document_id: str, collection_id: str
 ) -> str:
     """Build the document's graph from its chunks, unless the stored one matches them.
 
     Returns "built", "unchanged" (same chunks, model and settings: no model calls), or "no_chunks".
     """
-    chunks = load_all_chunks(search, document_id, settings, skip_references=True)
+    chunks = chunk_store.all_chunks(document_id, skip_references=True)
     if not chunks:
         return "no_chunks"
     store = get_graph_store(settings)
@@ -164,10 +163,10 @@ def build_document_graph(
         llm=build_llm(settings, model=graph_model(settings)),
         max_paths_per_chunk=settings.graph_max_paths_per_chunk,
     )
-    passage = JinaEmbedder(settings, "retrieval.passage")
-    embedder = JinaLlamaEmbedding(
-        passage, JinaEmbedder(settings, "retrieval.query"), settings.embed_batch_size,
-        settings.jina_embedding_model,
+    passage = VertexEmbedder(settings, "document")
+    embedder = VertexLlamaEmbedding(
+        passage, VertexEmbedder(settings, "query"), settings.embed_batch_size,
+        settings.embedding_model,
     )
     with timed_stage("graph_build"), llm_stage("graph_extract"):
         PropertyGraphIndex(
@@ -175,7 +174,7 @@ def build_document_graph(
             kg_extractors=[extractor, NormalizeEntities(), recorder],
             property_graph_store=store,
             embed_model=embedder,
-            embed_kg_nodes=False,  # entity names are embedded below, chunks stay in OpenSearch
+            embed_kg_nodes=False,  # entity names are embedded below; chunks keep their vectors
             show_progress=False,
         )
     link_mentions(settings, recorder.pairs)

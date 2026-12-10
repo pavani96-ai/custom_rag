@@ -1,0 +1,194 @@
+/**
+ * Reads a QueryMesh research run. The gateway sends server-sent events in the same framing as
+ * chat (`status`, `done`, `error`), so the frame parser of chat-stream.ts is reused. Design:
+ * docs/design-research-ui.md.
+ */
+
+import type { CitedPassage } from "./api";
+import { errorMessage } from "./api";
+import { type StreamEvent, parseFrames } from "./chat-stream";
+
+export const DEFAULT_GATEWAY_URL = "http://127.0.0.1:8100";
+
+export type ResearchStep = "start" | "retrieve" | "grade" | "rewrite" | "synthesize";
+
+/** A finished step and the one that runs next. `text` is safe to show: counts only. */
+export interface ResearchStatus {
+  step: ResearchStep;
+  text: string;
+  next: ResearchStep;
+  /** Passages found so far, set after a search or a grade; null for other steps. */
+  found: number | null;
+  /** Passages the grader kept, set after a grade; null for other steps. */
+  kept: number | null;
+}
+
+/** One passage the answer cites. `text` is the passage itself, shown in the source panel. */
+export interface ResearchCitation {
+  marker: number;
+  chunk_id: string;
+  document_id: string;
+  filename: string;
+  page: number;
+  text: string;
+}
+
+export interface ResearchDone {
+  answer: string;
+  citations: ResearchCitation[];
+  /** The cap that stopped the run (for example "rewrites"), or null when it finished. */
+  limited_by: string | null;
+  trace_id: string;
+}
+
+export interface ResearchHandlers {
+  onStatus: (status: ResearchStatus) => void;
+  onDone: (done: ResearchDone) => void;
+}
+
+/** One line of the run timeline: a finished step, or the step that is running now. */
+export interface TimelineLine {
+  key: string;
+  label: string;
+  state: "done" | "working";
+  found: number | null;
+  kept: number | null;
+}
+
+// What a step is called while it runs; its finished text comes from the gateway.
+export const WORKING_LABELS: Record<ResearchStep, string> = {
+  start: "Starting the research run",
+  retrieve: "Searching the papers",
+  grade: "Checking the passages",
+  rewrite: "Writing a new search",
+  synthesize: "Writing the answer",
+};
+
+export const EXAMPLE_QUESTIONS = [
+  "What problem does each paper in this collection try to solve?",
+  "How do the retrieval methods in these papers differ?",
+  "Which paper reports the strongest result, and on what benchmark?",
+];
+
+/** The gateway's base URL, from the build-time public setting when one is provided. */
+export function gatewayBase(): string {
+  return process.env.NEXT_PUBLIC_QUERYMESH_URL || DEFAULT_GATEWAY_URL;
+}
+
+/**
+ * The timeline for the statuses received so far: one done line per finished step, then (while the
+ * run is going) one working line for the step that runs next.
+ */
+export function timelineLines(statuses: ResearchStatus[], running: boolean): TimelineLine[] {
+  const lines: TimelineLine[] = statuses.map((status, index) => ({
+    key: `${index}-${status.step}`,
+    label: status.text,
+    state: "done",
+    found: status.found,
+    kept: status.kept,
+  }));
+  const last = statuses[statuses.length - 1];
+  if (running && last) {
+    lines.push({
+      key: `${statuses.length}-${last.next}`,
+      label: WORKING_LABELS[last.next],
+      state: "working",
+      found: null,
+      kept: null,
+    });
+  } else if (running) {
+    lines.push({
+      key: "0-start",
+      label: WORKING_LABELS.start,
+      state: "working",
+      found: null,
+      kept: null,
+    });
+  }
+  return lines;
+}
+
+/** The last grade of a run: how many passages were found and how many the grader kept. */
+export function lastGrade(statuses: ResearchStatus[]): { found: number; kept: number } | null {
+  for (let index = statuses.length - 1; index >= 0; index -= 1) {
+    const { found, kept } = statuses[index];
+    if (found !== null && kept !== null) {
+      return { found, kept };
+    }
+  }
+  return null;
+}
+
+/** The answer's citations in the shape the chat's answer text and source panel use. */
+export function citedPassages(done: ResearchDone): CitedPassage[] {
+  return done.citations.map((citation) => ({
+    source_id: citation.marker,
+    rerank_score: 0,
+    passage: {
+      chunk_id: citation.chunk_id,
+      document_id: citation.document_id,
+      filename: citation.filename,
+      page: citation.page,
+      text: citation.text,
+      score: 0,
+    },
+  }));
+}
+
+/** What to tell the user when a cap stopped the run. The service's own cap name selects the text. */
+export function limitNote(limitedBy: string | null): string | null {
+  if (limitedBy === null) {
+    return null;
+  }
+  if (limitedBy === "rewrites") {
+    return "This run stopped at its rewrite limit; the answer uses the passages found so far.";
+  }
+  return `This run stopped at its ${limitedBy} limit; the answer uses the passages found so far.`;
+}
+
+/** Send one event to the matching handler. An `error` event becomes a thrown Error. */
+export function dispatchResearchEvent(event: StreamEvent, handlers: ResearchHandlers): void {
+  const { data } = event;
+  if (event.event === "status") {
+    handlers.onStatus(data as unknown as ResearchStatus);
+  } else if (event.event === "done") {
+    handlers.onDone(data as unknown as ResearchDone);
+  } else if (event.event === "error") {
+    throw new Error(String(data.detail ?? "The research run could not be completed."));
+  }
+}
+
+/** Ask one research question and stream its run. Resolves after the stream ends. */
+export async function streamResearch(
+  base: string,
+  body: { query: string; collection_id: string },
+  handlers: ResearchHandlers,
+): Promise<void> {
+  let response: Response;
+  try {
+    response = await fetch(`${base}/query/stream`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+  } catch {
+    throw new Error("The research service is not reachable. Documents mode still works.");
+  }
+  if (!response.ok || !response.body) {
+    throw new Error(await errorMessage(response));
+  }
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) {
+      break;
+    }
+    buffer += decoder.decode(value, { stream: true });
+    const parsed = parseFrames(buffer);
+    buffer = parsed.rest;
+    parsed.events.forEach((event) => dispatchResearchEvent(event, handlers));
+  }
+  parseFrames(`${buffer}\n\n`).events.forEach((event) => dispatchResearchEvent(event, handlers));
+}

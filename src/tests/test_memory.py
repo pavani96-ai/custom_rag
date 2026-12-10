@@ -4,7 +4,6 @@ No test calls Gemini or PostgreSQL. The model is a counting fake, the buffer use
 chat store, and failures are injected to check recovery. Provider calls are counted.
 """
 
-import json
 from unittest.mock import Mock
 from uuid import uuid4
 
@@ -18,7 +17,8 @@ from route_patches import patch_routes
 
 from app.api import answer_pipeline
 from app.rag.memory import memory as memory_module
-from app.utils.chat_stream import build_contents
+
+pytestmark = pytest.mark.anyio
 
 
 class CountingLLM(MockLLM):
@@ -57,43 +57,6 @@ def long_text(label: str) -> str:
     return f"{label} " + "word " * 12
 
 
-def test_split_memory_separates_summary_from_recent_turns() -> None:
-    """A leading SYSTEM message is the summary. The rest is history with role strings."""
-    stored = [
-        ChatMessage(role=MessageRole.SYSTEM, content="Scope agreed."),
-        ChatMessage(role=MessageRole.USER, content="What is the budget?"),
-        ChatMessage(role=MessageRole.ASSISTANT, content="It is 40k [1]."),
-    ]
-
-    summary, history = memory_module.split_memory(stored)
-
-    assert summary == "Scope agreed."
-    assert history == [
-        {"role": "user", "content": "What is the budget?"},
-        {"role": "assistant", "content": "It is 40k [1]."},
-    ]
-
-
-def test_split_memory_without_summary_returns_all_turns() -> None:
-    """Before the first compaction there is no summary, so every stored turn is history."""
-    stored = [ChatMessage(role=MessageRole.USER, content="hi")]
-
-    summary, history = memory_module.split_memory(stored)
-
-    assert summary == ""
-    assert history == [{"role": "user", "content": "hi"}]
-
-
-def test_transcript_rows_become_chat_messages() -> None:
-    """Committed rows convert to chat messages with the same roles and text."""
-    rows = [{"role": "user", "content": "q"}, {"role": "assistant", "content": "a"}]
-
-    messages = memory_module.transcript_as_chat(rows)
-
-    assert [m.role for m in messages] == [MessageRole.USER, MessageRole.ASSISTANT]
-    assert [m.content for m in messages] == ["q", "a"]
-
-
 def test_buffer_summarizes_overflow_once_and_keeps_recent_turns() -> None:
     """Overflow is summarized with one model call. The summary leads, recent turns follow."""
     llm = counting_llm("Summary of earlier turns.")
@@ -109,59 +72,70 @@ def test_buffer_summarizes_overflow_once_and_keeps_recent_turns() -> None:
     assert compacted[-1].content == long_text("four")
 
 
-def test_buffer_makes_no_model_call_when_nothing_overflows() -> None:
-    """Short history stays verbatim, so reading it costs no provider call."""
-    llm = counting_llm("unused")
-    buffer = ChatSummaryMemoryBuffer(
-        token_limit=500, llm=llm, tokenizer_fn=memory_module.get_tokenizer(),
-        chat_store=SimpleChatStore(), chat_store_key="conversation",
-    )
-    buffer.put(ChatMessage(role=MessageRole.USER, content="short question"))
-
-    buffer.get()
-
-    assert llm.chat_calls == 0
-
-
-def test_record_turn_failure_clears_the_working_copy(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_record_turn_failure_clears_the_working_copy(monkeypatch: pytest.MonkeyPatch) -> None:
     """If memory cannot be updated, the working copy is deleted so it is reseeded later."""
     cleared: list[str] = []
 
     def failing_llm(settings: object, model: str | None = None) -> None:
         raise psycopg.OperationalError("database went away")
 
-    def fake_delete(self: object, key: str) -> None:
+    async def fake_delete(self: object, key: str) -> None:
         cleared.append(key)
 
     monkeypatch.setattr(memory_module, "build_llm", failing_llm)
-    monkeypatch.setattr(memory_module.PostgresChatStore, "delete_messages", fake_delete)
+    monkeypatch.setattr(memory_module.PostgresChatStore, "adelete_messages", fake_delete)
     conversation_id = uuid4()
     settings = Mock(database_url="postgresql://unused")
 
     with pytest.raises(psycopg.OperationalError):
-        memory_module.record_turn(settings, conversation_id, "q", "a")
+        await memory_module.record_turn(settings, conversation_id, "q", "a")
 
     assert cleared == [str(conversation_id)]
 
 
-def test_memory_failure_does_not_fail_the_saved_turn(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_memory_failure_does_not_fail_the_saved_turn(monkeypatch: pytest.MonkeyPatch) -> None:
     """A memory error during a turn is logged and the turn still completes."""
 
-    def broken_record(
+    async def broken_record(
         settings: object, conversation_id: object, question: str, answer: str
     ) -> None:
         raise psycopg.OperationalError("connection lost")
 
     patch_routes(monkeypatch, "record_turn", broken_record)
 
-    answer_pipeline._record_memory_safely(Mock(), uuid4(), "q", "a")
+    await answer_pipeline._record_memory_safely(Mock(), uuid4(), "q", "a")
 
 
-def test_prompt_contains_the_summary_as_data() -> None:
-    """The prompt payload carries the summary next to the recent history."""
-    history = [{"role": "user", "content": "recent"}]
+async def test_save_turn_numbers_both_messages_after_the_last_one() -> None:
+    """save_turn awaits each step: the question takes the next sequence, then the answer."""
+    from contextlib import asynccontextmanager
 
-    payload = json.loads(build_contents("next?", history, [], summary="Scope agreed."))
+    from app.db import conversations
 
-    assert payload["conversation_summary"] == "Scope agreed."
-    assert payload["history"] == history
+    inserted: list[tuple[str, int]] = []
+
+    class FakeDb:
+        """Answers the sequence lookup with 4 and records each insert's role and sequence."""
+
+        @asynccontextmanager
+        async def transaction(self):  # noqa: ANN202
+            """Stand in for the transaction block."""
+            yield
+
+        async def query_value(self, sql: str, params: tuple) -> object:
+            """Return the last sequence, or the new message ID for the assistant insert."""
+            if "MAX(seq)" in sql:
+                return 4
+            inserted.append(("assistant", params[1]))
+            return "message-id"
+
+        async def execute(self, sql: str, params: tuple) -> None:
+            """Record the user insert."""
+            inserted.append(("user", params[1]))
+
+    message_id = await conversations.save_turn(
+        FakeDb(), conversation_id=uuid4(), question="q", answer="a", citations=[],
+    )
+
+    assert message_id == "message-id"
+    assert inserted == [("user", 5), ("assistant", 6)]

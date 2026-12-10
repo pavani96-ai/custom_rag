@@ -1,0 +1,58 @@
+"""The wrapper every graph node runs in: cap check, span, timing log, and step count."""
+
+import functools
+import time
+from collections.abc import Awaitable, Callable, Mapping
+from typing import Any, Protocol
+
+import structlog
+from opentelemetry import trace
+
+from agents.middleware.limits import Limits, Usage, check_budget
+
+StateUpdate = dict[str, Any]
+
+
+class Node[S](Protocol):
+    """A graph node: takes the state (named `state`, as LangGraph expects), returns an update."""
+
+    def __call__(self, state: S) -> Awaitable[StateUpdate]:
+        """Run the node on the state."""
+        ...
+
+
+logger = structlog.get_logger(__name__)
+tracer = trace.get_tracer(__name__)
+
+
+def usage_of(state: Mapping[str, Any]) -> Usage:
+    """Read what the question has used so far from the graph state."""
+    return Usage(
+        steps=state.get("steps", 0),
+        tool_calls=state.get("tool_calls", 0),
+        cost_usd=state.get("cost_usd", 0.0),
+    )
+
+
+def guarded_node[S: Mapping[str, Any]](name: str, limits: Limits) -> Callable[[Node[S]], Node[S]]:
+    """Wrap a node: refuse it past a cap, trace and time it, and count it as a step."""
+
+    def decorate(node: Node[S]) -> Node[S]:
+        """Return the wrapped node."""
+
+        @functools.wraps(node)
+        async def run(state: S) -> StateUpdate:
+            """Run the node inside its span and add one step to the state."""
+            usage = usage_of(state)
+            check_budget(usage, limits)
+            started = time.perf_counter()
+            with tracer.start_as_current_span(f"node.{name}") as span:
+                span.set_attribute("node.step", usage.steps + 1)
+                update = await node(state)
+            duration_ms = round((time.perf_counter() - started) * 1000, 1)
+            logger.info("node_finished", node=name, step=usage.steps + 1, duration_ms=duration_ms)
+            return {**update, "steps": usage.steps + 1}
+
+        return run
+
+    return decorate

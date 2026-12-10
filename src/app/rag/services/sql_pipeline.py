@@ -7,18 +7,18 @@ never a document-search answer.
 
 from uuid import UUID
 
+import structlog
 from fastapi import HTTPException
 
 from app.config.settings import Settings
-from app.db.database import Db
-from app.observability import get_logger
+from app.db.database import AsyncDb
 from app.rag.providers.llm import build_plan_llm
 from app.rag.routing.classifier import table_for
 from app.rag.routing.datasets import table_aliases
 from app.rag.structured.table_query import answer_from_dataset, answer_from_datasets
 from app.schema.models import Answer, DatasetSummary, RouteDecision
 
-logger = get_logger(__name__)
+logger = structlog.get_logger(__name__)
 
 
 TABLE_FAILED = "The query on {table} failed. Try again shortly."
@@ -27,8 +27,8 @@ TABLE_FAILED = "The query on {table} failed. Try again shortly."
 NAME_A_TABLE = "Name the table this question is about:"
 
 
-def answer_table(
-    db: Db, settings: Settings, collection_id: UUID, question: str,
+async def answer_table(
+    db: AsyncDb, settings: Settings, collection_id: UUID, question: str,
     decision: RouteDecision, datasets: list[DatasetSummary],
 ) -> Answer:
     """Answer from the chosen table (the only one when the router named none) in one query.
@@ -47,7 +47,7 @@ def answer_table(
     if decision.dataset_number and decision.join_dataset_number:
         numbers = [decision.dataset_number, decision.join_dataset_number]
         joined = joined_tables(numbers, datasets)
-    text = table_text(settings, db, collection_id, table_name, question, joined)
+    text = await table_text(settings, db, collection_id, table_name, question, joined)
     if text is None:
         label = _table_label(table_name, datasets)
         raise HTTPException(status_code=502, detail=TABLE_FAILED.format(table=label))
@@ -73,8 +73,8 @@ def _dataset_label(dataset: DatasetSummary) -> str:
     return f"{dataset.filename} ({dataset.sheet_name})"
 
 
-def table_text(
-    settings: Settings, db: Db, collection_id: UUID, table_name: str, question: str,
+async def table_text(
+    settings: Settings, db: AsyncDb, collection_id: UUID, table_name: str, question: str,
     joined: list[tuple[str, str]] | None = None,
 ) -> str | None:
     """Return the table's answer text, or None when the table is absent or the query fails.
@@ -87,12 +87,12 @@ def table_text(
             settings.table_sql_model_timeout_ms,
         )
         if joined:
-            result = answer_from_datasets(
+            result = await answer_from_datasets(
                 settings=settings, llm=llm, app_db=db, collection_id=collection_id,
                 tables=joined, question=question,
             )
         else:
-            result = answer_from_dataset(
+            result = await answer_from_dataset(
                 settings=settings, llm=llm, app_db=db, collection_id=collection_id,
                 table_name=table_name, question=question,
             )

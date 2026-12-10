@@ -1,4 +1,4 @@
-"""The Neo4j graph store. Chunks, vectors, BM25 and tables stay in OpenSearch and PostgreSQL."""
+"""The Neo4j graph store: entities and the MENTIONS links from chunks (see chunk_store.py)."""
 
 import threading
 
@@ -24,13 +24,16 @@ def get_graph_store(settings: Settings) -> Neo4jPropertyGraphStore:
 
 
 def delete_document_graph(store: Neo4jPropertyGraphStore, document_id: str) -> None:
-    """Delete a document's chunk nodes, then entities that no chunk mentions any more."""
+    """Delete a document's entity links, then entities that no chunk mentions any more.
+
+    The chunk nodes stay: they are the document's searchable chunks (chunk_store.py).
+    """
     store.structured_query(
         "MATCH (d:GraphDocument {id: $document_id}) DETACH DELETE d",
         param_map={"document_id": document_id},
     )
     store.structured_query(
-        "MATCH (c:Chunk {source_document_id: $document_id}) DETACH DELETE c",
+        "MATCH (c:Chunk {source_document_id: $document_id})-[m:MENTIONS]->() DELETE m",
         param_map={"document_id": document_id},
     )
     store.structured_query(

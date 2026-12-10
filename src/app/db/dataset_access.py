@@ -2,17 +2,18 @@
 
 Each collection has a NOLOGIN role (migration 0008) that can SELECT only that collection's
 dataset tables. rag_readonly can read none of them by itself: every read runs inside
-collection_session, which switches to the collection's role for one read-only transaction.
+collection_session (async, the API), which switches to the collection's role for one read-only
+transaction. The role setup below runs in the worker, with the sync Db.
 """
 
-from collections.abc import Iterator
-from contextlib import contextmanager
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from uuid import UUID
 
 import psycopg
 from psycopg import sql
 
-from app.db.database import Db
+from app.db.database import AsyncDb, Db
 
 ROLE_PREFIX = "rag_c_"
 READONLY_ROLE = "rag_readonly"
@@ -23,22 +24,24 @@ def collection_role(collection_id: UUID | str) -> str:
     return f"{ROLE_PREFIX}{UUID(str(collection_id)).hex}"
 
 
-@contextmanager
-def collection_session(
-    db: Db, collection_id: UUID | str, timeout_ms: int, work_mem: str
-) -> Iterator[Db]:
-    """Yield the Db inside a read-only transaction that can read only this collection's tables.
+@asynccontextmanager
+async def collection_session(
+    db: AsyncDb, collection_id: UUID | str, timeout_ms: int, work_mem: str
+) -> AsyncIterator[AsyncDb]:
+    """Yield the AsyncDb inside a read-only transaction that can read only this collection.
 
     The role, time limit, and memory per sort or hash step (TABLE_SQL_WORK_MEM, so one query
     cannot take the server's RAM) are set with SET LOCAL, so they end with the transaction.
     Statements inside run with the collection role's rights only.
     """
     role = sql.Identifier(collection_role(collection_id))
-    with db.transaction():
-        db.execute("SET TRANSACTION READ ONLY")
-        db.execute(sql.SQL("SET LOCAL ROLE {}").format(role))
-        db.execute("SELECT set_config('statement_timeout', %s, true)", (str(int(timeout_ms)),))
-        db.execute("SELECT set_config('work_mem', %s, true)", (work_mem,))
+    async with db.transaction():
+        await db.execute("SET TRANSACTION READ ONLY")
+        await db.execute(sql.SQL("SET LOCAL ROLE {}").format(role))
+        await db.execute(
+            "SELECT set_config('statement_timeout', %s, true)", (str(int(timeout_ms)),)
+        )
+        await db.execute("SELECT set_config('work_mem', %s, true)", (work_mem,))
         yield db
 
 

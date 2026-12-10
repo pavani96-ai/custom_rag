@@ -813,9 +813,9 @@ def mean_by_kind(rows: list[dict[str, Any]], field: str) -> dict[str, float | No
 def chat_sample(items: list[dict[str, Any]], size: int) -> set[str]:
     """Return the ids of about size items spread evenly through the list, for chat runs.
 
-    Follow-ups are left out (they skip chat). A size of 0 or less means every item.
+    A size of 0 or less means every item, follow-ups included (chat plays their history first).
     """
-    eligible = [item["id"] for item in items if item["kind"] != "follow_up"]
+    eligible = [item["id"] for item in items]
     if size <= 0 or size >= len(eligible):
         return set(eligible)
     step = len(eligible) / size

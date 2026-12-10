@@ -8,7 +8,7 @@ trace field and a severity field.
 import logging
 import sys
 from collections.abc import MutableMapping
-from typing import Any
+from typing import Any, TextIO
 
 import structlog
 from opentelemetry import trace
@@ -43,9 +43,14 @@ def make_gcp_fields(project: str) -> Processor:
     return add_gcp_fields
 
 
-def configure_logging(level: str, gcp_project: str = "") -> None:
-    """Send every log line to stdout as one JSON object."""
-    logging.basicConfig(format="%(message)s", stream=sys.stdout, level=level.upper(), force=True)
+def configure_logging(level: str, gcp_project: str = "", stream: TextIO | None = None) -> None:
+    """Send every log line to stream (stdout unless a CLI keeps stdout for its output) as JSON.
+
+    stdout is looked up here, not in the signature, so a test that swaps sys.stdout sees the logs.
+    """
+    logging.basicConfig(
+        format="%(message)s", stream=stream or sys.stdout, level=level.upper(), force=True
+    )
     structlog.configure(
         processors=[
             structlog.contextvars.merge_contextvars, structlog.stdlib.add_log_level,
@@ -57,11 +62,6 @@ def configure_logging(level: str, gcp_project: str = "") -> None:
         wrapper_class=structlog.stdlib.BoundLogger,
         cache_logger_on_first_use=True,
     )
-
-
-def get_logger(name: str) -> Any:
-    """Return a structured logger for the named module."""
-    return structlog.stdlib.get_logger(name)
 
 
 def start_log_context(**fields: Any) -> None:

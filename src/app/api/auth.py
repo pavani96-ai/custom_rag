@@ -16,7 +16,7 @@ from app.api.google_identity import verify_google_token
 from app.config.settings import Settings, get_settings
 from app.db.collections import collection_membership, workspace_role
 from app.db.connection import get_db
-from app.db.database import Db
+from app.db.database import AsyncDb
 from app.db.users import upsert_user
 from app.rag.prompts.patterns import BEARER_PREFIX, WRITE_ROLES
 
@@ -29,9 +29,9 @@ def bearer_token(authorization: str | None) -> str | None:
     return token or None
 
 
-def current_user_id(
+async def current_user_id(
     authorization: str | None = Header(default=None), settings: Settings = Depends(get_settings),
-    db: Db = Depends(get_db),
+    db: AsyncDb = Depends(get_db),
 ) -> UUID:
     """Return the signed-in user's ID from a verified Google token, or the dev user locally."""
     token = bearer_token(authorization)
@@ -39,19 +39,19 @@ def current_user_id(
         if settings.allow_dev_user and not settings.is_cloud:
             return settings.dev_user_id
         raise HTTPException(status_code=401, detail="Sign in to continue.")
-    claims = verify_google_token(token, settings.google_oauth_client_id)
-    return upsert_user(db, claims["email"], claims["name"])
+    claims = await verify_google_token(token, settings)
+    return await upsert_user(db, claims["email"], claims["name"])
 
 
-def authorize_collection(
-    db: Db, collection_id: UUID, user_id: UUID, write: bool = False
+async def authorize_collection(
+    db: AsyncDb, collection_id: UUID, user_id: UUID, write: bool = False
 ) -> str:
     """Return the collection's workspace ID when the user may access it.
 
     Raise 404 when the collection is missing or the user is not in its workspace. Raise 403
     when the action needs a write role and the user is a reader.
     """
-    membership = collection_membership(db, collection_id, user_id)
+    membership = await collection_membership(db, collection_id, user_id)
     if membership is None:
         raise HTTPException(status_code=404, detail="Unknown collection.")
     workspace_id, role = membership
@@ -60,15 +60,15 @@ def authorize_collection(
     return workspace_id
 
 
-def authorize_workspace_read(db: Db, workspace_id: UUID, user_id: UUID) -> None:
+async def authorize_workspace_read(db: AsyncDb, workspace_id: UUID, user_id: UUID) -> None:
     """Raise 404 when the user is not a member of the workspace. Any role may read."""
-    if workspace_role(db, workspace_id, user_id) is None:
+    if await workspace_role(db, workspace_id, user_id) is None:
         raise HTTPException(status_code=404, detail="Unknown workspace.")
 
 
-def authorize_workspace_write(db: Db, workspace_id: UUID, user_id: UUID) -> None:
+async def authorize_workspace_write(db: AsyncDb, workspace_id: UUID, user_id: UUID) -> None:
     """Raise 404 when the user is not in the workspace, and 403 when they cannot write to it."""
-    role = workspace_role(db, workspace_id, user_id)
+    role = await workspace_role(db, workspace_id, user_id)
     if role is None:
         raise HTTPException(status_code=404, detail="Unknown workspace.")
     if role not in WRITE_ROLES:

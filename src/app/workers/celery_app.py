@@ -2,6 +2,7 @@
 
 from typing import Any
 
+import structlog
 from billiard.process import current_process
 from celery import Celery
 from celery.signals import (
@@ -13,7 +14,7 @@ from celery.signals import (
 )
 
 from app.config.settings import get_settings
-from app.observability import configure_logging, get_logger, start_log_context
+from app.observability import configure_logging, start_log_context
 from app.observability.metrics import install_usage_logging, setup_metrics
 from app.observability.tracing import (
     configure_langfuse,
@@ -22,7 +23,7 @@ from app.observability.tracing import (
     shutdown_langfuse,
 )
 
-logger = get_logger(__name__)
+logger = structlog.get_logger(__name__)
 
 
 def create_celery() -> Celery:
