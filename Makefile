@@ -114,14 +114,14 @@ ask:
 # Agent eval (milestone 3): the fixed question set in evals/agent/questions.json, one mode at a
 # time (direct, loop, or discovery; discovery adds papers, so run it last). Writes
 # evals/agent/report-$(AGENT_RUN)-$(MODE).json; grade it by hand, then summarize with
-# `python -m agents.eval_report`. Real models: run it in a subagent, not in the main session.
+# `python -m agents.evaluation.eval_report`. Real models: run it in a subagent, not in the main session.
 # Example: make agent-eval MODE=loop AGENT_RUN=20261210 COLLECTION_ID=<uuid>
 AGENT_RUN ?= $(shell date -u +%Y%m%d)
 agent-eval:
 	@test -n "$$COLLECTION_ID" -a -n "$(MODE)" || { echo 'Usage: make agent-eval MODE=direct|loop|discovery COLLECTION_ID=<uuid> [AGENT_RUN=name] [AGENT_ARGS="--ids L01,C02"]' >&2; exit 2; }
 	@$(COMPOSE) build --quiet agents >&2
 	$(COMPOSE) run --rm --no-deps -T -v $(CURDIR)/evals/agent:/evals/agent:ro --entrypoint python agents \
-		-m agents.eval_cli /evals/agent/questions.json --mode $(MODE) --collection-id "$$COLLECTION_ID" $(AGENT_ARGS) \
+		-m agents.evaluation.eval_cli /evals/agent/questions.json --mode $(MODE) --collection-id "$$COLLECTION_ID" $(AGENT_ARGS) \
 		> evals/agent/report-$(AGENT_RUN)-$(MODE).json
 
 # Start the QueryMesh gateway (http://127.0.0.1:8100) for the web app's Research mode.
@@ -133,7 +133,7 @@ research-up:
 ingest:
 	@test -n "$$COLLECTION_ID" || { echo 'Usage: make ingest COLLECTION_ID=<uuid> [INGEST_ARGS="..."]' >&2; exit 2; }
 	@$(COMPOSE) build --quiet agents >&2
-	@$(COMPOSE) run --rm --no-deps -T --entrypoint python agents -m agents.ingest_cli --collection-id "$$COLLECTION_ID" $(INGEST_ARGS)
+	@$(COMPOSE) run --rm --no-deps -T --entrypoint python agents -m agents.interfaces.ingest_cli --collection-id "$$COLLECTION_ID" $(INGEST_ARGS)
 
 # Eval v4 (novel + finance + scans). Model calls go to Vertex AI only.
 V4_SIZE ?= 90

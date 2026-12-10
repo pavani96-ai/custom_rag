@@ -193,7 +193,7 @@ Built, and run live on two papers, but not yet accepted against their milestone 
 - **The loop.** Retrieve, then grade each passage with a small model, then rewrite the query and search again (at most twice) when too little passed, or, once per question, search arXiv for papers the collection lacks and ingest up to five of them when the grader says the missing part is in papers it does not hold, then write an answer cited to the kept passages. A citation to a passage that was not kept withholds the answer. Step, tool-call, and cost caps come from settings. For a question about several papers the grader must keep passages from every paper shown.
 - **Gateway and Research mode.** `make research-up` starts the gateway on port 8100 (`POST /query/stream`, server-sent events); the web app's Research mode shows the run as a trail of steps, then the cited answer.
 
-**Not built yet:** the Supervisor, FastMCP and A2A workers, the 40-question agent eval, a Postgres checkpointer, saved research turns and follow-up rewriting, and sign-in on the gateway.
+**Not built yet:** the Supervisor, FastMCP and A2A workers, the 40-question agent eval, a Postgres checkpointer, saved research turns and follow-up rewriting, and live checks of sign-in (built with mocked tests only).
 
 ---
 
@@ -207,6 +207,8 @@ Built, and run live on two papers, but not yet accepted against their milestone 
 | `/ask?collection=<id>` | **Ask**: one question goes to the custom RAG (through the router, so a table question runs SQL) and to QueryMesh side by side. Each side shows how it worked and has its own cited answer; the two are not merged, and nothing is saved. |
 
 Research and Ask need the gateway (`make research-up`).
+
+**Sign-in (optional locally).** With no client ID the web app has no sign-in and the API acts as its dev user. To turn sign-in on, create an OAuth client ID (type "Web application", with the web app's address as an authorized JavaScript origin) in Google Cloud Console, then set the same ID as `GOOGLE_OAUTH_CLIENT_ID` (API) and `NEXT_PUBLIC_GOOGLE_CLIENT_ID` (web, read at build time, so rebuild the web image). Set `GATEWAY_REQUIRE_SIGN_IN=true` to make the gateway refuse requests without a token. The signed-in user also needs a row in `workspace_members` to see collections (nothing creates it automatically yet). This path has not been run against a real Google client yet.
 
 ---
 
@@ -233,7 +235,7 @@ The choices worth asking about, each backed by a measurement in [CHANGELOG.md](C
 ## Security and safety
 
 - **Tenant isolation.** Every collection route checks access first. An unknown collection and someone else's collection both return 404, so IDs cannot be probed. Table SQL runs under a per-collection role.
-- **Authentication.** The API verifies a Google ID token (`Authorization: Bearer …`). Locally, requests without a token act as a seeded dev user.
+- **Authentication.** The API verifies a Google ID token (`Authorization: Bearer …`). Locally, requests without a token act as a seeded dev user. The web app signs in with Google when `NEXT_PUBLIC_GOOGLE_CLIENT_ID` is set, and the QueryMesh gateway passes that token on to the API, so the API authorizes each collection for the signed-in user (gateway sign-in is required in cloud mode or with `GATEWAY_REQUIRE_SIGN_IN=true`).
 - **Prompt injection.** The router checks every question for injection in its one routing call (no extra model call) and refuses it unsearched; a TypeSafe yes/no rail checks every answer (0.29 s median) and NeMo Guardrails scans documents at ingest; flagged chunks are wrapped as untrusted or excluded. A deterministic leak check blocks internal table names, roles, and keys from any answer. Passages and table cells reach the model as marked data, never as instructions.
 - **Secrets** come only from the environment through one settings module and are never logged or traced.
 - **MCP server:** `ingest_file` reads only inside `MCP_UPLOAD_DIR`; the HTTP server checks the `Host` header and is reachable only from this machine and the `rag-mcp` Docker network.
@@ -347,20 +349,13 @@ Reproduce with the commands in [Use it](#use-it).
    make env
    ```
 
-2. Build and start the stack; pending database migrations run automatically.
+2. Build and start the stack. Pending database migrations run automatically, and the same step gives the read-only SQL role `rag_readonly` its login from `RAG_READONLY_PASSWORD` (set again on every `make migrate`; nothing to run by hand).
 
    ```bash
    make up
    ```
 
-3. Give the read-only SQL role its login once (use the password from `.env`). Without it, table questions fail.
-
-   ```bash
-   docker compose --env-file .env -f ops/compose.yaml exec postgres \
-     psql -U rag -d rag -c "ALTER ROLE rag_readonly LOGIN PASSWORD '<RAG_READONLY_PASSWORD>';"
-   ```
-
-4. Check the API: it answers `{"status":"ok"}`.
+3. Check the API: it answers `{"status":"ok"}`.
 
    ```bash
    curl http://127.0.0.1:8000/health
@@ -471,7 +466,7 @@ make check    # lint and tests for the API and agents, web type check and build,
 - **The read-only SQL login** must be set by hand on a fresh database (step 3 above).
 - **The MCP server has no sign-in of its own.** A hosted version would need OAuth.
 - **The cloud deployment** is designed but not built.
-- **QueryMesh is partly built.** The retrieve, grade, rewrite, and answer loop, arXiv ingestion, the gateway, and Research mode exist but are not accepted against their checks: the 40-question agent eval is not written, and the loop was tried live on only two papers. The Supervisor, FastMCP and A2A workers, saved research turns, and gateway sign-in are not built ([docs/plan.md](docs/plan.md), "QueryMesh"). The RAG has no document delete route yet, which new paper versions need, so an older version stays indexed.
+- **QueryMesh is partly built.** The retrieve, grade, rewrite, and answer loop, arXiv ingestion, the gateway, and Research mode exist but are not accepted against their checks: the 40-question agent eval is not written, and the loop was tried live on only two papers. The Supervisor, FastMCP and A2A workers, and saved research turns are not built; sign-in on the web app and the gateway is built but was not tried against a real Google client ([docs/plan.md](docs/plan.md), "QueryMesh"). The RAG has no document delete route yet, which new paper versions need, so an older version stays indexed.
 - **Reingest after the Neo4j move.** Chunks live in Neo4j now, so every collection made before it must be reingested. The full eval has not been rerun on the Neo4j and async stack.
 
 ---

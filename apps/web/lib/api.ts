@@ -3,6 +3,7 @@
  * throws an Error whose message is safe to show to the user.
  */
 
+import { authedFetch } from "./auth";
 import type { IngestResult, JobStatus, UploadResult } from "./upload-state";
 
 /** A passage as returned by the API. Text is a snapshot taken when the answer was saved. */
@@ -83,7 +84,7 @@ export async function errorMessage(response: Response): Promise<string> {
 
 /** Send a request and parse the JSON response, or throw with a readable message. */
 async function requestJson<T>(url: string, init: RequestInit): Promise<T> {
-  const response = await fetch(url, init);
+  const response = await authedFetch(url, init);
   if (!response.ok) {
     throw new Error(await errorMessage(response));
   }
@@ -228,6 +229,31 @@ export function originalUrl(
   return `${base}/collections/${collectionId}/documents/${documentId}/original#page=${page}`;
 }
 
+/**
+ * Open the cited page of a stored original in a new tab. A plain link cannot carry the bearer
+ * token, so the file is fetched with it and shown from a blob URL. Throws with a readable message.
+ */
+export async function openOriginal(
+  base: string,
+  collectionId: string,
+  documentId: string,
+  page: number,
+): Promise<void> {
+  const tab = window.open("", "_blank");
+  if (tab) {
+    tab.opener = null;
+  }
+  const response = await authedFetch(originalUrl(base, collectionId, documentId, page));
+  if (!response.ok) {
+    tab?.close();
+    throw new Error(await errorMessage(response));
+  }
+  const blobUrl = URL.createObjectURL(await response.blob());
+  if (tab) {
+    tab.location.href = `${blobUrl}#page=${page}`;
+  }
+}
+
 /** Read the status of one ingest job. The upload page polls this until the file finishes. */
 export async function getJob(
   base: string,
@@ -269,7 +295,7 @@ export async function deleteConversation(
   collectionId: string,
   conversationId: string,
 ): Promise<void> {
-  const response = await fetch(
+  const response = await authedFetch(
     `${base}/collections/${collectionId}/conversations/${conversationId}`,
     { method: "DELETE" },
   );

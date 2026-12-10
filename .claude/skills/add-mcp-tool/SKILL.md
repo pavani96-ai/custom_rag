@@ -9,7 +9,14 @@ description: Use when adding or changing a tool that agents call (search, ask, a
 
 Agent tools go through the MCP server in `src/app/mcp/` (`server.py` over the typed API client `client.py`), served over streamable HTTP by the `mcp` Compose service. No tool logic inside agent nodes. Check current FastMCP docs with Context7 before writing the code.
 
-## Steps
+## Two servers
+
+- Tools for people's MCP clients (list, search, ask, ingest a file) go in `src/app/mcp/server.py`.
+- Tools the QueryMesh supervisor calls are worker **skills**: declared once in
+  `src/agents/workers/contracts/` and served as MCP tools by `agents/workers/transport/server/` (see the
+  `fastmcp` skill). Do not put a tool in an agent node, and do not start a third server.
+
+## Steps (for `src/app/mcp`)
 
 1. Add the tool to `src/app/mcp/server.py`. Start a new server only for a new domain, and say why first.
 2. Define input and output as Pydantic models in `src/app/schema/models.py`. Validate input at the boundary; keep the output small.

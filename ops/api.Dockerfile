@@ -25,7 +25,7 @@ CMD ["uvicorn", "app.api.main:app", "--host", "0.0.0.0", "--port", "8000"]
 FROM runtime AS test
 USER root
 ARG PIP_INDEX_URL=https://pypi.org/simple
-COPY requirements-dev.txt requirements-mcp.txt pyproject.toml ./
+COPY requirements-dev.txt requirements-mcp.txt requirements-agents.txt pyproject.toml ./
 RUN --mount=type=cache,target=/root/.cache/pip \
     pip install -r requirements-dev.txt
 # QueryMesh agents (src/agents): call the API over HTTP only, tested here with the API code.
@@ -37,9 +37,14 @@ RUN ruff check app agents tests && pytest -q -p no:cacheprovider
 # only; they share the API's settings and logging code, so they build on the runtime image.
 FROM runtime AS agents
 USER root
+ARG PIP_INDEX_URL=https://pypi.org/simple
+# The workers' MCP and A2A libraries (kept out of the runtime image, which the API shares).
+COPY requirements-agents.txt ./
+RUN --mount=type=cache,target=/root/.cache/pip \
+    pip install -r requirements-agents.txt
 COPY agents ./agents
 USER app
-ENTRYPOINT ["python", "-m", "agents.cli"]
+ENTRYPOINT ["python", "-m", "agents.interfaces.cli"]
 
 # MCP server: the RAG tools over streamable HTTP for other agents (QueryMesh). It only calls the
 # API, so the image holds the MCP SDK and its HTTP client, no model or database stack.

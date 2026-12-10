@@ -6,12 +6,15 @@
 
 import type { CitedPassage } from "./api";
 import { errorMessage } from "./api";
+import { authedFetch, handleUnauthorized } from "./auth";
 import { type StreamEvent, parseFrames } from "./chat-stream";
 
 export const DEFAULT_GATEWAY_URL = "http://127.0.0.1:8100";
 
 export type ResearchStep =
   | "start"
+  | "classify"
+  | "lookup"
   | "retrieve"
   | "grade"
   | "rewrite"
@@ -64,6 +67,8 @@ export interface TimelineLine {
 // What a step is called while it runs; its finished text comes from the gateway.
 export const WORKING_LABELS: Record<ResearchStep, string> = {
   start: "Starting the research run",
+  classify: "Checking the type of question",
+  lookup: "Asking the collection",
   retrieve: "Searching the papers",
   grade: "Checking the passages",
   rewrite: "Writing a new search",
@@ -147,6 +152,12 @@ export function limitNote(limitedBy: string | null): string | null {
   if (limitedBy === null) {
     return null;
   }
+  if (limitedBy === "blocked" || limitedBy === "not_research") {
+    return null; // the answer text already says why the question was not run
+  }
+  if (limitedBy === "papers") {
+    return "New papers were queued for ingestion. Ask again once they are indexed.";
+  }
   if (limitedBy === "rewrites") {
     return "This run stopped at its rewrite limit; the answer uses the passages found so far.";
   }
@@ -161,6 +172,8 @@ export function dispatchResearchEvent(event: StreamEvent, handlers: ResearchHand
   } else if (event.event === "done") {
     handlers.onDone(data as unknown as ResearchDone);
   } else if (event.event === "error") {
+    // The gateway sends the RAG's refusal of the token as status 401 (or 403) in the event.
+    handleUnauthorized(Number(data.status ?? 0));
     throw new Error(String(data.detail ?? "The research run could not be completed."));
   }
 }
@@ -173,7 +186,7 @@ export async function streamResearch(
 ): Promise<void> {
   let response: Response;
   try {
-    response = await fetch(`${base}/query/stream`, {
+    response = await authedFetch(`${base}/query/stream`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify(body),

@@ -88,6 +88,9 @@ test("a cap shows a note; a finished run shows none", () => {
   assert.equal(limitNote(null), null);
   assert.match(limitNote("rewrites") ?? "", /rewrite limit/);
   assert.match(limitNote("steps") ?? "", /steps limit/);
+  assert.equal(limitNote("blocked"), null);
+  assert.equal(limitNote("not_research"), null);
+  assert.match(limitNote("papers") ?? "", /queued for ingestion/);
 });
 
 test("status and done go to their handlers; an error event throws its message", () => {

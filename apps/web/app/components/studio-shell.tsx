@@ -14,6 +14,7 @@ import {
   targetCollection,
   workspaceHref,
 } from "../../lib/studio";
+import { AccountBar } from "./auth-gate";
 import { useCollections } from "./use-collections";
 
 interface StudioShellProps {
@@ -66,6 +67,7 @@ function StudioNav({ collectionId, current, reloadKey = 0 }: Omit<StudioShellPro
           + New collection
         </a>
       </nav>
+      <AccountBar />
     </aside>
   );
 }

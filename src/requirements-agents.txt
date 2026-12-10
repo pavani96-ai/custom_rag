@@ -1,0 +1,7 @@
+# QueryMesh workers (src/agents/workers), installed in the agents image and the test image only,
+# so the API and worker images are unchanged. Both pins were checked against the API's pins:
+# mcp is the official SDK's FastMCP (as app/mcp); a2a-sdk 0.3.x speaks A2A protocol 0.3 (agent
+# card at /.well-known/agent-card.json). a2a-sdk 1.x needs starlette 1.x, which fastapi 0.115.6
+# (starlette < 0.42) cannot run on, so do not upgrade it without upgrading fastapi too.
+mcp==1.27.2
+a2a-sdk[http-server]==0.3.26

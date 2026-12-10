@@ -8,7 +8,9 @@ ID (RAG_ID_TOKEN_AUDIENCE, the audience the RAG verifies).
 """
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager, suppress
+from contextvars import ContextVar
 from typing import Protocol
 
 import google.auth
@@ -16,6 +18,11 @@ from google.auth import impersonated_credentials
 from google.auth.transport.requests import Request
 
 CLOUD_PLATFORM_SCOPE = "https://www.googleapis.com/auth/cloud-platform"
+BEARER_PREFIX = "Bearer "
+
+# The signed-in user's ID token for the request being served (set by the gateway). It lives in
+# a context variable, not in the graph state, so it never reaches a trace or a checkpoint.
+_user_token: ContextVar[str | None] = ContextVar("rag_user_token", default=None)
 
 
 class TokenProvider(Protocol):
@@ -47,6 +54,47 @@ class NoToken:
     async def token(self) -> str | None:
         """Return None: no Authorization header."""
         return None
+
+
+def bearer_token(authorization: str | None) -> str | None:
+    """Return the token of an 'Authorization: Bearer <token>' header, or None when absent."""
+    if not authorization or not authorization.startswith(BEARER_PREFIX):
+        return None
+    return authorization[len(BEARER_PREFIX) :].strip() or None
+
+
+@contextmanager
+def user_token_scope(token: str | None) -> Iterator[None]:
+    """Send this token to the RAG for the calls made inside the block (None: no override)."""
+    marker = _user_token.set(token)
+    try:
+        yield
+    finally:
+        # A generator closed from another task cannot reset; its own context ends with it.
+        with suppress(ValueError):
+            _user_token.reset(marker)
+
+
+def current_user_token() -> str | None:
+    """Return the signed-in user's token for the request being served, or None."""
+    return _user_token.get()
+
+
+class UserTokenFirst:
+    """Send the signed-in user's token when the request has one, else the service token.
+
+    The RAG then verifies the user's own token and authorizes the collection for that user. The
+    CLI, `make ingest`, and the daily job set no user token and keep the service identity.
+    """
+
+    def __init__(self, service: TokenProvider) -> None:
+        """Keep the provider used when no user token is set."""
+        self._service = service
+
+    async def token(self) -> str | None:
+        """Return the user's token for this request, else the service provider's token."""
+        user = _user_token.get()
+        return user if user else await self._service.token()
 
 
 class GoogleIdTokenProvider:

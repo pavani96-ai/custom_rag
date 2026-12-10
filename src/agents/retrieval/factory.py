@@ -9,6 +9,7 @@ from agents.retrieval.auth import (
     GoogleIdTokenProvider,
     NoToken,
     TokenProvider,
+    UserTokenFirst,
     impersonated_id_token_credentials,
 )
 from agents.retrieval.client import RagClient
@@ -20,6 +21,9 @@ def build_rag_client(
 ) -> RagClient:
     """Return a RAG client with timeouts, retries, and the auth that fits the app mode.
 
+    A request that carries a user token (the gateway) sends that token; any other call sends the
+    service identity of the app mode.
+
     transport replaces the network layer; tests pass a mock.
     """
     timeout = httpx.Timeout(
@@ -28,7 +32,7 @@ def build_rag_client(
     http = httpx.AsyncClient(
         base_url=str(settings.rag_base_url), timeout=timeout, transport=transport
     )
-    return RagClient(http, retry_policy(settings), token_provider(settings))
+    return RagClient(http, retry_policy(settings), UserTokenFirst(token_provider(settings)))
 
 
 def retry_policy(settings: Settings) -> RetryPolicy:

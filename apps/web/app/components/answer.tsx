@@ -5,7 +5,10 @@
  * numbered citations become buttons, and a button opens the cited passage beside the answer.
  */
 
-import { type CitedPassage, originalUrl } from "../../lib/api";
+import { type MouseEvent, useState } from "react";
+
+import { type CitedPassage, openOriginal, originalUrl } from "../../lib/api";
+import { googleClientId, signInEnabled } from "../../lib/auth";
 import { answerLines, splitCitations, splitEmphasis } from "../../lib/citations";
 
 interface AnswerMessage {
@@ -91,6 +94,47 @@ export function AnswerText({
   );
 }
 
+/**
+ * The link to the cited page of the stored original. When sign-in is on, a plain link cannot send
+ * the bearer token, so a click fetches the file with it and opens that in a new tab.
+ */
+function OriginalLink({
+  base,
+  collectionId,
+  citation,
+}: {
+  base: string;
+  collectionId: string;
+  citation: CitedPassage;
+}) {
+  const [error, setError] = useState("");
+  const { passage } = citation;
+  const open = (event: MouseEvent) => {
+    if (!signInEnabled(googleClientId())) {
+      return;
+    }
+    event.preventDefault();
+    setError("");
+    openOriginal(base, collectionId, passage.document_id, passage.page).catch((failure) =>
+      setError(failure instanceof Error ? failure.message : "The original could not be opened."),
+    );
+  };
+  return (
+    <>
+      <a
+        className="button-secondary"
+        href={originalUrl(base, collectionId, passage.document_id, passage.page)}
+        target="_blank"
+        rel="noopener noreferrer"
+        onClick={open}
+      >
+        Open page {passage.page} of the original
+      </a>
+      {error ? <p role="alert">{error}</p> : null}
+    </>
+  );
+}
+
 /** Show the cited passage and a link that opens its page in the stored original. */
 export function SourcePanel({
   citation,
@@ -117,14 +161,7 @@ export function SourcePanel({
       <blockquote>
         <mark>{passage.text}</mark>
       </blockquote>
-      <a
-        className="button-secondary"
-        href={originalUrl(base, collectionId, passage.document_id, passage.page)}
-        target="_blank"
-        rel="noopener noreferrer"
-      >
-        Open page {passage.page} of the original
-      </a>
+      <OriginalLink base={base} collectionId={collectionId} citation={citation} />
     </aside>
   );
 }

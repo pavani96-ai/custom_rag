@@ -1,0 +1,526 @@
+[
+  {
+    "id": "BA01",
+    "kind": "broad_arxiv",
+    "question": "How do the papers split source text into retrieval units before indexing, and what unit sizes or boundaries do they use?",
+    "claims": [
+      {
+        "claim": "SEAL-RAG indexes each Wikipedia page as a single retrieval unit by concatenating the page title with all of its sentences, rather than using fixed-length sliding windows.",
+        "file": "arxiv_2512.10787v2.pdf"
+      },
+      {
+        "claim": "RAPTOR splits the corpus into contiguous chunks of 100 tokens and moves a sentence that would exceed the limit to the next chunk instead of cutting it mid-sentence.",
+        "file": "arxiv_2401.18059v1.pdf"
+      },
+      {
+        "claim": "Self-BioRAG segments its biomedical documents into chunks of 128 words with 32-word overlaps.",
+        "file": "arxiv_2401.15269v3.pdf"
+      },
+      {
+        "claim": "The Higress RAG splitter parses the Markdown syntax tree and splits at level 2 and level 3 headers, treating each code block as an atomic unit.",
+        "file": "arxiv_2602.23374v1.pdf"
+      }
+    ],
+    "min_covered": 3
+  },
+  {
+    "id": "BA02",
+    "kind": "broad_arxiv",
+    "question": "Which retrievers or embedding models do the papers use to find passages, and how do they differ between general and specialised domains?",
+    "claims": [
+      {
+        "claim": "SEAL-RAG retrieves with OpenAI text-embedding-3-small embeddings stored in a Pinecone vector store.",
+        "file": "arxiv_2512.10787v2.pdf"
+      },
+      {
+        "claim": "RAPTOR embeds its text chunks with SBERT (multi-qa-mpnet-base-cos-v1).",
+        "file": "arxiv_2401.18059v1.pdf"
+      },
+      {
+        "claim": "Self-BioRAG retrieves with the off-the-shelf MedCPT retriever over PubMed, PMC, clinical guidelines and medical textbooks.",
+        "file": "arxiv_2401.15269v3.pdf"
+      },
+      {
+        "claim": "FLARE uses BM25 over a Wikipedia dump for Wikipedia-based tasks and the Bing search engine for tasks that rely on the open web.",
+        "file": "arxiv_2305.06983v2.pdf"
+      },
+      {
+        "claim": "The LongEval-RAG submission ranks chunks with a hybrid of BM25 and BGE (bge-base-en-v1.5) dense embeddings.",
+        "file": "arxiv_2607.14400v1.pdf"
+      }
+    ],
+    "min_covered": 4
+  },
+  {
+    "id": "BA03",
+    "kind": "broad_arxiv",
+    "question": "How do the corrective-RAG systems in these papers judge whether retrieved documents are relevant, and what model does each use for that judgement?",
+    "claims": [
+      {
+        "claim": "The original CRAG initialises its retrieval evaluator from T5-large and fine-tunes it, using the scores to trigger Correct, Incorrect or Ambiguous actions.",
+        "file": "arxiv_2401.15884v3.pdf"
+      },
+      {
+        "claim": "The CRAG reproduction reuses the released fine-tuned T5-large checkpoint with the original PopQA thresholds of 0.59 and -0.99.",
+        "file": "arxiv_2603.16169v1.pdf"
+      },
+      {
+        "claim": "The Higress RAG system uses an LLM evaluator to score document relevance for its CRAG decision logic.",
+        "file": "arxiv_2602.23374v1.pdf"
+      },
+      {
+        "claim": "The LongEval-RAG submission scores chunks before generation with a lightweight cross-encoder (ms-marco-MiniLM-L-6-v2) and drops chunks below an entailment threshold.",
+        "file": "arxiv_2607.14400v1.pdf"
+      },
+      {
+        "claim": "In SEAL-RAG's re-implemented CRAG baseline, a binary relevance grader labels retrieved documents and an Irrelevant verdict triggers a web-search correction.",
+        "file": "arxiv_2512.10787v2.pdf"
+      }
+    ],
+    "min_covered": 4
+  },
+  {
+    "id": "BA04",
+    "kind": "broad_arxiv",
+    "question": "When the retrieved context is judged poor, which external search source does each paper fall back on, and how is it limited or replaced?",
+    "claims": [
+      {
+        "claim": "The original CRAG uses the Google Search API, taking the top 5 results and preferring Wikipedia pages.",
+        "file": "arxiv_2401.15884v3.pdf"
+      },
+      {
+        "claim": "The CRAG reproduction replaces the paid Google Search API with the free Wikipedia API, which finds a page for 82.3% of Ambiguous PopQA questions.",
+        "file": "arxiv_2603.16169v1.pdf"
+      },
+      {
+        "claim": "The Higress RAG system uses Tavily as its web search provider for external-route queries.",
+        "file": "arxiv_2602.23374v1.pdf"
+      },
+      {
+        "claim": "SEAL-RAG's CRAG baseline uses the Tavily Search API capped at one result so the context stays comparable in size.",
+        "file": "arxiv_2512.10787v2.pdf"
+      },
+      {
+        "claim": "FLARE uses the Bing search engine as its retriever for the WikiAsp task.",
+        "file": "arxiv_2305.06983v2.pdf"
+      }
+    ],
+    "min_covered": 4
+  },
+  {
+    "id": "BA05",
+    "kind": "broad_arxiv",
+    "question": "How do the papers decide when to retrieve, and which of them need extra training to do so?",
+    "claims": [
+      {
+        "claim": "Self-RAG trains a language model to emit reflection tokens (Retrieve, relevance, support and utility) so it decides on demand whether to retrieve.",
+        "file": "arxiv_2310.11511v1.pdf"
+      },
+      {
+        "claim": "FLARE triggers retrieval when the upcoming sentence contains low-probability tokens and needs no additional training.",
+        "file": "arxiv_2305.06983v2.pdf"
+      },
+      {
+        "claim": "Self-BioRAG's adaptive retrieval reaches a 46.5 average accuracy, versus 44.8 for never retrieving and 46.2 for always retrieving the top 10 evidence passages.",
+        "file": "arxiv_2401.15269v3.pdf"
+      },
+      {
+        "claim": "The Higress RAG system uses an adaptive router that dispatches queries by complexity to balance cost and accuracy.",
+        "file": "arxiv_2602.23374v1.pdf"
+      }
+    ],
+    "min_covered": 3
+  },
+  {
+    "id": "BA06",
+    "kind": "broad_arxiv",
+    "question": "How do the papers use a language model to reformulate the query or to build the search signal before retrieval?",
+    "claims": [
+      {
+        "claim": "HyDE has an instruction-following LLM write a hypothetical document that answers the query and then encodes that document with a contrastive encoder to find real documents.",
+        "file": "arxiv_2212.10496v1.pdf"
+      },
+      {
+        "claim": "FLARE finds that retrieving with the complete next sentence is worse than masking its low-probability tokens, because low-confidence tokens can distract the retriever.",
+        "file": "arxiv_2305.06983v2.pdf"
+      },
+      {
+        "claim": "SEAL-RAG turns an explicit gap specification into atomic micro-queries (for example 'Blur band Parklife release year') instead of broad query rewrites.",
+        "file": "arxiv_2512.10787v2.pdf"
+      },
+      {
+        "claim": "The Higress RAG system combines adaptive routing and HyDE in its pre-retrieval stage.",
+        "file": "arxiv_2602.23374v1.pdf"
+      }
+    ],
+    "min_covered": 3
+  },
+  {
+    "id": "BA07",
+    "kind": "broad_arxiv",
+    "question": "Which of the papers build agents on a reason-and-act loop, and what tools or environment does each agent act on?",
+    "claims": [
+      {
+        "claim": "ReAct gives the model a simple Wikipedia web API with three types of actions for interactive information retrieval.",
+        "file": "arxiv_2210.03629v3.pdf"
+      },
+      {
+        "claim": "The ReST-meets-ReAct Search Agent uses an internal Google Q&A API that returns top-3 snippets per query and caps each trajectory at 10 searches.",
+        "file": "arxiv_2312.10003v1.pdf"
+      },
+      {
+        "claim": "The CSyMR music agent has a deterministic toolset of 16 music21-based analysis functions that act as retrieval operators over symbolic scores.",
+        "file": "arxiv_2601.11556v2.pdf"
+      },
+      {
+        "claim": "TAM evaluates a ReAct-style tool-use baseline alongside single-pass RAG, agentic RAG and an agent harness.",
+        "file": "arxiv_2609.13005v1.pdf"
+      },
+      {
+        "claim": "The Vietnamese small-model study prompts ReAct with no external tools, so the 'Action' is an internal reasoning step such as a multiplication.",
+        "file": "arxiv_2604.17794v1.pdf"
+      }
+    ],
+    "min_covered": 4
+  },
+  {
+    "id": "BA08",
+    "kind": "broad_arxiv",
+    "question": "How does ReAct-style prompting compare with chain-of-thought across the papers that test both?",
+    "claims": [
+      {
+        "claim": "On Fever, ReAct (60.9) beats chain-of-thought (56.3) with PaLM-540B.",
+        "file": "arxiv_2210.03629v3.pdf"
+      },
+      {
+        "claim": "On HotpotQA, ReAct (27.4 exact match) slightly lags chain-of-thought (29.4).",
+        "file": "arxiv_2210.03629v3.pdf"
+      },
+      {
+        "claim": "For the fine-tuned Qwen3-1.7B model, ReAct scores 4.11 overall against 4.59 for chain-of-thought, which the authors attribute to a formatting 'cognitive tax' for small models.",
+        "file": "arxiv_2604.17794v1.pdf"
+      },
+      {
+        "claim": "On CSyMR-Bench with GPT-4.1-mini, the ReAct agent equipped with music21 tools reaches 66.67% accuracy against 61.11% for vanilla ReAct.",
+        "file": "arxiv_2601.11556v2.pdf"
+      },
+      {
+        "claim": "On the TAM federal sentencing task, ReAct-style tool use achieves the best exact match of the baselines at 15.5%.",
+        "file": "arxiv_2609.13005v1.pdf"
+      }
+    ],
+    "min_covered": 4
+  },
+  {
+    "id": "BA09",
+    "kind": "broad_arxiv",
+    "question": "Across the papers that evaluate corrective retrieval, does the corrective step actually improve the results?",
+    "claims": [
+      {
+        "claim": "The original CRAG scores 54.9 on PopQA with LLaMA2-hf-7b against 50.5 for standard RAG.",
+        "file": "arxiv_2401.15884v3.pdf"
+      },
+      {
+        "claim": "The CRAG reproduction with Phi-3-mini reaches 54.4% on PopQA, close to the original 54.9%, but from a single run without confidence intervals.",
+        "file": "arxiv_2603.16169v1.pdf"
+      },
+      {
+        "claim": "In SEAL-RAG's 2WikiMultiHopQA test at k=5 with GPT-4o, CRAG scores 64 Judge-EM against 62 for Basic RAG, with only 22% evidence precision.",
+        "file": "arxiv_2512.10787v2.pdf"
+      },
+      {
+        "claim": "In the LongEval-RAG submission, CRAG plus CiteFix did not give a statistically significant improvement in citation faithfulness or answer relevancy (Wilcoxon test over 47 queries).",
+        "file": "arxiv_2607.14400v1.pdf"
+      }
+    ],
+    "min_covered": 3
+  },
+  {
+    "id": "BA10",
+    "kind": "broad_arxiv",
+    "question": "How well do Self-RAG-style reflection methods perform in the papers that report or re-run them, and where do they struggle?",
+    "claims": [
+      {
+        "claim": "Self-RAG outperforms ChatGPT on PubHealth, PopQA, biography generation and ASQA (Rouge and MAUVE).",
+        "file": "arxiv_2310.11511v1.pdf"
+      },
+      {
+        "claim": "In the CRAG paper, Self-RAG run on plain LLaMA2-hf-7b scores only 29.0 on PopQA, below the 50.5 of standard RAG, because the model was not instruction-tuned to emit reflection tokens.",
+        "file": "arxiv_2401.15884v3.pdf"
+      },
+      {
+        "claim": "Self-BioRAG achieves an average absolute improvement of 7.2% over the best open foundation model of 7B parameters or fewer on three biomedical benchmarks.",
+        "file": "arxiv_2401.15269v3.pdf"
+      },
+      {
+        "claim": "SEAL-RAG re-implements Self-RAG through prompting graders on GPT-4o rather than fine-tuned weights, and caps it at three generation attempts.",
+        "file": "arxiv_2512.10787v2.pdf"
+      }
+    ],
+    "min_covered": 3
+  },
+  {
+    "id": "BA11",
+    "kind": "broad_arxiv",
+    "question": "How do the papers' multi-hop question answering results compare, and what do they say about iterating or adding retrieval?",
+    "claims": [
+      {
+        "claim": "FLARE's largest improvement over its baselines is on the multi-hop task 2WikiMultihopQA.",
+        "file": "arxiv_2305.06983v2.pdf"
+      },
+      {
+        "claim": "SEAL-RAG with GPT-4o at k=5 on 2WikiMultiHopQA scores 74.5 Judge-EM, 8.0 points above the buffered Adaptive-k baseline at 66.5.",
+        "file": "arxiv_2512.10787v2.pdf"
+      },
+      {
+        "claim": "In the ReAct paper the best HotpotQA result comes from backing off from ReAct to CoT-SC, with 35.1 exact match.",
+        "file": "arxiv_2210.03629v3.pdf"
+      },
+      {
+        "claim": "The ReST-meets-ReAct agent after two generations of self-improvement, fine-tuned from PaLM 2-L, reaches 74.4% in human evaluation on Bamboogle against 68.8% for the pre-trained model.",
+        "file": "arxiv_2312.10003v1.pdf"
+      }
+    ],
+    "min_covered": 3
+  },
+  {
+    "id": "BA12",
+    "kind": "broad_arxiv",
+    "question": "What gains do the retrieval-focused papers report over their baseline retrievers, and how large are they?",
+    "claims": [
+      {
+        "claim": "HyDE reaches nDCG@10 of 61.3 on TREC DL19 against 44.5 for Contriever and 50.6 for BM25.",
+        "file": "arxiv_2212.10496v1.pdf"
+      },
+      {
+        "claim": "RAPTOR with GPT-3 reaches 53.1 F1 on QASPER, above DPR at 51.3 and BM25 at 46.6.",
+        "file": "arxiv_2401.18059v1.pdf"
+      },
+      {
+        "claim": "The Higress RAG system reports a hit-rate recall of over 90% on both its documentation and blog datasets.",
+        "file": "arxiv_2602.23374v1.pdf"
+      },
+      {
+        "claim": "In the Self-BioRAG ablation, replacing the MedCPT retriever lowers average accuracy from 46.5 to 42.1.",
+        "file": "arxiv_2401.15269v3.pdf"
+      }
+    ],
+    "min_covered": 3
+  },
+  {
+    "id": "BA13",
+    "kind": "broad_arxiv",
+    "question": "What do the papers say about the latency and cost of their pipelines?",
+    "claims": [
+      {
+        "claim": "The Higress semantic cache, with a 0.95 similarity threshold, brings latency for repeated queries under 50 ms, while cache-miss complex queries take 11 to 20 seconds.",
+        "file": "arxiv_2602.23374v1.pdf"
+      },
+      {
+        "claim": "SEAL-RAG bounds cost because the generator is called only once on a fixed context of size k, however many repair loops run.",
+        "file": "arxiv_2512.10787v2.pdf"
+      },
+      {
+        "claim": "A naive FLARE implementation raises overhead and generation cost because the language model must be called several times during generation.",
+        "file": "arxiv_2305.06983v2.pdf"
+      },
+      {
+        "claim": "RAPTOR's tree construction cost and build time scale linearly with document length.",
+        "file": "arxiv_2401.18059v1.pdf"
+      }
+    ],
+    "min_covered": 3
+  },
+  {
+    "id": "BA14",
+    "kind": "broad_arxiv",
+    "question": "Which models serve as LLM judges or automatic evaluators in these papers, and how are they set up?",
+    "claims": [
+      {
+        "claim": "The LongEval-RAG submission judges faithfulness and relevancy with Claude Sonnet 4.6 through the RAGAs framework.",
+        "file": "arxiv_2607.14400v1.pdf"
+      },
+      {
+        "claim": "The Vietnamese small-model study uses Gemini 2.5 Flash-Lite as sole judge, scoring five dimensions on a 5-point scale at temperature 0.0.",
+        "file": "arxiv_2604.17794v1.pdf"
+      },
+      {
+        "claim": "SEAL-RAG uses a blind judge protocol in which the judge sees only the retrieved passages.",
+        "file": "arxiv_2512.10787v2.pdf"
+      },
+      {
+        "claim": "The persuasion and negotiation evaluation framework uses GPT-4o mini, GPT-5 and Gemini as rubric-conditioned judges.",
+        "file": "arxiv_2612.13673v1.pdf"
+      },
+      {
+        "claim": "The ReST-meets-ReAct paper evaluates Bamboogle answers with an LLM auto-eval using PaLM 2-L, because exact match is unreliable for open-ended answers.",
+        "file": "arxiv_2312.10003v1.pdf"
+      }
+    ],
+    "min_covered": 4
+  },
+  {
+    "id": "BA15",
+    "kind": "broad_arxiv",
+    "question": "Which language models act as the generator or backbone in the different papers?",
+    "claims": [
+      {
+        "claim": "SEAL-RAG runs its controller and generator on GPT-4o and GPT-4o-mini for 2WikiMultiHopQA.",
+        "file": "arxiv_2512.10787v2.pdf"
+      },
+      {
+        "claim": "CRAG uses LLaMA2-hf-7b and SelfRAG-LLaMA2-7b as its generators.",
+        "file": "arxiv_2401.15884v3.pdf"
+      },
+      {
+        "claim": "FLARE is validated on the GPT-3.5 model text-davinci-003.",
+        "file": "arxiv_2305.06983v2.pdf"
+      },
+      {
+        "claim": "The main ReAct experiments use PaLM-540B.",
+        "file": "arxiv_2210.03629v3.pdf"
+      },
+      {
+        "claim": "TAM's single-pass RAG baseline asks GPT-5 to answer from the case summary and retrieved manual snippets.",
+        "file": "arxiv_2609.13005v1.pdf"
+      }
+    ],
+    "min_covered": 4
+  },
+  {
+    "id": "BA16",
+    "kind": "broad_arxiv",
+    "question": "What limitations or caveats do the papers admit about their own approaches?",
+    "claims": [
+      {
+        "claim": "SEAL-RAG's fixed capacity of k passages limits it on exhaustive-list questions that need more than k documents.",
+        "file": "arxiv_2512.10787v2.pdf"
+      },
+      {
+        "claim": "The CRAG reproduction reports single-run results without confidence intervals and a SHAP analysis based on only 9 case studies.",
+        "file": "arxiv_2603.16169v1.pdf"
+      },
+      {
+        "claim": "FLARE gave no significant gains on Wizard of Wikipedia and ELI5.",
+        "file": "arxiv_2305.06983v2.pdf"
+      },
+      {
+        "claim": "The ReST-meets-ReAct paper lists manually constructed prompts, small evals, a limited set of models and only a single tool as limitations.",
+        "file": "arxiv_2312.10003v1.pdf"
+      },
+      {
+        "claim": "The Higress RAG paper notes that relying on an LLM for routing, rewriting and CRAG evaluation makes it dependent on the speed and cost of the LLM provider.",
+        "file": "arxiv_2602.23374v1.pdf"
+      }
+    ],
+    "min_covered": 4
+  },
+  {
+    "id": "BA17",
+    "kind": "broad_arxiv",
+    "question": "What failure modes do the papers identify in their analyses?",
+    "claims": [
+      {
+        "claim": "In the ReAct paper's HotpotQA analysis, non-informative search results cause 23% of ReAct's failures, while hallucination causes 56% of chain-of-thought's failures.",
+        "file": "arxiv_2210.03629v3.pdf"
+      },
+      {
+        "claim": "The CRAG reproduction finds through SHAP that the T5 evaluator mainly detects named entity alignment, and it classifies 88.3% of ARC-Challenge questions as Ambiguous.",
+        "file": "arxiv_2603.16169v1.pdf"
+      },
+      {
+        "claim": "TAM finds global inconsistency in 38 of 50 analysed ReAct trajectories, where the model picks a wrong anchor early and continues coherently down the wrong branch.",
+        "file": "arxiv_2609.13005v1.pdf"
+      },
+      {
+        "claim": "SEAL-RAG fails on alias mismatches, for example not linking the redirect page Apple Computer to the canonical Apple Inc.",
+        "file": "arxiv_2512.10787v2.pdf"
+      },
+      {
+        "claim": "In the LongEval-RAG submission, GPT-5.5 and Claude Opus 4.7 answer highly relevantly but score low on faithfulness (about 0.56 and 0.55 global faithfulness).",
+        "file": "arxiv_2607.14400v1.pdf"
+      }
+    ],
+    "min_covered": 4
+  },
+  {
+    "id": "BA18",
+    "kind": "broad_arxiv",
+    "question": "Which of the papers need model training and which are training-free, and how much training data do the trained ones use?",
+    "claims": [
+      {
+        "claim": "Self-RAG trains Llama2 generators on about 150k instruction-output pairs, with reflection-token labels distilled from GPT-4 into a critic model.",
+        "file": "arxiv_2310.11511v1.pdf"
+      },
+      {
+        "claim": "Self-BioRAG filters 120k biomedical instruction sets down to 84k annotated with reflective tokens to train its generator.",
+        "file": "arxiv_2401.15269v3.pdf"
+      },
+      {
+        "claim": "CRAG is plug-and-play and needs no instruction tuning of the generator, unlike Self-RAG.",
+        "file": "arxiv_2401.15884v3.pdf"
+      },
+      {
+        "claim": "FLARE is applicable to any existing language model at inference time without additional training.",
+        "file": "arxiv_2305.06983v2.pdf"
+      },
+      {
+        "claim": "SEAL-RAG is a training-free controller.",
+        "file": "arxiv_2512.10787v2.pdf"
+      }
+    ],
+    "min_covered": 4
+  },
+  {
+    "id": "BA19",
+    "kind": "broad_arxiv",
+    "question": "What do the papers show about how model size affects the outcome?",
+    "claims": [
+      {
+        "claim": "HyDE finds that larger instruction-following language models bring larger improvements to the Contriever retriever.",
+        "file": "arxiv_2212.10496v1.pdf"
+      },
+      {
+        "claim": "In the ReST-meets-ReAct paper, the benefit of self-critique steps is larger for larger models.",
+        "file": "arxiv_2312.10003v1.pdf"
+      },
+      {
+        "claim": "In the ReST-meets-ReAct human evaluation on Bamboogle, the 2nd-generation PaLM 2-XS model scores 67.2% against 74.4% for 2nd-generation PaLM 2-L.",
+        "file": "arxiv_2312.10003v1.pdf"
+      },
+      {
+        "claim": "AmphionLive-1.0-9B dispatches 51 of 57 expected delegation requests, against 16 of 57 for the 0.6B and 1.7B models.",
+        "file": "arxiv_2612.13684v1.pdf"
+      },
+      {
+        "claim": "Self-BioRAG's 13B critic reaches 91.2% utility accuracy against 89.3% for the 7B critic.",
+        "file": "arxiv_2401.15269v3.pdf"
+      }
+    ],
+    "min_covered": 4
+  },
+  {
+    "id": "BA20",
+    "kind": "broad_arxiv",
+    "question": "Which benchmarks recur across the papers, and how do their evaluation slices and settings differ?",
+    "claims": [
+      {
+        "claim": "The CRAG reproduction evaluates on 1,385 long-tail PopQA questions, while Self-RAG uses a 1,399-query long-tail subset.",
+        "file": "arxiv_2603.16169v1.pdf"
+      },
+      {
+        "claim": "SEAL-RAG evaluates on a seeded 1,000-question HotpotQA validation slice in the distractor setting and a 200-example 2WikiMultiHopQA slice.",
+        "file": "arxiv_2512.10787v2.pdf"
+      },
+      {
+        "claim": "FLARE evaluates on 500 examples of 2WikiMultihopQA.",
+        "file": "arxiv_2305.06983v2.pdf"
+      },
+      {
+        "claim": "The ReAct paper uses HotpotQA and Fever in a question-only setup, where the model sees no supporting paragraphs.",
+        "file": "arxiv_2210.03629v3.pdf"
+      }
+    ],
+    "min_covered": 3
+  }
+]

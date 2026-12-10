@@ -1,0 +1,17 @@
+define subflow check question patterns
+  $blocked = execute question_has_pattern(text=$user_message)
+  if $blocked
+    bot refuse injection
+    stop
+
+define bot refuse injection
+  "This question was blocked before any model saw it."
+
+define subflow check chat message
+  $chat = execute message_is_chat(text=$user_message)
+  if $chat
+    bot refuse chat
+    stop
+
+define bot refuse chat
+  "This message is not a research question."

@@ -14,12 +14,17 @@ from app.observability.metrics import call_cost_usd, llm_stage
 
 
 class ModelOutputError(Exception):
-    """The model's reply did not match the schema it was asked for."""
+    """The model's reply did not match its schema, or ended before it was complete."""
 
     def __init__(self, stage: str) -> None:
         """Name the stage whose reply was unusable (never the reply: it holds user text)."""
         super().__init__(f"{stage}: the model reply did not match its schema")
         self.stage = stage
+
+
+# The text of the error LlamaIndex raises when Gemini stops before a reply is complete (for
+# example MAX_TOKENS after the model degenerates into one endless string).
+TERMINATED_EARLY = "terminated early"
 
 
 @dataclass(frozen=True)
@@ -52,7 +57,12 @@ class GeminiJson:
         messages = [ChatMessage(role=MessageRole.USER, content=prompt)]
         config = {"response_mime_type": "application/json", "response_schema": schema}
         with llm_stage(stage):
-            response = await self._llm.achat(messages, generation_config=config)
+            try:
+                response = await self._llm.achat(messages, generation_config=config)
+            except RuntimeError as exc:
+                if TERMINATED_EARLY not in str(exc):
+                    raise
+                raise ModelOutputError(stage) from exc
         text = str(response.message.content or "")
         try:
             value = schema.model_validate_json(text)

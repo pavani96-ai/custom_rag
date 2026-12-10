@@ -1260,6 +1260,59 @@ details.run > summary.run-head::-webkit-details-marker {
   color: var(--side-muted);
 }
 
+/* Signed-in user and sign-out, at the foot of the menu. */
+.studio-account {
+  margin-top: auto;
+  padding-top: 1rem;
+  border-top: 1px solid var(--side-active);
+}
+
+.studio-account .studio-label {
+  margin-top: 0;
+}
+
+.studio-user {
+  margin: 0 0.6rem 0.5rem;
+  font-size: 0.9rem;
+  color: var(--side-ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.studio-signout {
+  margin: 0 0.6rem;
+  padding: 0.3rem 0.7rem;
+  font-size: 0.85rem;
+  color: var(--side-ink);
+  background: transparent;
+  border: 1px solid var(--side-muted);
+  border-radius: var(--radius-small);
+  cursor: pointer;
+}
+
+.studio-signout:hover {
+  background: var(--side-hover);
+}
+
+/* ---------- Sign-in screen ---------- */
+
+.signin {
+  display: grid;
+  min-height: 100vh;
+  place-items: center;
+  padding: 1.5rem;
+}
+
+.signin-card {
+  width: min(26rem, 100%);
+}
+
+.signin-button {
+  margin-top: 1.5rem;
+  min-height: 44px;
+}
+
 @media (max-width: 900px) {
   .studio {
     grid-template-columns: 1fr;

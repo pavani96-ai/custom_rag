@@ -4,6 +4,7 @@
  */
 
 import { type ChatMessage, type CitedPassage, errorMessage } from "./api";
+import { authedFetch } from "./auth";
 
 export interface StreamEvent {
   event: string;
@@ -78,7 +79,7 @@ export async function streamChat(
   body: { query: string; conversation_id?: string },
   handlers: ChatHandlers,
 ): Promise<void> {
-  const response = await fetch(`${base}/collections/${collectionId}/chat/stream`, {
+  const response = await authedFetch(`${base}/collections/${collectionId}/chat/stream`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify(body),

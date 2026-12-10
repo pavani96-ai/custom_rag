@@ -470,11 +470,16 @@ class Settings(BaseSettings):
         0.5, gt=0, validation_alias="RAG_BACKOFF_INITIAL_SECONDS"
     )
     rag_backoff_max_seconds: float = Field(8.0, gt=0, validation_alias="RAG_BACKOFF_MAX_SECONDS")
-    rag_search_top_k: int = Field(8, ge=1, le=40, validation_alias="RAG_SEARCH_TOP_K")
+    # 20 like ANSWER_TOP_K (2026-12-10): at 8 the chunk holding the numbers of a comparison
+    # question was at rank 15 of the same search and never reached the grader.
+    rag_search_top_k: int = Field(20, ge=1, le=40, validation_alias="RAG_SEARCH_TOP_K")
     # Cloud only: the API verifies Google ID tokens against its OAuth client ID, so that ID is
     # the audience. The service account is the one the agents impersonate.
     rag_id_token_audience: str = Field("", validation_alias="RAG_ID_TOKEN_AUDIENCE")
     rag_service_account: str = Field("", validation_alias="RAG_SERVICE_ACCOUNT")
+    # The gateway refuses a request with no bearer token when this is true or in cloud mode.
+    # Off locally so the web app works without sign-in (the API then acts as the dev user).
+    gateway_require_sign_in: bool = Field(False, validation_alias="GATEWAY_REQUIRE_SIGN_IN")
 
     arxiv_api_url: HttpUrl = Field(
         HttpUrl("https://export.arxiv.org/api/query"), validation_alias="ARXIV_API_URL"
@@ -517,6 +522,8 @@ class Settings(BaseSettings):
 
     # Per-question caps, enforced by the agents' shared middleware.
     agent_max_steps: int = Field(14, ge=1, validation_alias="AGENT_MAX_STEPS")
+    # Stop questions that carry an order for the assistant (prompt injection) before any model call.
+    agent_injection_screen: bool = Field(True, validation_alias="AGENT_INJECTION_SCREEN")
     agent_max_tool_calls: int = Field(20, ge=1, validation_alias="AGENT_MAX_TOOL_CALLS")
     agent_max_cost_usd: float = Field(0.50, gt=0, validation_alias="AGENT_MAX_COST_USD")
     # Passages quoted in an agent answer, and characters of each.
@@ -550,6 +557,18 @@ class Settings(BaseSettings):
     agent_discovery_candidates: int = Field(
         15, ge=1, le=100, validation_alias="AGENT_DISCOVERY_CANDIDATES"
     )
+    # Background ingestion (2026-12-10): papers questions may queue per day (0 stops queueing),
+    # seconds between runs of the ingest task, and how long a claimed paper may stay "ingesting"
+    # before the next run takes it again (a crashed run).
+    agent_max_queued_per_day: int = Field(
+        20, ge=0, validation_alias="AGENT_MAX_QUEUED_PER_DAY"
+    )
+    agent_queue_poll_seconds: float = Field(
+        60.0, gt=0, validation_alias="AGENT_QUEUE_POLL_SECONDS"
+    )
+    agent_queue_stale_seconds: float = Field(
+        3600.0, gt=0, validation_alias="AGENT_QUEUE_STALE_SECONDS"
+    )
     # Ingestion agent (milestone 2): seconds between checks of an ingest job, and how long one
     # paper's job may run before the agent reports it as timed out.
     agent_ingest_poll_seconds: float = Field(
@@ -562,6 +581,32 @@ class Settings(BaseSettings):
     agent_db_connect_timeout_seconds: int = Field(
         10, ge=1, validation_alias="AGENT_DB_CONNECT_TIMEOUT_SECONDS"
     )
+    # Supervisor and workers (milestone 4). AGENT_WORKERS: "local" runs the five workers inside
+    # the calling process (the CLI, evals, tests); "remote" calls them as services over MCP, and
+    # they call each other over A2A. AGENT_WORKER_URLS is the one registry of where each worker
+    # listens (JSON; Compose overrides the hosts). The timeouts bound one MCP tool call and one
+    # A2A hop; connecting gets its own short limit. AGENT_LOOKUP_ROUTE turns on the supervisor's
+    # lookup-or-research classification (one small-model call per question; off until agent-eval
+    # shows it helps).
+    agent_workers: Literal["local", "remote"] = Field("local", validation_alias="AGENT_WORKERS")
+    agent_worker_urls: dict[str, str] = Field(
+        default={
+            "retrieval": "http://127.0.0.1:8201", "grader": "http://127.0.0.1:8202",
+            "synthesizer": "http://127.0.0.1:8203", "discovery": "http://127.0.0.1:8204",
+            "ingestion": "http://127.0.0.1:8205",
+        },
+        validation_alias="AGENT_WORKER_URLS",
+    )
+    agent_worker_timeout_seconds: float = Field(
+        180.0, gt=0, validation_alias="AGENT_WORKER_TIMEOUT_SECONDS"
+    )
+    agent_peer_timeout_seconds: float = Field(
+        120.0, gt=0, validation_alias="AGENT_PEER_TIMEOUT_SECONDS"
+    )
+    agent_worker_connect_timeout_seconds: float = Field(
+        5.0, gt=0, validation_alias="AGENT_WORKER_CONNECT_TIMEOUT_SECONDS"
+    )
+    agent_lookup_route: bool = Field(False, validation_alias="AGENT_LOOKUP_ROUTE")
     # Daily arXiv fetch (Celery beat in the agents scheduler): hour and minute in UTC.
     arxiv_daily_hour_utc: int = Field(3, ge=0, le=23, validation_alias="ARXIV_DAILY_HOUR_UTC")
     arxiv_daily_minute_utc: int = Field(0, ge=0, le=59, validation_alias="ARXIV_DAILY_MINUTE_UTC")

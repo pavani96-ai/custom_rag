@@ -17,8 +17,8 @@ first; for adding a node or worker follow `add-agent-node`, which this skill bac
 
 | What | Where |
 |---|---|
-| Graph build and `answer_question` | `src/agents/graph.py` (`StateGraph`, `START`, `END`, `CompiledStateGraph`) |
-| State | `src/agents/state.py` (`MeshState` TypedDict; values are Pydantic models or primitives) |
+| Graph build and `answer_question` | `src/agents/supervisor/graph.py` (`StateGraph`, `START`, `END`, `CompiledStateGraph`) |
+| State | `src/agents/supervisor/state.py` (`MeshState` TypedDict; values are Pydantic models or primitives) |
 | Node wrapper (caps, span, timing, step count) | `src/agents/middleware/node.py` (`guarded_node`) |
 | Caps | `src/agents/middleware/limits.py` (`Limits`, `BudgetExceededError`) |
 | HTTP retries | `src/agents/middleware/retry.py` (`send_with_retries`) |
