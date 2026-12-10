@@ -7,6 +7,7 @@ with a size cap. Logs carry operation, status, and timings only.
 
 import asyncio
 import functools
+import re
 import time
 from datetime import datetime
 
@@ -20,13 +21,32 @@ from agents.middleware.retry import RetryPolicy, Send, Sleep, send_with_retries
 from agents.middleware.throttle import Throttle
 
 PDF_MAGIC = b"%PDF-"
+SEARCH_WORD = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]*")
+MAX_SEARCH_WORDS = 6
+
+RECENT = ("lastUpdatedDate", "descending")
 
 logger = structlog.get_logger(__name__)
 tracer = trace.get_tracer(__name__)
 
 
+def arxiv_search_query(keywords: str, categories: list[str]) -> str | None:
+    """Return the arXiv `search_query` for the keywords inside the categories, or None.
+
+    Only letters, digits, and hyphens survive, so model-written text can add no operators. Up to
+    MAX_SEARCH_WORDS different words must all appear (in title, abstract, or anywhere in the
+    entry); None when no word is left.
+    """
+    words = list(dict.fromkeys(w.lower() for w in SEARCH_WORD.findall(keywords)))
+    if not words or not categories:
+        return None
+    terms = " AND ".join(f"all:{word}" for word in words[:MAX_SEARCH_WORDS])
+    scope = " OR ".join(f"cat:{category}" for category in categories)
+    return f"({terms}) AND ({scope})"
+
+
 class ArxivClient:
-    """Lists recently updated papers in a category and downloads their PDFs."""
+    """Lists recently updated papers, searches papers by keyword, and downloads their PDFs."""
 
     def __init__(
         self, http: httpx.AsyncClient, *, api_url: str, pdf_base_url: str, retry: RetryPolicy,
@@ -50,13 +70,26 @@ class ArxivClient:
         papers: list[ArxivPaper] = []
         start = 0
         while len(papers) < limit:
-            page = await self._page(category, start)
+            page = await self._page(f"cat:{category}", RECENT, start, self._page_size)
             fresh = [paper for paper in page.papers if paper.updated >= since]
             papers.extend(fresh)
             start += page.entries
             if _is_last_page(page, fresh, start):
                 break
         return papers[:limit]
+
+    async def search_papers(
+        self, keywords: str, categories: list[str], limit: int
+    ) -> list[ArxivPaper]:
+        """Return up to limit papers in the categories that match the keywords, best match first.
+
+        One request, no paging. An empty list when the keywords hold no usable word.
+        """
+        query = arxiv_search_query(keywords, categories)
+        if query is None:
+            return []
+        page = await self._page(query, ("relevance", "descending"), 0, limit)
+        return page.papers[:limit]
 
     async def download_pdf(self, paper: ArxivPaper) -> bytes:
         """Return the paper's PDF bytes, or raise ArxivError (missing, too large, not a PDF)."""
@@ -76,14 +109,16 @@ class ArxivClient:
         """Close the HTTP connection pool."""
         await self._http.aclose()
 
-    async def _page(self, category: str, start: int) -> FeedPage:
-        """Fetch and parse one page of the category's papers, newest update first."""
+    async def _page(
+        self, search_query: str, order: tuple[str, str], start: int, size: int
+    ) -> FeedPage:
+        """Fetch and parse one page of the papers matching the query, in the given order."""
         params = {
-            "search_query": f"cat:{category}",
-            "sortBy": "lastUpdatedDate",
-            "sortOrder": "descending",
+            "search_query": search_query,
+            "sortBy": order[0],
+            "sortOrder": order[1],
             "start": str(start),
-            "max_results": str(self._page_size),
+            "max_results": str(size),
         }
         get = functools.partial(self._http.get, self._api_url, params=params)
         with tracer.start_as_current_span("arxiv.query") as span:

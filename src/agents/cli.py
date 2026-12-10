@@ -1,7 +1,7 @@
 """Ask one question from the command line: `make ask Q="..."` runs this inside Docker.
 
 Prints the answer as JSON on stdout; logs go to stderr. Runs the graded research graph
-(retrieve, grade, rewrite, cited answer). Exits 1 when the RAG or the model fails, with the
+(retrieve, grade, rewrite or discover, answer). Exits 1 when the RAG or the model fails, with the
 error message, and 2 when no collection is given.
 """
 
@@ -13,6 +13,7 @@ from uuid import UUID
 
 import structlog
 
+from agents.discover import build_discovery
 from agents.llm.client import ModelOutputError
 from agents.llm.factory import ModelNotConfiguredError, build_models
 from agents.research import answer_research_question, build_research_graph
@@ -37,11 +38,14 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 async def run(question: str, collection_id: UUID, settings: Settings) -> dict[str, object]:
     """Answer the question and return the JSON-ready result."""
     rag = build_rag_client(settings)
+    discovery = build_discovery(settings)
     try:
-        graph = build_research_graph(rag, settings, build_models(settings))
+        graph = build_research_graph(rag, settings, build_models(settings), discovery)
         trace_id, answer = await answer_research_question(graph, question, collection_id, settings)
     finally:
         await rag.aclose()
+        if discovery is not None:
+            await discovery.aclose()
     return {"trace_id": trace_id, "answer": answer.model_dump(mode="json")}
 
 

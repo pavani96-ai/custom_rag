@@ -13,6 +13,7 @@ from app.config.settings import Settings
 
 ANSWER_STAGE = "agent_answer"
 MARKER = re.compile(r"\[(\d+)\]")
+GROUPED_MARKER = re.compile(r"\[(\d+(?:\s*,\s*\d+)+)\]")  # a model may write [3, 4]
 
 
 class CitationError(Exception):
@@ -42,13 +43,21 @@ def checked_answer(text: str, passages: list[Passage], missing: str) -> CitedAns
 
     Raises CitationError when a marker is not a passage number or the text cites nothing.
     """
+    text = split_grouped_markers(text.strip())
     used = _markers_in_order(text, len(passages))
     renumber = {old: new for new, old in enumerate(used, start=1)}
-    body = MARKER.sub(lambda m: f"[{renumber[int(m.group(1))]}]", text.strip())
+    body = MARKER.sub(lambda m: f"[{renumber[int(m.group(1))]}]", text)
     if missing:
         body = f"{body}\n\n{STILL_MISSING.format(missing=missing)}"
     citations = [citation(renumber[n], passages[n - 1]) for n in used]
     return CitedAnswer(text=body, citations=citations)
+
+
+def split_grouped_markers(text: str) -> str:
+    """Write a grouped citation like [3, 4] as [3][4], so each number is checked and renumbered."""
+    return GROUPED_MARKER.sub(
+        lambda m: "".join(f"[{n.strip()}]" for n in m.group(1).split(",")), text
+    )
 
 
 def _markers_in_order(text: str, count: int) -> list[int]:

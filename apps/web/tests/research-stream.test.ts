@@ -50,6 +50,13 @@ test("each finished step is a done line and the next step is working", () => {
   );
 });
 
+test("a grade that asks for new papers shows the arXiv step as working", () => {
+  const asked: ResearchStatus = { ...CHECKED, next: "discover" };
+  const lines = timelineLines([SEARCHED, asked], true);
+  assert.equal(lines[lines.length - 1].label, "Looking for new papers on arXiv");
+  assert.equal(lines[lines.length - 1].state, "working");
+});
+
 test("a finished run has only done lines, with unique keys", () => {
   const lines = timelineLines([SEARCHED, CHECKED], false);
   assert.ok(lines.every((line) => line.state === "done"));

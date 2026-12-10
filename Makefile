@@ -9,7 +9,7 @@ export QUERY TOP_K COLLECTION_ID
 export EVAL_UID := $(shell id -u)
 export EVAL_GID := $(shell id -g)
 
-.PHONY: env up down prune-old migrate logs document-status demo-ingest demo-search demo-ask ask ingest research-up eval-build eval-sql eval-v4-novel eval-v4-run eval-walkthrough eval-v4-ragas eval-v4-compare graph check metrics metrics-targets metrics-raw
+.PHONY: env up down prune-old migrate logs document-status demo-ingest demo-search demo-ask ask ingest research-up agent-eval eval-build eval-sql eval-v4-novel eval-v4-run eval-walkthrough eval-v4-ragas eval-v4-compare graph check metrics metrics-targets metrics-raw
 
 # Create .env from the template once, then edit the placeholder values.
 env:
@@ -110,6 +110,19 @@ ask:
 	@test -n "$$Q" || { echo 'Usage: make ask Q="your question" [COLLECTION_ID=<uuid>]' >&2; exit 2; }
 	@$(COMPOSE) build --quiet agents >&2
 	@$(COMPOSE) run --rm --no-deps -T agents "$$Q" --collection-id "$$COLLECTION_ID"
+
+# Agent eval (milestone 3): the fixed question set in evals/agent/questions.json, one mode at a
+# time (direct, loop, or discovery; discovery adds papers, so run it last). Writes
+# evals/agent/report-$(AGENT_RUN)-$(MODE).json; grade it by hand, then summarize with
+# `python -m agents.eval_report`. Real models: run it in a subagent, not in the main session.
+# Example: make agent-eval MODE=loop AGENT_RUN=20261210 COLLECTION_ID=<uuid>
+AGENT_RUN ?= $(shell date -u +%Y%m%d)
+agent-eval:
+	@test -n "$$COLLECTION_ID" -a -n "$(MODE)" || { echo 'Usage: make agent-eval MODE=direct|loop|discovery COLLECTION_ID=<uuid> [AGENT_RUN=name] [AGENT_ARGS="--ids L01,C02"]' >&2; exit 2; }
+	@$(COMPOSE) build --quiet agents >&2
+	$(COMPOSE) run --rm --no-deps -T -v $(CURDIR)/evals/agent:/evals/agent:ro --entrypoint python agents \
+		-m agents.eval_cli /evals/agent/questions.json --mode $(MODE) --collection-id "$$COLLECTION_ID" $(AGENT_ARGS) \
+		> evals/agent/report-$(AGENT_RUN)-$(MODE).json
 
 # Start the QueryMesh gateway (http://127.0.0.1:8100) for the web app's Research mode.
 research-up:

@@ -276,7 +276,7 @@ Settings: `MCP_TRANSPORT` (`streamable-http` or `stdio`), `MCP_HOST`, `MCP_PORT`
 
 ## QueryMesh agents (src/agents; owner, 2026-12-08: built in this repo)
 
-QueryMesh is an arXiv research assistant built from cooperating agents. It started as a separate repo and was merged here on 2026-12-08 (owner). The plan, the agents, the question flow, and the shared state are in [plan.md](plan.md), "QueryMesh". Built so far: milestone 1 (retrieve → cite graph, RAG client, shared middleware), the arXiv discovery client of milestone 2, and the graded research loop of milestone 3 (built 2026-12-09, not accepted).
+QueryMesh is an arXiv research assistant built from cooperating agents. It started as a separate repo and was merged here on 2026-12-08 (owner). The plan, the agents, the question flow, and the shared state are in [plan.md](plan.md), "QueryMesh". Built so far: milestone 1 (retrieve → cite graph, RAG client, shared middleware), the arXiv discovery client of milestone 2, the graded research loop of milestone 3 (built 2026-12-09, not accepted), and Discovery inside that loop (built 2026-12-10, not accepted).
 
 ### Rules
 
@@ -290,6 +290,7 @@ QueryMesh is an arXiv research assistant built from cooperating agents. It start
 - **Framework split (owner, 2026-12-09).** LlamaIndex supplies components (retrieval, reranking, LLM calls); LangGraph orders the steps, in the RAG and in QueryMesh (nodes, edges, loop caps, supervisor). The agents reach the RAG over HTTP only.
 - **One web app (owner, 2026-12-09).** `apps/web` is the only interface for the RAG and the arXiv assistant; the gateway's stream matches the RAG chat event contract. Gradio and Telegram are dropped.
 - **Registry in its own schema and role (owner, 2026-12-09).** `agents.papers` (migration 0014) records each arXiv paper by `(arxiv_id, version)` with its RAG document id, status, and error. `agents/registry.py` opens its own connection and runs `SET ROLE agents_rw`, which can reach nothing outside the `agents` schema; this is the one exception to "all SQL goes through `Db`", made because the agents never import `app.db`. The daily fetch (`agents/scheduler.py`, Celery beat) and `make ingest` skip papers the registry holds and record every outcome. A newer version is a new row and marks the older one `superseded`; the old RAG document is not deleted.
+- **Discovery in the loop (owner, 2026-12-10).** When the grader says what is missing is probably in papers the collection lacks, `agents/discover.py` searches arXiv (`ArxivClient.search_papers`: keyword search the model writes, reduced to plain words, scoped to `ARXIV_CATEGORIES`, still one request per 3 s), drops papers the registry holds, ingests at most `AGENT_MAX_NEW_PAPERS` through the ingestion worker (the RAG still receives them over HTTP), records each outcome in `agents.papers`, and the loop retrieves again. At most `AGENT_MAX_DISCOVERIES` searches per question (0 turns it off). A failed arXiv search adds no papers and the run goes on; a registry or RAG error is an error. arXiv text never reaches a model prompt, so a hostile abstract cannot steer the loop.
 - **No conversation history in QueryMesh (owner, 2026-12-09).** The RAG owns conversations and follow-up rewriting; the agents pass `conversation_id` to it. The LangGraph checkpointer holds run state, not chat history.
 
 ### RAG contract

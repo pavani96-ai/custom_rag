@@ -18,6 +18,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
+from agents.discover import build_discovery
 from agents.graph import MeshGraph
 from agents.llm.client import ModelOutputError
 from agents.llm.factory import build_models
@@ -107,11 +108,16 @@ def create_app(settings: Settings, graph: MeshGraph | None = None) -> FastAPI:
             yield
             return
         rag = build_rag_client(settings)
+        discovery = build_discovery(settings)
         try:
-            app.state.graph = build_research_graph(rag, settings, build_models(settings))
+            app.state.graph = build_research_graph(
+                rag, settings, build_models(settings), discovery
+            )
             yield
         finally:
             await rag.aclose()
+            if discovery is not None:
+                await discovery.aclose()
 
     app = FastAPI(title="QueryMesh gateway", lifespan=lifespan)
     app.state.graph = graph

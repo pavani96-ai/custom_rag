@@ -516,7 +516,7 @@ class Settings(BaseSettings):
     )
 
     # Per-question caps, enforced by the agents' shared middleware.
-    agent_max_steps: int = Field(12, ge=1, validation_alias="AGENT_MAX_STEPS")
+    agent_max_steps: int = Field(14, ge=1, validation_alias="AGENT_MAX_STEPS")
     agent_max_tool_calls: int = Field(20, ge=1, validation_alias="AGENT_MAX_TOOL_CALLS")
     agent_max_cost_usd: float = Field(0.50, gt=0, validation_alias="AGENT_MAX_COST_USD")
     # Passages quoted in an agent answer, and characters of each.
@@ -543,6 +543,13 @@ class Settings(BaseSettings):
         300, ge=50, validation_alias="AGENT_REWRITE_MAX_CHARS"
     )
     agent_recursion_limit: int = Field(40, ge=5, validation_alias="AGENT_RECURSION_LIMIT")
+    # Discovery in the loop (milestone 4): searches of arXiv per question (0 turns it off), the
+    # papers one question may add to the collection, and the search hits looked at to find them.
+    agent_max_discoveries: int = Field(1, ge=0, le=3, validation_alias="AGENT_MAX_DISCOVERIES")
+    agent_max_new_papers: int = Field(5, ge=1, le=20, validation_alias="AGENT_MAX_NEW_PAPERS")
+    agent_discovery_candidates: int = Field(
+        15, ge=1, le=100, validation_alias="AGENT_DISCOVERY_CANDIDATES"
+    )
     # Ingestion agent (milestone 2): seconds between checks of an ingest job, and how long one
     # paper's job may run before the agent reports it as timed out.
     agent_ingest_poll_seconds: float = Field(

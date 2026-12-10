@@ -10,7 +10,13 @@ import { type StreamEvent, parseFrames } from "./chat-stream";
 
 export const DEFAULT_GATEWAY_URL = "http://127.0.0.1:8100";
 
-export type ResearchStep = "start" | "retrieve" | "grade" | "rewrite" | "synthesize";
+export type ResearchStep =
+  | "start"
+  | "retrieve"
+  | "grade"
+  | "rewrite"
+  | "discover"
+  | "synthesize";
 
 /** A finished step and the one that runs next. `text` is safe to show: counts only. */
 export interface ResearchStatus {
@@ -61,6 +67,7 @@ export const WORKING_LABELS: Record<ResearchStep, string> = {
   retrieve: "Searching the papers",
   grade: "Checking the passages",
   rewrite: "Writing a new search",
+  discover: "Looking for new papers on arXiv",
   synthesize: "Writing the answer",
 };
 

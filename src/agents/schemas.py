@@ -24,10 +24,20 @@ class GradeResult(BaseModel):
     grades: list[PassageGrade]
     sufficient: bool
     missing: str = Field("", max_length=300)  # what is still needed; empty when sufficient
+    # True when what is missing is probably in papers this collection does not hold at all
+    new_papers: bool = False
 
 
 class QueryRewrite(BaseModel):
     """A new search query for a question the first passages did not answer."""
+
+    model_config = ConfigDict(frozen=True)
+
+    query: str = Field(min_length=1)  # the length cap is AGENT_REWRITE_MAX_CHARS, checked in code
+
+
+class ArxivQuery(BaseModel):
+    """Keywords for an arXiv search for the papers the passages did not cover."""
 
     model_config = ConfigDict(frozen=True)
 

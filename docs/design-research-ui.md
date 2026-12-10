@@ -128,5 +128,7 @@ Passage and answer text is data, never markup: the browser renders it as text.
 - **Saved history.** QueryMesh stores none (owner, 2026-12-09), and the RAG has no route to save an
   agent-written turn yet; the sidebar lists this browser session's questions only.
 - **Sign-in.** The gateway has no auth locally; milestone 7 adds the same sign-in as the RAG.
-- **Discovery.** A "fetch new papers" step joins the timeline when the `discover` decision exists
-  (milestone 3).
+- **Discovery.** A "fetch new papers" step joins the timeline when the grader asks for new papers
+  (built 2026-12-10): the `status` event has `step` "discover", with the text "Added N new papers
+  from arXiv" (singular for one) or "No new papers found on arXiv". Ingesting a paper takes tens of seconds, so this
+  step can be the longest one in a run.

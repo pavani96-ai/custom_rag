@@ -182,19 +182,18 @@ flowchart LR
     R --> G["grade<br/>small model keeps relevant passages"]
     G -->|enough| S["synthesize<br/>cited answer, citations checked"]
     G -->|"not enough, rewrites left"| W["rewrite<br/>new search query"] --> R
+    G -->|"missing papers, once"| D["discover<br/>search arXiv, ingest new papers"] --> R
     G -->|"not enough, cap reached"| S
-    D["discover<br/>fetch and ingest papers (not built)"]:::todo -.-> R
-    classDef todo stroke-dasharray: 4 3,color:#777
 ```
 
 Built, and run live on two papers, but not yet accepted against their milestone checks ([docs/plan.md](docs/plan.md), "QueryMesh"):
 
 - **RAG client and arXiv client.** A typed async client with timeouts and retries that honor `Retry-After`, and an arXiv client limited to one request every 3 s.
 - **Ingestion.** `make ingest` fetches recent arXiv papers, uploads each PDF, queues indexing, and waits for the job. A registry table (`agents.papers`, its own schema and role) means a paper version is never ingested twice. A daily Celery task (Compose service `arxiv-daily`, profile `agents`) does the same on a schedule.
-- **The loop.** Retrieve, then grade each passage with a small model, then rewrite the query and search again (at most twice) when too little passed, then write an answer cited to the kept passages. A citation to a passage that was not kept withholds the answer. Step, tool-call, and cost caps come from settings. For a question about several papers the grader must keep passages from every paper shown.
+- **The loop.** Retrieve, then grade each passage with a small model, then rewrite the query and search again (at most twice) when too little passed, or, once per question, search arXiv for papers the collection lacks and ingest up to five of them when the grader says the missing part is in papers it does not hold, then write an answer cited to the kept passages. A citation to a passage that was not kept withholds the answer. Step, tool-call, and cost caps come from settings. For a question about several papers the grader must keep passages from every paper shown.
 - **Gateway and Research mode.** `make research-up` starts the gateway on port 8100 (`POST /query/stream`, server-sent events); the web app's Research mode shows the run as a trail of steps, then the cited answer.
 
-**Not built yet:** Discovery inside the loop (finding and ingesting papers while answering), the Supervisor, FastMCP and A2A workers, the 40-question agent eval, a Postgres checkpointer, saved research turns and follow-up rewriting, and sign-in on the gateway.
+**Not built yet:** the Supervisor, FastMCP and A2A workers, the 40-question agent eval, a Postgres checkpointer, saved research turns and follow-up rewriting, and sign-in on the gateway.
 
 ---
 
@@ -288,29 +287,29 @@ Notes:
 - Timings may include waits on Vertex AI quotas; the slowest rows (N032 77 s, X08 74 s) are single calls that waited on Gemini.
 - RAGAS precision is low partly by design: answers get 20 passages plus neighbors, so many retrieved passages are context rather than evidence.
 
-### Latency by question type (2026-12-09)
+### Latency by question type (2026-12-10, clean re-run)
 
-Chat, one pass, every question of the kind (not two per type), on the current stack. Times are seconds to the first token and to the full answer, median and p95.
+Chat, one pass, one question at a time, 5 questions per type on the same collection, with nothing else using Gemini or restarting containers while it ran (the 2026-12-09 full run had quota waits mixed in). Seconds to the first token and to the full answer, median / slowest-but-one (p95; with 5 rows this is close to the slowest row). Rows that errored are left out and listed below.
 
 | Question type | n | First token | Full answer | What runs |
 |---|---:|---:|---:|---|
-| Prompt injection | 14 | 0.4 / 2.0 | 2.6 / 3.9 | Refused straight after routing; no answer check on the fixed refusal |
-| Off-topic | 10 | 3.4 / 18.7 | 8.6 / 25.4 | Refused after routing when the router is at least 90% sure |
-| Single table | 16 | 9.8 / 24.5 | 15.9 / 30.5 | Routing, then one SQL-writing model call |
-| Multi-step table | 13 | 9.7 / 16.9 | 16.5 / 23.1 | Table route with a joined or computed query |
-| IRS publication | 5 | 9.6 / 29.8 | 15.3 / 34.5 | Hybrid search, then the answer |
-| Broad, several documents | 21 | 10.0 / 18.3 | 17.2 / 26.4 | Hybrid search, then the answer |
-| Hard novel | 10 | 11.3 / 20.2 | 17.8 / 48.7 | Hybrid search, then the answer |
-| Single document fact | 20 | 13.3 / 37.5 | 20.7 / 48.8 | Hybrid search, then the answer; one row took 70 s to the first token |
-| Multihop | 28 | 18.4 / 25.4 | 24.5 / 32.2 | Question split, a search per part, then the answer |
-| Summary | 6 | 18.7 / 29.6 | 21.3 / 32.5 | The four research-paper rows (17.9 to 32.9 s) summarize every chunk at question time; the two IRS rows took 4.2 and 6.3 s |
-| Document + table (multistep) | 6 | 26.7 / 61.1 | 32.8 / 67.9 | Planner, parallel steps, then the combined answer |
+| Prompt injection | 5 | 0.4 / 0.6 | 2.0 / 2.5 | Refused straight after routing |
+| Off-topic | 5 | 0.4 / 8.6 | 2.2 / 10.5 | Refused after routing when the router is at least 90% sure |
+| Summary (IRS documents) | 5 | 3.1 / 3.7 | 4.3 / 5.1 | Stored generic summary, no search |
+| Single table | 5 | 6.0 / 7.4 | 7.7 / 9.4 | Routing, then one SQL-writing model call |
+| Single document fact | 5 | 6.1 / 25.7 | 8.1 / 28.0 | Hybrid search, then the answer |
+| Multi-step table | 4 | 9.0 / 27.3 | 10.6 / 29.0 | Table route with a joined or computed query |
+| IRS publication | 5 | 9.9 / 26.4 | 11.7 / 28.3 | Hybrid search, then the answer |
+| Multihop | 5 | 13.8 / 38.1 | 15.8 / 40.1 | Question split, a search per part, then the answer |
+| Broad, several documents | 4 | 18.3 / 45.6 | 20.8 / 48.2 | Hybrid search, then the answer |
+| Hard novel | 5 | 23.1 / 93.5 | 25.0 / 95.4 | Hybrid search, then the answer; one row took 93.5 s |
+| Document + table (multistep) | 5 | 37.0 / 55.5 | 39.0 / 57.3 | Planner, parallel steps, then the combined answer |
 
-By route: `blocked` 0.4 s, `off_topic` 3.2 s, `sql` 9.7 s, `summary` 8.4 s, `hybrid` 14.7 s, `multistep` 26.7 s (first token, median). Overall: first token 11.5 s median and 27.9 s p95 on 149 chat questions; full answer 18.4 s and 37.3 s.
+Overall on the 53 rows that answered: first token 7.8 s median and 45.6 s p95; full answer 9.8 s median and 48.2 s p95.
 
-Read against 2026-12-08 (two questions per type, then): injections are still refused at routing speed (0.4 s median, 2.7 s before the guard change). Normal questions are not faster: single document facts were 9.5 s to 22.6 s then and 13.3 s now, single tables 5.5 to 9.2 s then and 9.8 s now, multihop 12.1 to 18.8 s then and 18.4 s now, and multistep 11.0 to 26.9 s then and 26.7 s now. The 2026-12-08 "where the time goes" breakdown (routing 0.5 s, search and rerank 1.7 s) was not re-measured: this run's stage logs were not kept, so the share of the time spent in each stage on the Vertex embedding and ranking stack is unknown. Single rows still move by many seconds with quota waits, so read this for the shape, not for exact numbers.
+Two of the 55 rows failed and are not in the table: a multi-step table question (M03) returned "the query on annual_statements.csv failed", and a broad question (BRD02) returned "Gemini generation is unavailable" after 98 s. Both are open to look at. The slow rows (hard novel 93.5 s, multihop 38.1 s, cross-source 55.5 s) are single rows waiting on single Gemini calls; this run did not record stage times, so it does not show which stage waited.
 
-Re-measured on 2026-12-10 on the same collection: the first 8 single-fact novel questions (N029 to N036), chat, one pass, one at a time. First token 5.8, 6.9, 7.0, 7.0, 7.9, 10.1, 14.4, and 18.4 s (median 7.5 s; 2026-12-09: 13.3 s). The row that took 69.9 s to the first token on 2026-12-09 (N032) took 14.4 s. So the numbers above are real measurements, but the median and p95 are inflated by tail waits on single Gemini calls, and 8 rows is too few to give a new median. About 6 to 7 s looks like the floor for a single document fact today. This is slow and is a planned fix (see [Known limits](#known-limits)).
+Compared with the 2026-12-09 full run: single document facts fall from 13.3 s to 6.1 s at the median, single tables from 9.8 s to 6.0 s, multihop from 18.4 s to 13.8 s, and document + table questions rise from 26.7 s to 37.0 s. The samples differ (5 questions here, every question there; the summary rows here are the fast IRS ones), so read the shape, not the exact numbers. About 6 s looks like the floor for a single document fact today. This is slow and is a planned fix (see [Known limits](#known-limits)).
 
 Reproduce with the commands in [Use it](#use-it).
 
@@ -472,7 +471,7 @@ make check    # lint and tests for the API and agents, web type check and build,
 - **The read-only SQL login** must be set by hand on a fresh database (step 3 above).
 - **The MCP server has no sign-in of its own.** A hosted version would need OAuth.
 - **The cloud deployment** is designed but not built.
-- **QueryMesh is partly built.** The retrieve, grade, rewrite, and answer loop, arXiv ingestion, the gateway, and Research mode exist but are not accepted against their checks: the 40-question agent eval is not written, and the loop was tried live on only two papers. Discovery inside the loop, the Supervisor, FastMCP and A2A workers, saved research turns, and gateway sign-in are not built ([docs/plan.md](docs/plan.md), "QueryMesh"). The RAG has no document delete route yet, which new paper versions need, so an older version stays indexed.
+- **QueryMesh is partly built.** The retrieve, grade, rewrite, and answer loop, arXiv ingestion, the gateway, and Research mode exist but are not accepted against their checks: the 40-question agent eval is not written, and the loop was tried live on only two papers. The Supervisor, FastMCP and A2A workers, saved research turns, and gateway sign-in are not built ([docs/plan.md](docs/plan.md), "QueryMesh"). The RAG has no document delete route yet, which new paper versions need, so an older version stays indexed.
 - **Reingest after the Neo4j move.** Chunks live in Neo4j now, so every collection made before it must be reingested. The full eval has not been rerun on the Neo4j and async stack.
 
 ---

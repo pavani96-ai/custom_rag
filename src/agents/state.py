@@ -33,7 +33,7 @@ class CitedAnswer(BaseModel):
     limited_by: str | None = None
 
 
-Decision = Literal["enough", "rewrite"]
+Decision = Literal["enough", "rewrite", "discover"]
 
 
 class MeshState(TypedDict):
@@ -53,3 +53,6 @@ class MeshState(TypedDict):
     relevant: NotRequired[list[Passage]]  # passages the grader kept, best first
     decision: NotRequired[Decision]  # the grader's verdict on the passages kept so far
     missing: NotRequired[str]  # what the grader says is still needed (model text: never logged)
+    # Discovery (milestone 4): arXiv searches done so far, and papers the last one added.
+    discoveries: NotRequired[int]
+    new_papers: NotRequired[int]
