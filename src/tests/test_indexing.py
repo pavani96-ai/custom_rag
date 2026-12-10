@@ -46,7 +46,9 @@ def no_title_calls(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     calls: list[str] = []
     monkeypatch.setattr(
         indexing, "document_title",
-        lambda db, document_id, texts, settings: calls.append(document_id) or "A Title",
+        lambda db, document_id, texts, settings, embedded="": (
+            calls.append(document_id) or "A Title"
+        ),
     )
     return calls
 

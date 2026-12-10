@@ -18,7 +18,12 @@ GRADE_PROMPT = """You grade search results for a research question over scientif
 For every passage number, say whether the passage helps answer the question (relevant).
 Then say whether the relevant passages together are enough to answer the whole question
 (sufficient). If they are not, write in "missing", in one short sentence, what is still needed.
-Leave "missing" empty when they are enough."""
+Leave "missing" empty when they are enough.
+
+Each passage names its source paper. When the question is about several papers (for example
+"these papers", a comparison, or "each paper"), keep relevant passages from every paper shown,
+and call the passages sufficient only when each of those papers is covered. If a paper is not
+covered, name it in "missing"."""
 
 REWRITE_PROMPT = """You write a better search query for a question over scientific papers.
 {data_note}
@@ -45,6 +50,8 @@ Rules:
   end of the sentence. Use only the numbers shown above.
 - Do not use outside knowledge, and do not add a claim no passage supports.
 - Keep the passages' hedges ("may", "in our experiments") and tie each number to its condition.
+- When the passages come from more than one paper and the question is about papers in general
+  (for example "these papers"), answer for each paper in turn and name it by its source.
 - If the passages do not answer the question, set answerable to false and leave text empty."""
 
 NOT_ANSWERABLE = "The retrieved passages do not answer the question."

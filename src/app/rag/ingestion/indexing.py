@@ -17,7 +17,7 @@ from app.db.jobs import record_failure, record_success, set_status
 from app.guardrails.scan import InjectionScanner
 from app.observability.metrics import record_ingest_path
 from app.observability.tracing import record_step, timed_stage
-from app.rag.ingestion.titles import document_title, section_kind, title_text
+from app.rag.ingestion.titles import document_title, embedded_title, section_kind, title_text
 from app.rag.providers.document_ai import OCR_MIME_TYPES, ocr_pages
 from app.rag.providers.embedder import Embedder
 from app.rag.services.ingest_pipeline import (
@@ -69,12 +69,13 @@ def _run_steps(
 ) -> int:
     """Load, chunk, embed, and write one document, then record success or failure."""
     try:
-        pages, chunks, reader = _readable_chunks(storage.load(job.storage_key), job, settings)
+        data = storage.load(job.storage_key)
+        pages, chunks, reader = _readable_chunks(data, job, settings)
         if not chunks:
             record_ingest_path("no_text")
             _record_no_text(db, job, pages)
             return 0
-        title = _title(db, job, chunks, settings)
+        title = _title(db, job, chunks, data, settings)
         _replace_chunks(embedder, store, chunks, job, settings, title)
     except Exception:
         logger.exception("index_failed", job_id=job.job_id, document_id=job.document_id)
@@ -294,11 +295,14 @@ def _undo_new_chunks(store: ChunkStore, chunk_ids: set[str], job: IndexJob) -> N
     logger.warning("index_write_undone", job_id=job.job_id, deleted=deleted)
 
 
-def _title(db: Db, job: IndexJob, chunks: list[Chunk], settings: Settings) -> str:
-    """Return the document's title, read from its first chunks (stored, so read once)."""
+def _title(
+    db: Db, job: IndexJob, chunks: list[Chunk], data: bytes, settings: Settings
+) -> str:
+    """Return the document's title: the file's own metadata title, else read from its chunks."""
     with timed_stage("title_extract"):
         texts = [title_text(chunk.text, chunk.headings) for chunk in chunks]
-        return document_title(db, job.document_id, texts, settings)
+        embedded = embedded_title(data, PurePosixPath(job.storage_key).suffix)
+        return document_title(db, job.document_id, texts, settings, embedded)
 
 
 def _write_chunks(

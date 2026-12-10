@@ -63,3 +63,43 @@ def test_a_failed_title_is_not_stored(stored: FakeDb, monkeypatch: pytest.Monkey
     db: Any = None
     assert titles.document_title(db, "d1", ["text"], Settings(_env_file=None)) == ""
     assert stored.rows == {}
+
+
+def pdf_with_title(title: str | None) -> bytes:
+    """Return a one-page PDF whose metadata title is `title` (none when None)."""
+    import io
+
+    from pypdf import PdfWriter
+
+    writer = PdfWriter()
+    writer.add_blank_page(width=200, height=200)
+    if title is not None:
+        writer.add_metadata({"/Title": title})
+    buffer = io.BytesIO()
+    writer.write(buffer)
+    return buffer.getvalue()
+
+
+def test_embedded_title_is_used_only_when_it_looks_like_a_title() -> None:
+    """A real PDF title is taken; short, tool-default, file-name, and non-PDF cases are not."""
+    real = "Measuring How AI Agents Persuade and Negotiate"
+    assert titles.embedded_title(pdf_with_title(real), ".pdf") == real
+    for bad in ["Report", "Microsoft Word - draft notes final", "paper_final_v2.docx here now"]:
+        assert titles.embedded_title(pdf_with_title(bad), ".pdf") == ""
+    assert titles.embedded_title(pdf_with_title(None), ".pdf") == ""
+    assert titles.embedded_title(b"not a pdf", ".pdf") == ""
+    assert titles.embedded_title(pdf_with_title(real), ".txt") == ""
+
+
+def test_embedded_title_skips_the_model(stored: FakeDb, monkeypatch: pytest.MonkeyPatch) -> None:
+    """With an embedded title the model is not called, and the title is stored."""
+    def fail(settings: Settings, texts: list[str], model: str) -> str:
+        """Fail the test if the model is asked."""
+        raise AssertionError("model called")
+
+    monkeypatch.setattr(titles, "read_title", fail)
+    db: Any = None
+    settings = Settings(_env_file=None)
+    title = titles.document_title(db, "d2", ["Ada Lovelace"], settings, "A Real Title")
+    assert title == "A Real Title"
+    assert stored.rows["d2"][0] == "A Real Title"
