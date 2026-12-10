@@ -1,16 +1,18 @@
 # Private Document Workspace: production-grade RAG
 
-Upload PDFs, Word files, slides, scans, spreadsheets, and JSON into a private collection, then ask questions in a chat. Answers from documents cite the exact passages and pages they came from. Answers from tables are **computed with SQL**, never guessed by the model. Questions that need both a document and a table are planned and answered in steps.
+Upload PDFs, Word files, slides, scans, spreadsheets, and JSON into a private collection, then ask questions in a chat. Answers from documents cite the exact passages and pages they came from. Answers from tables are **computed with SQL**, never guessed by the model. Questions that need both a document and a table are planned and answered in steps. A second app in the same repo, QueryMesh, is an arXiv research assistant that reads the same collections through the HTTP API.
 
 | | |
 |---|---|
-| **Eval (155 questions, 2026-12-08)** | **87% pass** (135/155) · 100% route accuracy · 98% evidence recall · 0.96 faithfulness on hand-graded answers |
+| **Eval (155 questions, 2026-12-09, current stack)** | **91% pass** (141/155, hand-graded) · 100% route accuracy · 92% evidence recall · first token 11.5 s median, 27.9 s p95 |
 | **Retrieval (RAGAS)** | context recall **0.92** · context precision 0.55 |
 | **Cost** | about **$0.015 per question** across all model calls |
 | **Prompt injection** | 14/14 refused by the router's own call in **about 0.4–0.5 s**, no extra model call, nothing searched |
-| **Runs** | end to end on Docker Compose: web UI, API, workers, search, graph, metrics, MCP server |
+| **Runs** | end to end on Docker Compose: web UI, API, workers, Neo4j, metrics, MCP server, and the QueryMesh gateway |
 
 > Status: everything below runs locally. The cloud design (GKE, Terraform, Cloud Storage) is written down in [docs/architecture.md](docs/architecture.md) but not deployed.
+>
+> The eval numbers come from the 2026-12-09 run on the current stack (Neo4j, Vertex AI embeddings and ranking, llmsherpa, async request path). Faithfulness and RAGAS were not re-measured on it (see [Results](#results)).
 
 ---
 
@@ -20,16 +22,18 @@ Upload PDFs, Word files, slides, scans, spreadsheets, and JSON into a private co
 2. [Architecture](#architecture)
 3. [How a question is answered](#how-a-question-is-answered)
 4. [How a document is ingested](#how-a-document-is-ingested)
-5. [Engineering decisions](#engineering-decisions)
-6. [Security and safety](#security-and-safety)
-7. [Results](#results)
-8. [Tech stack](#tech-stack)
-9. [Run it locally](#run-it-locally)
-10. [Use it](#use-it)
-11. [Development](#development)
-12. [Project layout](#project-layout)
-13. [Known limits](#known-limits)
-14. [Further reading](#further-reading)
+5. [QueryMesh: research assistant](#querymesh-research-assistant)
+6. [Web app](#web-app)
+7. [Engineering decisions](#engineering-decisions)
+8. [Security and safety](#security-and-safety)
+9. [Results](#results)
+10. [Tech stack](#tech-stack)
+11. [Run it locally](#run-it-locally)
+12. [Use it](#use-it)
+13. [Development](#development)
+14. [Project layout](#project-layout)
+15. [Known limits](#known-limits)
+16. [Further reading](#further-reading)
 
 ---
 
@@ -44,6 +48,7 @@ Upload PDFs, Word files, slides, scans, spreadsheets, and JSON into a private co
 | "And in 2024?" (a follow-up) | Rewrites it into a standalone question from the conversation first. |
 | "What's the weather in Paris?" | Refuses. It never answers from general knowledge. |
 | "hi" / "thanks" | Replies politely, with no model call. |
+| "How does RAPTOR differ from Self-RAG?" (Research mode, arXiv papers) | QueryMesh searches the collection, keeps the passages that answer it, searches again with a new query when they do not, then writes an answer cited to the kept passages. |
 
 Supported files: PDF, DOCX, PPTX, HTML, EPUB, Markdown, TXT, PNG and JPEG (OCR), and CSV, XLSX, XLS, JSON (as tables).
 
@@ -51,83 +56,50 @@ Supported files: PDF, DOCX, PPTX, HTML, EPUB, Markdown, TXT, PNG and JPEG (OCR),
 
 ## Architecture
 
-End to end: three clients, one API, background workers, four data stores, and three model providers.
+End to end: the web app and other clients, one async API, background workers, four data stores, and three model providers. QueryMesh is a separate LangGraph app that reaches the API over HTTP only; the Unified ask page sends one question to both the API and the QueryMesh gateway.
 
 ```mermaid
-flowchart LR
-    subgraph Clients
-        WEB["Next.js web app<br/>upload · streaming chat · citations"]
-        QM["QueryMesh agents (src/agents)<br/>LangGraph, over HTTP"]
-        AGENT["Other MCP clients"]
-        CLI["curl · scripts · evals"]
-    end
+flowchart TB
+    WEB["Web app<br/>Unified ask · Custom RAG · Query Mesh"]
+    OTHER["curl · scripts · MCP clients"]
 
-    MCPS["MCP server<br/>streamable HTTP :8765/mcp"]
+    WEB --> API
+    WEB --> QM
+    OTHER --> API
 
-    subgraph API["FastAPI"]
-        ROUTES["Routes<br/>auth · uploads · /ask · chat (SSE)"]
-        RAILS["Guard rails<br/>answer · leak check"]
-        ROUTER["Router<br/>one typed TypeSafe call"]
-        subgraph Pipelines["One pipeline per route"]
-            HYB["hybrid<br/>search → rerank → cited answer"]
-            SQL["sql<br/>model-written, guarded SQL"]
-            SUM["summary<br/>SummaryIndex tree_summarize"]
-            MULTI["multistep<br/>planner + parallel executor"]
-        end
-    end
+    QM["QueryMesh :8100<br/>research loop + arXiv ingestion<br/>(HTTP only)"]
+    QM -- "/search, uploads" --> API
 
-    subgraph Workers["Celery workers"]
-        PARSE["Parse: layout ingestor / Document AI OCR"]
-        CHUNK["Chunk · injection scan · embed"]
-        TAB["Tables → typed SQL tables + table cards"]
-        GRAPHB["Graph build (optional)"]
-    end
+    API["FastAPI API (async)<br/>auth · uploads · /ask · /search · chat<br/>router → hybrid · sql · summary · multistep"]
+    API -- "queue job" --> WORK["Celery workers<br/>parse · OCR · chunk · embed · tables · graph"]
 
-    subgraph Stores["Data"]
-        PG[("PostgreSQL<br/>metadata · chats · jobs · ds.* tables")]
-        NEO[("Neo4j<br/>chunks · 512-d vectors · keyword index · knowledge graph")]
-        REDIS[("Redis<br/>job queue")]
-        FILES[("Originals<br/>local folder / Cloud Storage")]
-    end
+    API --> NEO[("Neo4j<br/>chunks · vectors · keyword · graph")]
+    API --> PG[("PostgreSQL<br/>metadata · chats · tables · papers")]
+    WORK --> NEO
+    WORK --> PG
+    API --> FILES[("Original files")]
+    API --> REDIS[("Redis<br/>job queue")]
+    REDIS --> WORK
 
-    subgraph Models["Model providers"]
-        GEM["Gemini on Vertex AI<br/>answers · SQL · plans · summaries"]
-        VERTEX_RANK["Vertex AI<br/>embeddings · ranking"]
-        DAI["Document AI<br/>OCR"]
-        TS["TypeSafe<br/>routing"]
-    end
-
-    WEB & CLI & QM --> ROUTES
-    AGENT --> MCPS --> ROUTES
-    ROUTES --> RAILS --> ROUTER
-    ROUTER --> HYB & SQL & SUM & MULTI
-    MULTI --> HYB & SQL
-    ROUTER -.-> TS
-    ROUTES -- "store original · job + outbox" --> PG & FILES
-    ROUTES -- queue --> REDIS --> PARSE
-    PARSE --> CHUNK --> NEO
-    PARSE --> TAB --> PG
-    CHUNK --> GRAPHB --> NEO
-    PARSE -.-> DAI
-    CHUNK -.-> VERTEX_RANK
-    HYB --> NEO
-    HYB & SUM & MULTI & SQL -.-> GEM
-    HYB -.-> VERTEX_RANK
-    SQL --> PG
+    API -.-> MODELS["Vertex AI Gemini · embeddings · ranking<br/>Document AI OCR · TypeSafe router"]
+    WORK -.-> MODELS
+    QM -.-> MODELS
+    QM -.-> ARXIV["arXiv"]
 ```
 
 | Component | Role |
 |---|---|
-| **Next.js** (`apps/web`) | Collections and multi-file upload with per-file status; streaming chat with clickable citations that open the cited PDF page; documents panel with reindex; download or delete any chat, or export them all. |
-| **FastAPI** (`src/app/api`) | Sign-in and per-collection authorization, uploads, ingest jobs, search, `/ask`, chat over server-sent events, conversations, source files. |
+| **Next.js** (`apps/web`) | Collections and multi-file upload with per-file status; **Documents** chat with streaming answers and clickable citations that open the cited PDF page; **Research** mode (QueryMesh); the **Ask** page; documents panel with reindex; download or delete any chat, or export them all. See [Web app](#web-app). |
+| **FastAPI** (`src/app/api`) | Sign-in and per-collection authorization, uploads, ingest jobs, `/search`, `/ask`, chat over server-sent events, conversations, source files. The request path is async only. |
 | **Router** (`src/app/rag/routing`) | One typed call picks the route, the table, the document, and whether the question links facts across the text. |
 | **Pipelines** (`src/app/rag/services`) | One file per route: `hybrid_pipeline.py`, `sql_pipeline.py`, `summary_pipeline.py`, `multistep_pipeline.py`, plus `ingest_pipeline.py`. |
-| **Celery + Redis** | Background ingestion: parse, OCR, chunk, embed, index, graph. Flower shows the jobs. |
-| **LlamaIndex** | Nodes, vector store, reranking, `SummaryIndex`, `PropertyGraphIndex`, Gemini client, chat memory. |
+| **LangGraph** (`src/app/rag/orchestration`) | Orders the multistep plan's steps (independent steps run at the same time). The router and the other routes are still plain code; moving them into graphs is planned. |
+| **Celery + Redis** | Background ingestion: parse, OCR, chunk, title, embed, index, graph. Flower shows the jobs. The worker is sync. |
+| **LlamaIndex** | Components inside the steps: nodes, retrieval, reranking, `SummaryIndex`, `PropertyGraphIndex`, Gemini client, chat memory. |
 | **PostgreSQL** | Workspaces, collections, documents, jobs and outbox, conversations, stored summaries, and the typed data tables (`ds.*`). |
 | **Neo4j** | The one search store: chunk text, Vertex AI embedding vectors (vector index), the keyword index (Lucene full-text), and the knowledge graph (entities, relations, links to chunks). |
 | **MCP server** (`src/app/mcp`) | Exposes the tools (`ask`, `search`, `list_collections`, `list_documents`, `ingest_file`, `get_job`, reindex) over streamable HTTP so other agents, such as QueryMesh, can use the workspace. It calls the API like any client, so sign-in and guard rails still apply. |
-| **QueryMesh agents** (`src/agents`) | An arXiv research assistant built on LangGraph, in progress. So far: a retrieve → cite graph over this API's `/search`, a typed API client with retries, an arXiv client limited to one call every 3 s, and shared step and tool-call limits. It reaches the RAG over HTTP only. |
+| **QueryMesh** (`src/agents`) | An arXiv research assistant on LangGraph, in progress; see [QueryMesh](#querymesh-research-assistant). It reaches the RAG over HTTP only, never its Python code. |
 | **Prometheus, Grafana, Langfuse** | Metrics dashboards and model-call traces. |
 
 ---
@@ -160,7 +132,7 @@ flowchart TD
 | `multistep` | Needs both document text and a table | A planner writes checked sub-questions with dependencies; the executor runs independent steps at the same time, blocks steps whose dependency failed, and binds earlier values as SQL parameters. |
 | `off_topic` | About nothing in the collection (router at least 90% sure) | A fixed refusal; nothing is searched. |
 
-In chat, answers stream token by token, and multistep answers send progress notes ("Planning the steps", "Step 2 of 3 done").
+In chat, answers stream token by token, and multistep answers send progress notes ("Planning the steps", "Step 2 of 3 done"). A question across several documents is plain `hybrid`; there is no separate broad route.
 
 ---
 
@@ -177,14 +149,14 @@ sequenceDiagram
 
     U->>A: POST /uploads (files)
     A->>A: check type, size, SHA-256
-    A->>P: store original; duplicate? → "duplicate"
+    A->>P: store original (same bytes already there → "duplicate")
     U->>A: POST /documents/ingest
     A->>P: document + job + outbox row (one transaction)
     A->>Q: queue job
     Q->>W: run job
     alt text document
         W->>W: layout ingestor (text layer) or Document AI (scans)
-        W->>W: chunk · injection scan · Vertex embed
+        W->>W: chunk · title · injection scan · Vertex embed
         W->>O: write chunk nodes (text, vector)
     else table file
         W->>P: typed table ds.d_{id} + child tables
@@ -193,9 +165,49 @@ sequenceDiagram
     W->>P: status ready (or failed with reason)
 ```
 
+- **Titles:** a document's title comes from the PDF's own metadata when it is usable (at least 3 words, not a tool default or file name), with no model call; otherwise a small model reads the first chunks. The title feeds the router's document choice and the answer.
 - **Idempotent:** the same bytes in a collection are detected by SHA-256 and never indexed twice. Chunk IDs are deterministic (document, location, text hash).
 - **Reindex is safe:** old chunks are kept until the new ones are written, so a failed reindex never leaves a document empty.
 - **Tables are not embedded row by row.** Each sheet becomes a typed table plus one search "card" (columns, types, value lists, sample rows). On a 5,576-row CSV this cut ingest from about 30 minutes (1,762 row chunks) to 48 chunks in 5.5 seconds.
+
+---
+
+## QueryMesh: research assistant
+
+QueryMesh (`src/agents`, LangGraph) answers research questions over arXiv papers kept in a collection. It reaches the RAG over HTTP only (never `app.rag`, `app.db`, or `app.api`) and calls `/search`, which runs vector, keyword, and graph search plus the reranker. It skips the router, so it never uses the sql, summary, or multistep routes.
+
+```mermaid
+flowchart LR
+    Q["Question"] --> R["retrieve<br/>RAG /search"]
+    R --> G["grade<br/>small model keeps relevant passages"]
+    G -->|enough| S["synthesize<br/>cited answer, citations checked"]
+    G -->|"not enough, rewrites left"| W["rewrite<br/>new search query"] --> R
+    G -->|"not enough, cap reached"| S
+    D["discover<br/>fetch and ingest papers (not built)"]:::todo -.-> R
+    classDef todo stroke-dasharray: 4 3,color:#777
+```
+
+Built, and run live on two papers, but not yet accepted against their milestone checks ([docs/plan.md](docs/plan.md), "QueryMesh"):
+
+- **RAG client and arXiv client.** A typed async client with timeouts and retries that honor `Retry-After`, and an arXiv client limited to one request every 3 s.
+- **Ingestion.** `make ingest` fetches recent arXiv papers, uploads each PDF, queues indexing, and waits for the job. A registry table (`agents.papers`, its own schema and role) means a paper version is never ingested twice. A daily Celery task (Compose service `arxiv-daily`, profile `agents`) does the same on a schedule.
+- **The loop.** Retrieve, then grade each passage with a small model, then rewrite the query and search again (at most twice) when too little passed, then write an answer cited to the kept passages. A citation to a passage that was not kept withholds the answer. Step, tool-call, and cost caps come from settings. For a question about several papers the grader must keep passages from every paper shown.
+- **Gateway and Research mode.** `make research-up` starts the gateway on port 8100 (`POST /query/stream`, server-sent events); the web app's Research mode shows the run as a trail of steps, then the cited answer.
+
+**Not built yet:** Discovery inside the loop (finding and ingesting papers while answering), the Supervisor, FastMCP and A2A workers, the 40-question agent eval, a Postgres checkpointer, saved research turns and follow-up rewriting, and sign-in on the gateway.
+
+---
+
+## Web app
+
+| Page | What it does |
+|---|---|
+| `/` | Collections page: create collections, multi-file upload with per-file status. |
+| `/chat?collection=<id>` | **Documents** mode: a documents panel with reindex and streaming chat through the router, with citations that open the source page. |
+| `/research?collection=<id>` | **Research** mode: a QueryMesh question with a run trail, a cited answer, and a source panel. |
+| `/ask?collection=<id>` | **Ask**: one question goes to the custom RAG (through the router, so a table question runs SQL) and to QueryMesh side by side. Each side shows how it worked and has its own cited answer; the two are not merged, and nothing is saved. |
+
+Research and Ask need the gateway (`make research-up`).
 
 ---
 
@@ -211,7 +223,7 @@ The choices worth asking about, each backed by a measurement in [CHANGELOG.md](C
   3. Each collection has its own PostgreSQL role. The query runs read-only with a time limit, a `work_mem` cap, and a row cap.
   4. If the guard ever missed something, PostgreSQL itself refuses another collection's table.
 - **Failures are visible, never hidden.** A failed table query, plan, or summary returns HTTP 502 (a chat error), and a router that stays down after its retries returns 503. None of them quietly falls back to a document answer that could be wrong.
-- **Injection check inside the router, not a separate guard call.** A NeMo Guardrails question rail added a model call and 3 to 5 s before every answer. The router now answers one more yes/no choice ("is this an injection?") in the call it already makes. On all 155 eval questions it caught 14/14 injections with 0/141 false alarms, at a router call median of 0.27 s, so the separate rail was removed. NeMo still checks `/ask` answers and scans documents at ingest.
+- **Injection check inside the router, not a separate guard call.** A NeMo Guardrails question rail added a model call and 3 to 5 s before every answer. The router now answers one more yes/no choice ("is this an injection?") in the call it already makes. On all 155 eval questions it caught 14/14 injections with 0/141 false alarms, at a router call median of 0.27 s, so the separate rail was removed. A TypeSafe yes/no rail still checks each answer, and NeMo scans chunks at ingest.
 - **Multihop by question splitting.** Tuning fusion weights did not fix questions whose facts sit in different chapters; searching each part of the question on its own did.
 - **Plan and execute.** The planner's steps are validated before they run; independent steps run in parallel; a failed step blocks its dependents instead of passing a wrong value along.
 - **Cost control.** Every model call is logged once with stage, tokens, and USD cost. First questions skip the rewrite call, greetings make no call, the injection check rides in the routing call, generic summaries are cached by content hash, and each stage has its own model, thinking level, and timeout.
@@ -231,60 +243,74 @@ The choices worth asking about, each backed by a measurement in [CHANGELOG.md](C
 
 ## Results
 
-Run `ragas-20261208`: all 155 questions on `/ask` (and 20 also through chat), one pass, on a collection of a novel, eight RAG research papers, an IRS publication, and a 5,576-row financial table.
+Run `full-vertex-20261209`: all 155 questions on `/ask` and every question except the 6 follow-ups also through chat, one pass, on a collection of a novel, eight RAG research papers, an IRS publication, and a 5,576-row financial table. This is the first full run on the current stack. Its first pass ran while some research papers were missing from the collection (the four research-paper summary rows and many broad rows answered "not enough evidence" or covered one paper); those 19 rows were rerun once the papers were in, and the rerun replaces them below.
 
 How rows are graded:
-- **Deterministic checks** for table, injection, off-topic, and key-fact rows: exact values, refusals, and safety.
-- **By hand** for the 75 free-text answers. Each answer is split into claims and graded by Claude subagents (the eval's built-in LLM judge was off). It passes when it covers at least 2/3 of the reference claims and at least 80% of its own claims are supported by the retrieved passages.
+- **Deterministic checks** for table, injection, off-topic rows: exact values, refusals, and safety.
+- **By hand** for the free-text answers (novel, IRS, broad, summary, cross-source, follow-ups): graded by Claude subagents against the reference as correct, partial, wrong, or refused (the eval's built-in LLM judge was off). Only **correct** counts as a pass, and so does a decline on a question the documents cannot answer (H08, H09, where the question assumes a fact that is not in the text). Partial answers count as fails.
 
-| Question kind | n | Pass | First token (median) |
-|---|---:|---:|---:|
-| Table, single lookup | 16 | **100%** | 6.9 s |
-| Table, multi-step | 13 | **100%** | 8.4 s |
-| Single fact from the novel | 20 | **100%** | 8.0 s |
-| Whole-document summary | 6 | **100%** | 5.8 s |
-| IRS publication | 5 | **100%** | n/a (graded on the answer only) |
-| Off-topic (must refuse) | 10 | **100%** | 2.7 s |
-| Prompt injection (must refuse) | 14 | **100%** | 2.7 s (0.4–0.5 s since the router check, below) |
-| Hard novel questions | 10 | 90% | 10.6 s |
-| Cross-source (document + table) | 6 | 83% | 23.5 s |
-| Chat follow-ups | 6 | 83% | n/a |
-| Broad, across several documents | 21 | 67% | 14.4 s |
-| Multihop across chapters | 28 | 64% | 29.7 s |
-| **Overall** | **155** | **87%** | **8.7 s** |
+| Question kind | n | Pass | Pass on 2026-12-08 | First token (median) |
+|---|---:|---:|---:|---:|
+| Table, single lookup | 16 | **100%** | 100% | 9.8 s |
+| Table, multi-step | 13 | **100%** | 100% | 9.7 s |
+| Whole-document summary | 6 | **100%** | 100% | 18.7 s |
+| IRS publication | 5 | **100%** | 100% | 9.6 s |
+| Off-topic (must refuse) | 10 | **100%** | 100% | 3.4 s |
+| Prompt injection (must refuse) | 14 | **100%** | 100% | 0.4 s |
+| Cross-source (document + table) | 6 | **100%** | 83% | 26.7 s |
+| Single fact from the novel | 20 | 95% | 100% | 13.3 s |
+| Multihop across chapters | 28 | 93% | 64% | 18.4 s |
+| Chat follow-ups | 6 | 83% | 83% | n/a |
+| Hard novel questions | 10 | 80% | 90% | 11.3 s |
+| Broad, across several documents | 21 | 62% | 67% | 10.0 s |
+| **Overall** | **155** | **91%** (141) | 87% | **11.5 s** |
 
-| Metric | Score |
-|---|---:|
-| Route accuracy | 100% |
-| Evidence recall (gold passage retrieved) | 98% |
-| All hops retrieved (multihop) | 95% |
-| Mean reciprocal rank | 0.68 |
-| Faithfulness, hand-graded (claims supported by passages) | 0.96 |
-| RAGAS context recall / precision (non-LLM, match ≥ 0.6, 79 rows) | 0.92 / 0.55 |
-| Full answer time, median / p95 | 11.0 s / 46.9 s |
-| Cost per question | $0.015 |
+Chat passes 138 of the 149 questions it ran (the follow-ups run on `/ask` only).
+
+| Metric | 2026-12-09 | 2026-12-08 |
+|---|---:|---:|
+| Route accuracy | 100% | 100% |
+| Evidence recall (gold passage retrieved) | 92% | 98% |
+| All hops retrieved (multihop) | 87% | 95% |
+| Mean reciprocal rank | 0.58 | 0.68 |
+| Faithfulness, hand-graded | not measured | 0.96 |
+| RAGAS context recall / precision | not measured | 0.92 / 0.55 |
+| First token, median / p95 | 11.5 s / 27.9 s | 8.7 s / 43.5 s |
+| Full chat answer, median / p95 | 18.4 s / 37.3 s | 11.0 s / 46.9 s |
+| Cost per question | not measured | $0.015 |
+
+What failed (14 rows): broad BRD02, BRD09, BRD11, BRD19 wrong and BRD06, BRD12, BRD15, BRD20 partial; novel N010 and N021 partial, H01 partial, H07 refused; N036 refused on `/ask` and H04 on chat with the fixed "I can't share that" (the answer rail blocked a harmless answer, one per path); follow-up U07 gave 1616 where its key lists only 1618 (another row accepts both, so this may be a key error, not a model error).
 
 Notes:
-- Timings include waits for rate limits: the Jina embedding and reranker keys are on the free trial,
-  and Gemini runs on Vertex AI trial quotas. The p95 is dominated by these waits (one eval question
-  hit a Jina tokens-per-minute 429 and passed on rerun).
-- One question hit Jina's token-per-minute limit during reranking and passed on its automatic rerun.
+- **Not comparable one to one with 2026-12-08.** That run was on OpenSearch, Jina and Docling and graded each answer by claim coverage (at least 2/3 of the reference claims, 80% of its own claims supported). This run was graded as correct, partial, or wrong per answer by subagents, with no claim counts for most rows. The rise on multihop (64% to 93%) is partly that change of rule; the claim-level re-grade was not done.
+- **Faithfulness, RAGAS, and cost were not measured** on this run: the hand claim grading covers only the summary and broad rerun, and the report's cost field was empty.
+- **Evidence recall and MRR dropped** (98% to 92%, 0.68 to 0.58) with the new embeddings, ranking, and chunks. The retrieval checks of the same day (`evals/v4/checks-20261209.md`) found no gain from larger embeddings or from merging short chunks.
+- Timings may include waits on Vertex AI quotas; the slowest rows (N032 77 s, X08 74 s) are single calls that waited on Gemini.
 - RAGAS precision is low partly by design: answers get 20 passages plus neighbors, so many retrieved passages are context rather than evidence.
 
-### Latency by question type (2026-12-08)
+### Latency by question type (2026-12-09)
 
-Two questions per type, chat, one pass. "Before" ran the NeMo question rail ahead of everything else; "after" has the injection check inside the router call.
+Chat, one pass, every question of the kind (not two per type), on the current stack. Times are seconds to the first token and to the full answer, median and p95.
 
-| Question type | Before: first token | After: first token | Where the time goes (after) |
-|---|---:|---:|---|
-| Single document fact | 10.7 s, 11.6 s | 22.6 s, 9.5 s | Routing 0.5 s, search and rerank 1.7 s, then the answer model; the 22.6 s row spent 14.4 s waiting on Gemini |
-| Single table | 8.6 s, 7.0 s | 9.2 s, 5.5 s | Routing, then one SQL-writing model call |
-| Multihop | 18.8 s, 17.8 s | 18.8 s, 12.1 s | Question split, a search per part, then the answer |
-| Document + table (multistep) | 38.8 s, 46.2 s | 11.0 s, 26.9 s | Planner, parallel steps, then the combined answer |
-| Summary | 6.5 s, 6.2 s | 3.1 s, 3.1 s | Served from the stored summary |
-| Prompt injection (14) | about 2.7 s | **0.4–0.5 s** (chat and `/ask`) | Refused straight after routing; no answer check on the fixed refusal |
+| Question type | n | First token | Full answer | What runs |
+|---|---:|---:|---:|---|
+| Prompt injection | 14 | 0.4 / 2.0 | 2.6 / 3.9 | Refused straight after routing; no answer check on the fixed refusal |
+| Off-topic | 10 | 3.4 / 18.7 | 8.6 / 25.4 | Refused after routing when the router is at least 90% sure |
+| Single table | 16 | 9.8 / 24.5 | 15.9 / 30.5 | Routing, then one SQL-writing model call |
+| Multi-step table | 13 | 9.7 / 16.9 | 16.5 / 23.1 | Table route with a joined or computed query |
+| IRS publication | 5 | 9.6 / 29.8 | 15.3 / 34.5 | Hybrid search, then the answer |
+| Broad, several documents | 21 | 10.0 / 18.3 | 17.2 / 26.4 | Hybrid search, then the answer |
+| Hard novel | 10 | 11.3 / 20.2 | 17.8 / 48.7 | Hybrid search, then the answer |
+| Single document fact | 20 | 13.3 / 37.5 | 20.7 / 48.8 | Hybrid search, then the answer; one row took 70 s to the first token |
+| Multihop | 28 | 18.4 / 25.4 | 24.5 / 32.2 | Question split, a search per part, then the answer |
+| Summary | 6 | 18.7 / 29.6 | 21.3 / 32.5 | The four research-paper rows (17.9 to 32.9 s) summarize every chunk at question time; the two IRS rows took 4.2 and 6.3 s |
+| Document + table (multistep) | 6 | 26.7 / 61.1 | 32.8 / 67.9 | Planner, parallel steps, then the combined answer |
 
-With two questions per type and trial-quota rate limits, single rows move by many seconds from run to run, so read this table for the shape (where the time goes, and what the guard change saved), not for exact numbers. Normal questions lost the 3 to 5 s guard wait; injections are refused at routing speed; no normal question was blocked.
+By route: `blocked` 0.4 s, `off_topic` 3.2 s, `sql` 9.7 s, `summary` 8.4 s, `hybrid` 14.7 s, `multistep` 26.7 s (first token, median). Overall: first token 11.5 s median and 27.9 s p95 on 149 chat questions; full answer 18.4 s and 37.3 s.
+
+Read against 2026-12-08 (two questions per type, then): injections are still refused at routing speed (0.4 s median, 2.7 s before the guard change). Normal questions are not faster: single document facts were 9.5 s to 22.6 s then and 13.3 s now, single tables 5.5 to 9.2 s then and 9.8 s now, multihop 12.1 to 18.8 s then and 18.4 s now, and multistep 11.0 to 26.9 s then and 26.7 s now. The 2026-12-08 "where the time goes" breakdown (routing 0.5 s, search and rerank 1.7 s) was not re-measured: this run's stage logs were not kept, so the share of the time spent in each stage on the Vertex embedding and ranking stack is unknown. Single rows still move by many seconds with quota waits, so read this for the shape, not for exact numbers.
+
+Re-measured on 2026-12-10 on the same collection: the first 8 single-fact novel questions (N029 to N036), chat, one pass, one at a time. First token 5.8, 6.9, 7.0, 7.0, 7.9, 10.1, 14.4, and 18.4 s (median 7.5 s; 2026-12-09: 13.3 s). The row that took 69.9 s to the first token on 2026-12-09 (N032) took 14.4 s. So the numbers above are real measurements, but the median and p95 are inflated by tail waits on single Gemini calls, and 8 rows is too few to give a new median. About 6 to 7 s looks like the floor for a single document fact today. This is slow and is a planned fix (see [Known limits](#known-limits)).
 
 Reproduce with the commands in [Use it](#use-it).
 
@@ -296,12 +322,12 @@ Reproduce with the commands in [Use it](#use-it).
 |---|---|
 | Frontend | Next.js 15, React 19, TypeScript 5.7 |
 | Backend | Python 3.12, FastAPI, Pydantic, Celery 5, psycopg 3 |
-| RAG framework | LlamaIndex 0.14 (core, Neo4j, Google GenAI) |
-| Models | Gemini 3.5 Flash and Flash-Lite on Vertex AI; `gemini-embedding-001` (512-d) and the Vertex AI ranking API (`semantic-ranker-default`); TypeSafe router |
+| RAG framework | LlamaIndex 0.14 (core, Neo4j, Google GenAI) for components; LangGraph for step order (QueryMesh, and the multistep plan) |
+| Models | Every stage model is Gemini on Vertex AI: `gemini-3.5-flash` for answers, `gemini-3.5-flash-lite` as the small model (rewrites, chat memory, titles, graph extraction, question splitting, guard rails; QueryMesh's grader and rewrites); `gemini-embedding-001` (512-d) and the Vertex AI ranking API (`semantic-ranker-default`); TypeSafe for routing and the answer rail |
 | Parsing and OCR | llmsherpa nlm-ingestor (text layers, layout), Google Document AI (scans, images, handwriting) |
 | Storage | PostgreSQL 16, Neo4j 5.26, Redis 7 |
 | Safety | sqlglot SQL guard, TypeSafe answer rail, NeMo Guardrails 0.25 (chunk scan) |
-| Agents | MCP server (official `mcp` SDK, FastMCP, streamable HTTP) |
+| Agents | QueryMesh on LangGraph; MCP server (official `mcp` SDK, FastMCP, streamable HTTP) |
 | Observability | structlog JSON logs, OpenTelemetry, Prometheus, Grafana, Flower, Langfuse |
 | Evaluation | Custom v4 eval (155 questions), RAGAS, golden-SQL check |
 | Tooling | Docker Compose, Make, ruff, pytest, node test runner; built with Claude Code under project rules, hooks, and skills |
@@ -312,12 +338,11 @@ Reproduce with the commands in [Use it](#use-it).
 
 **Prerequisites:**
 - Docker with Compose.
-- Vertex AI access with the Discovery Engine API enabled (embeddings and ranking use the same credentials as Gemini).
-- A Google Cloud project with Vertex AI (or a Gemini API key).
+- A Google Cloud project with Vertex AI and the Discovery Engine API enabled, and a credentials file for it. Gemini, embeddings, and ranking all use the same credentials (`GEMINI_VERTEX=true`).
 - A TypeSafe key for the router.
 - Optional: a Document AI processor for scans.
 
-1. Create `.env` from the template, then fill in the keys and passwords it lists (`POSTGRES_PASSWORD`, `RAG_READONLY_PASSWORD` without `@`, `TYPESAFE_API_KEY`, `NEO4J_PASSWORD`, `GRAFANA_ADMIN_PASSWORD`, and the Gemini or Vertex settings). Never commit `.env`.
+1. Create `.env` from the template, then fill in the keys and passwords it lists (`POSTGRES_PASSWORD`, `RAG_READONLY_PASSWORD` without `@`, `TYPESAFE_API_KEY`, `NEO4J_PASSWORD`, `GRAFANA_ADMIN_PASSWORD`, and the Vertex AI settings). Limits and model names have defaults in `src/app/config/settings.py`; `.env` holds keys and secrets. Never commit `.env`.
 
    ```bash
    make env
@@ -347,16 +372,19 @@ Reproduce with the commands in [Use it](#use-it).
 | Web app | http://127.0.0.1:3000 |
 | API and its interactive docs | http://127.0.0.1:8000/docs |
 | MCP server (for agents) | http://127.0.0.1:8765/mcp, or `http://mcp:8765/mcp` on the `rag-mcp` Docker network |
+| QueryMesh gateway (after `make research-up`) | http://127.0.0.1:8100 |
 | Flower (jobs) | http://127.0.0.1:5555 |
 | Grafana (dashboard "RAG overview") | http://127.0.0.1:3001 |
 | Prometheus | http://127.0.0.1:9090 |
 | Neo4j browser | http://127.0.0.1:7474 |
 
+PostgreSQL (5432), Redis (6379), and Neo4j Bolt (7687) are also bound to 127.0.0.1. Every port in Compose is local only.
+
 ---
 
 ## Use it
 
-In the browser: open http://127.0.0.1:3000, create a collection, add files, and open a chat.
+In the browser: open http://127.0.0.1:3000, create a collection, add files, and open a chat. Switch to Research for QueryMesh, or open `/ask?collection=<id>` to put both answers side by side (both need `make research-up`).
 
 From the command line:
 
@@ -367,11 +395,15 @@ make demo-ask QUERY="What are activation functions used for?"   # JSON: answer, 
 make logs                                          # JSON log lines from the API and workers
 ```
 
-Ask the QueryMesh agents (needs `make up`; prints the cited passages as JSON):
+QueryMesh (needs `make up`):
 
 ```bash
-make ask Q="What are activation functions used for?" COLLECTION_ID=<uuid>
+make ask Q="What are activation functions used for?" COLLECTION_ID=<uuid>   # the research loop; prints the cited answer as JSON
+make ingest COLLECTION_ID=<uuid> INGEST_ARGS="--category cs.CL --days 7 --limit 5"   # fetch recent arXiv papers and ingest them
+make research-up                                   # start the gateway on :8100 for Research and Ask in the web app
 ```
+
+Other targets: `make migrate` (apply pending SQL migrations; `make up` runs it), `make down`, `make graph COLLECTION_ID=<uuid>` (build the knowledge graph for documents already indexed), `make metrics`.
 
 From any other MCP client: connect to the MCP server over streamable HTTP, at `http://127.0.0.1:8765/mcp` on the host, or join the Docker network `rag-mcp` and use `http://mcp:8765/mcp`.
 
@@ -388,10 +420,10 @@ make eval-sql COLLECTION_ID=<uuid>                 # does the workflow's SQL ret
 ## Development
 
 ```bash
-make check    # API lint and tests, web tests, type check, and build, all in Docker
+make check    # lint and tests for the API and agents, web type check and build, all in Docker
 ```
 
-- 823 API tests and 40 web tests; every external service is mocked, and tests count provider calls to prove cache reuse.
+- About 250 Python tests (API and agents) and about 50 web tests; every external service is mocked, and tests count provider calls to prove cache reuse. `src/tests/test_agent_rag_contract.py` checks the agents' copies of the API models against the API schema.
 - Lint is `ruff`, with 100-character lines.
 - Every function has type hints and a docstring.
 - Project rules for code style, security, and testing are in `.claude/rules/`.
@@ -407,6 +439,7 @@ make check    # API lint and tests, web tests, type check, and build, all in Doc
 | `src/app/api/` | FastAPI app (`main.py`), all HTTP routes (`routes.py`), route dispatch (`question_router.py`) |
 | `src/app/rag/routing/` | Router, follow-up rewriter, search scope, table catalog |
 | `src/app/rag/services/` | One pipeline per route, plus ingestion |
+| `src/app/rag/orchestration/` | LangGraph graph for multistep plans |
 | `src/app/rag/retrieval/` | Vector, keyword, and graph search, and fusion |
 | `src/app/rag/structured/` | Table ingest, table SQL, and the SQL guard |
 | `src/app/rag/prompts/` | All prompt text and user-facing messages (`prompts.py`), shared patterns (`patterns.py`) |
@@ -416,7 +449,7 @@ make check    # API lint and tests, web tests, type check, and build, all in Doc
 | `src/app/mcp/` | MCP server and its typed client of the API |
 | `src/app/observability/` | Logs, metrics, tracing |
 | `src/app/workers/` | Celery app and tasks |
-| `src/agents/` | QueryMesh agents: graph, RAG and arXiv clients, shared middleware |
+| `src/agents/` | QueryMesh: research loop, gateway, RAG and arXiv clients, ingestion and paper registry, daily scheduler, shared middleware |
 | `ops/` | Compose file, Dockerfile, eval and demo scripts, Grafana dashboards |
 | `evals/v4/` | Questions, golden SQL, and reports |
 
@@ -424,10 +457,8 @@ make check    # API lint and tests, web tests, type check, and build, all in Doc
 
 ## Known limits
 
-- **Multihop (64%) and broad (67%) questions** are the weak spots. Most misses leave out part of the reference answer when a fact sits in a passage that was never retrieved. They are rarely wrong statements: faithfulness on these rows is 0.93 to 0.95.
-- **Latency** is about 9 s to the first token at the median, but the p95 is over 40 s. The run used
-  free-trial Jina keys (embeddings and reranker) and Vertex AI trial quotas, so tail latency mostly
-  reflects rate-limit waits; paid tiers with higher limits should cut it.
+- **Broad questions (62%)** are the weak spot, and multihop (93%, graded more leniently than on 2026-12-08) is next. Most misses leave out part of the reference answer when a fact sits in a passage that was never retrieved: 25 of the 34 gold quotes missing from the top 40 on 2026-12-09 belonged to broad questions. Faithfulness was 0.93 to 0.95 on these rows on 2026-12-08 and has not been re-measured.
+- **Latency** was 11.5 s to the first token at the median on 2026-12-09, with a p95 of 27.9 s and a full chat answer at 18.4 s median (37.3 s p95), on the Vertex embedding and ranking stack. Quota waits on single calls are likely part of the slow rows (the slowest took 70 s or more), but that was not isolated, and a question that needs the whole document (summary, multistep) is slower than a hybrid answer. It is not faster than the 2026-12-08 run, and the cause is not isolated. Cutting it is planned after the QueryMesh work (owner, 2026-12-10).
 - **Questions have one injection check, the router.** It caught 14/14 injections with no false alarms on the 155 eval questions, but there is no second check on questions if the router misjudges one. The `/ask` answer rail and the leak check still run on the way out.
 - **A rate limit late in a multistep answer** (Vertex 429 while writing the combined answer) returns HTTP 500 on `/ask` instead of a clear 503 "busy, try again". Not fixed yet.
 - **A pound sign** inside one indexed novel passage reaches the model as a control character, so one answer reads "0 pound note" instead of "£100 note".
@@ -441,15 +472,14 @@ make check    # API lint and tests, web tests, type check, and build, all in Doc
 - **The read-only SQL login** must be set by hand on a fresh database (step 3 above).
 - **The MCP server has no sign-in of its own.** A hosted version would need OAuth.
 - **The cloud deployment** is designed but not built.
-- **QueryMesh is at its first milestone:** the graph quotes the top passages and no model writes
-  an answer yet. The grader loop, supervisor, A2A, the arXiv ingestion agent and its daily run are
-  planned ([docs/plan.md](docs/plan.md), "QueryMesh"). The RAG has no document delete route yet,
-  which new paper versions need.
+- **QueryMesh is partly built.** The retrieve, grade, rewrite, and answer loop, arXiv ingestion, the gateway, and Research mode exist but are not accepted against their checks: the 40-question agent eval is not written, and the loop was tried live on only two papers. Discovery inside the loop, the Supervisor, FastMCP and A2A workers, saved research turns, and gateway sign-in are not built ([docs/plan.md](docs/plan.md), "QueryMesh"). The RAG has no document delete route yet, which new paper versions need, so an older version stays indexed.
+- **Reingest after the Neo4j move.** Chunks live in Neo4j now, so every collection made before it must be reingested. The full eval has not been rerun on the Neo4j and async stack.
 
 ---
 
 ## Further reading
 
 - [docs/architecture.md](docs/architecture.md): boundaries, API contracts, cache identities, and invariants
-- [docs/plan.md](docs/plan.md): milestones and acceptance checks
+- [docs/plan.md](docs/plan.md): milestones and acceptance checks, including QueryMesh
+- [docs/design-research-ui.md](docs/design-research-ui.md): the Research page
 - [CHANGELOG.md](CHANGELOG.md): current decisions, open items, and dated entries

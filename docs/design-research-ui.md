@@ -5,10 +5,14 @@ QueryMesh milestone 6. Contracts: [architecture.md](architecture.md), "QueryMesh
 
 ## What the user sees
 
-One web app, two modes in the same collection. A tab pair at the top of the sidebar switches
-between them: **Documents** (the existing chat, `/chat?collection=<id>`) and **Research**
-(`/research?collection=<id>`). Both share the sidebar look, the answer text with `[n]` citation
-buttons, and the source panel.
+One web app, three workspaces over the same collection, chosen from a dark menu down the left
+side of every page (owner, 2026-12-10, from a mockup): **Unified ask** (`/ask`), **Custom RAG**
+(the Documents chat, `/chat`) and **Query Mesh** (Research, `/research`), each with
+`?collection=<id>`. Under WORKSPACES the same menu lists the collections (a click opens the same
+workspace for that collection; "+ New collection" returns to the home page). The menu is
+`components/studio-shell.tsx`; it replaced the Documents/Research tab pair. Colours: warm paper
+background, charcoal text and buttons, teal for the custom RAG and indigo for QueryMesh. The
+sketch below predates the menu: read its left column as the page's own session sidebar.
 
 ```
 +---------------------+--------------------------------------------------+----------------+
@@ -80,6 +84,27 @@ step has `aria-current="step"`; the running run sits in a polite live region; ea
 image with a label ("kept 3 of 8"), and its squares differ in fill and border, not color alone.
 The pulse stops under `prefers-reduced-motion`. Citation buttons keep
 their `aria-label`. No color alone carries state: each state also has a different mark and text.
+
+## Unified ask
+
+The **Unified ask** workspace (`/ask?collection=<id>`, `app/ask/page.tsx`), puts the two modes side by side
+for one question (owner, 2026-12-10; adapted from a mockup). One box sends the question to both at
+the same time, and each side keeps its own answer; the two are not merged (a merged answer would be
+one more model call).
+
+- **Custom RAG card:** `POST /collections/{id}/ask?include_sql=true` (the router, so a table
+  question runs SQL). Shows the route that answered (`routeLabel`), the cited files and pages, and
+  the SQL the model wrote. Not streamed.
+- **Query Mesh card:** the same run trail as Research (`components/run-trail.tsx`) and the papers
+  its answer cited.
+- **Answers:** each side's text with `[n]` buttons that open the shared source panel, then
+  "Sources: N via RAG, M via Mesh" and the time of the slower side.
+- **One side failing** shows its message in its own card; the other side still answers.
+- Nothing is saved; the sidebar lists this session's questions.
+
+Left out of the mockup because the backend has no data for it: the Auto route / Vector / Keyword /
+Graph chips and the weight bar (the API sends no per-question weights), a single merged answer,
+and the Research and Write-back steps of the mesh list (they need Discovery). OpenSearch is gone.
 
 ## Contract
 

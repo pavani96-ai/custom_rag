@@ -36,7 +36,7 @@ import {
   statusLabel,
 } from "../../lib/documents";
 import { AnswerText, SourcePanel } from "../components/answer";
-import { ModeTabs } from "../components/mode-tabs";
+import { StudioShell } from "../components/studio-shell";
 import { useElapsed } from "../components/use-elapsed";
 import {
   allChatsMarkdown,
@@ -433,175 +433,170 @@ export default function ChatPage() {
   }
 
   return (
-    <div className={selected ? "chat-shell with-source" : "chat-shell"}>
-      <nav className="chat-sidebar" aria-label="Conversations">
-        <a className="brand" href="/">
-          Evidence desk
-        </a>
-        <a className="back-link" href="/">
-          All collections
-        </a>
-        {collectionTitle ? (
-          <p className="collection-name" title={collectionTitle}>
-            {collectionTitle}
-          </p>
-        ) : null}
-        <ModeTabs collectionId={collectionId} current="documents" />
-        <button
-          type="button"
-          className="button-primary new-chat"
-          onClick={startNewChat}
-          disabled={busy}
-        >
-          New chat
-        </button>
-        <DocumentsPanel base={base} collectionId={collectionId} />
-        <div className="sidebar-heading-row">
-          <h2 className="sidebar-heading">Conversations</h2>
-          {conversations.length > 0 ? (
-            <button
-              type="button"
-              className="link-button"
-              onClick={() => void exportAllChats()}
-              disabled={busy || exported !== null}
-              title="Download every chat in this collection as one Markdown file"
-            >
-              {exported === null ? "Export all" : `Exporting ${exported}/${conversations.length}`}
-            </button>
+    <StudioShell collectionId={collectionId} current="documents">
+      <div className={selected ? "chat-shell with-source" : "chat-shell"}>
+        <nav className="chat-sidebar" aria-label="Conversations">
+          {collectionTitle ? (
+            <p className="collection-name" title={collectionTitle}>
+              {collectionTitle}
+            </p>
           ) : null}
-        </div>
-        <ul className="conversation-list">
-          {conversations.length === 0 ? <li className="empty">No conversations yet.</li> : null}
-          {conversations.map((conversation) => (
-            <li
-              key={conversation.id}
-              className="conversation-row"
-              aria-current={conversation.id === activeId ? "true" : undefined}
-            >
+          <button
+            type="button"
+            className="button-primary new-chat"
+            onClick={startNewChat}
+            disabled={busy}
+          >
+            New chat
+          </button>
+          <DocumentsPanel base={base} collectionId={collectionId} />
+          <div className="sidebar-heading-row">
+            <h2 className="sidebar-heading">Conversations</h2>
+            {conversations.length > 0 ? (
               <button
                 type="button"
-                className="conversation-open"
-                title={conversation.title}
-                aria-current={conversation.id === activeId ? "true" : undefined}
-                onClick={() => openConversation(conversation.id)}
-                disabled={busy}
+                className="link-button"
+                onClick={() => void exportAllChats()}
+                disabled={busy || exported !== null}
+                title="Download every chat in this collection as one Markdown file"
               >
-                {conversation.title}
+                {exported === null ? "Export all" : `Exporting ${exported}/${conversations.length}`}
               </button>
-              <span className="conversation-actions">
-                <button
-                  type="button"
-                  className="icon-button"
-                  aria-label={`Download chat: ${conversation.title}`}
-                  title="Download chat"
-                  onClick={() => void downloadSaved(conversation.id, conversation.title)}
-                  disabled={busy}
-                >
-                  <DownloadIcon />
-                </button>
-                <button
-                  type="button"
-                  className="icon-button danger"
-                  aria-label={`Delete chat: ${conversation.title}`}
-                  title="Delete chat"
-                  onClick={() => void removeConversation(conversation.id, conversation.title)}
-                  disabled={busy}
-                >
-                  <DeleteIcon />
-                </button>
-              </span>
-            </li>
-          ))}
-        </ul>
-      </nav>
-
-      <main className="chat-main">
-        {activeId && messages.length > 0 ? (
-          <div className="chat-toolbar">
-            <h1 className="chat-title" title={activeTitle}>
-              {activeTitle}
-            </h1>
-            <button
-              type="button"
-              className="button-secondary"
-              onClick={() => downloadConversation(activeTitle, messages)}
-              disabled={busy}
-              title="Save this chat as a Markdown file"
-            >
-              Download chat
-            </button>
-            <button
-              type="button"
-              className="button-danger"
-              onClick={() => activeId && void removeConversation(activeId, activeTitle)}
-              disabled={busy}
-              title="Delete this chat. Your documents stay."
-            >
-              Delete chat
-            </button>
+            ) : null}
           </div>
-        ) : null}
-        <div className="messages" aria-live="polite">
-          {messages.length === 0 ? (
-            <div className="chat-empty">
-              <h1>Ask {collectionTitle || "the collection"}</h1>
-              <p className="lead">
-                Ask about the documents and tables in this collection. Answers come only from
-                them; a question they cannot answer says so.
-              </p>
+          <ul className="conversation-list">
+            {conversations.length === 0 ? <li className="empty">No conversations yet.</li> : null}
+            {conversations.map((conversation) => (
+              <li
+                key={conversation.id}
+                className="conversation-row"
+                aria-current={conversation.id === activeId ? "true" : undefined}
+              >
+                <button
+                  type="button"
+                  className="conversation-open"
+                  title={conversation.title}
+                  aria-current={conversation.id === activeId ? "true" : undefined}
+                  onClick={() => openConversation(conversation.id)}
+                  disabled={busy}
+                >
+                  {conversation.title}
+                </button>
+                <span className="conversation-actions">
+                  <button
+                    type="button"
+                    className="icon-button"
+                    aria-label={`Download chat: ${conversation.title}`}
+                    title="Download chat"
+                    onClick={() => void downloadSaved(conversation.id, conversation.title)}
+                    disabled={busy}
+                  >
+                    <DownloadIcon />
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-button danger"
+                    aria-label={`Delete chat: ${conversation.title}`}
+                    title="Delete chat"
+                    onClick={() => void removeConversation(conversation.id, conversation.title)}
+                    disabled={busy}
+                  >
+                    <DeleteIcon />
+                  </button>
+                </span>
+              </li>
+            ))}
+          </ul>
+        </nav>
+
+        <main className="chat-main">
+          {activeId && messages.length > 0 ? (
+            <div className="chat-toolbar">
+              <h1 className="chat-title" title={activeTitle}>
+                {activeTitle}
+              </h1>
+              <button
+                type="button"
+                className="button-secondary"
+                onClick={() => downloadConversation(activeTitle, messages)}
+                disabled={busy}
+                title="Save this chat as a Markdown file"
+              >
+                Download chat
+              </button>
+              <button
+                type="button"
+                className="button-danger"
+                onClick={() => activeId && void removeConversation(activeId, activeTitle)}
+                disabled={busy}
+                title="Delete this chat. Your documents stay."
+              >
+                Delete chat
+              </button>
             </div>
           ) : null}
-          {messages.map((message) => (
-            <article key={message.id} className={`message ${message.role}`}>
-              <h2 className="visually-hidden">
-                {message.role === "user" ? "You asked" : "Answer"}
-              </h2>
-              {message.id === PENDING_ASSISTANT && !message.content ? (
-                <p className="progress" role="status" aria-live="polite">
-                  <span className="progress-dots" aria-hidden="true">
-                    <span />
-                    <span />
-                    <span />
-                  </span>
-                  {progressLabel(progress, waited)}…
+          <div className="messages" aria-live="polite">
+            {messages.length === 0 ? (
+              <div className="chat-empty">
+                <h1>Ask {collectionTitle || "the collection"}</h1>
+                <p className="lead">
+                  Ask about the documents and tables in this collection. Answers come only from
+                  them; a question they cannot answer says so.
                 </p>
-              ) : message.role === "assistant" ? (
-                <AnswerText message={message} onSelect={setSelected} />
-              ) : (
-                <p>{message.content}</p>
-              )}
-            </article>
-          ))}
-        </div>
+              </div>
+            ) : null}
+            {messages.map((message) => (
+              <article key={message.id} className={`message ${message.role}`}>
+                <h2 className="visually-hidden">
+                  {message.role === "user" ? "You asked" : "Answer"}
+                </h2>
+                {message.id === PENDING_ASSISTANT && !message.content ? (
+                  <p className="progress" role="status" aria-live="polite">
+                    <span className="progress-dots" aria-hidden="true">
+                      <span />
+                      <span />
+                      <span />
+                    </span>
+                    {progressLabel(progress, waited)}…
+                  </p>
+                ) : message.role === "assistant" ? (
+                  <AnswerText message={message} onSelect={setSelected} />
+                ) : (
+                  <p>{message.content}</p>
+                )}
+              </article>
+            ))}
+          </div>
 
-        <div className="composer">
-          {error ? <p role="alert">{error}</p> : null}
-          <form onSubmit={handleSend} className="chat-form">
-            <textarea
-              aria-label="Question"
-              maxLength={2000}
-              rows={2}
-              value={draft}
-              onChange={(event) => setDraft(event.target.value)}
-              onKeyDown={submitOnEnter}
-              placeholder="Ask a question about these documents"
-            />
-            <button type="submit" className="button-primary" disabled={busy || !draft.trim()}>
-              {busy ? "Answering…" : "Ask"}
-            </button>
-          </form>
-          <p className="composer-hint">Enter to send, Shift+Enter for a new line.</p>
-        </div>
-      </main>
+          <div className="composer">
+            {error ? <p role="alert">{error}</p> : null}
+            <form onSubmit={handleSend} className="chat-form">
+              <textarea
+                aria-label="Question"
+                maxLength={2000}
+                rows={2}
+                value={draft}
+                onChange={(event) => setDraft(event.target.value)}
+                onKeyDown={submitOnEnter}
+                placeholder="Ask a question about these documents"
+              />
+              <button type="submit" className="button-primary" disabled={busy || !draft.trim()}>
+                {busy ? "Answering…" : "Ask"}
+              </button>
+            </form>
+            <p className="composer-hint">Enter to send, Shift+Enter for a new line.</p>
+          </div>
+        </main>
 
-      {selected ? (
-        <SourcePanel
-          citation={selected}
-          base={base}
-          collectionId={collectionId}
-          onClose={() => setSelected(null)}
-        />
-      ) : null}
-    </div>
+        {selected ? (
+          <SourcePanel
+            citation={selected}
+            base={base}
+            collectionId={collectionId}
+            onClose={() => setSelected(null)}
+          />
+        ) : null}
+      </div>
+    </StudioShell>
   );
 }

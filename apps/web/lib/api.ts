@@ -170,6 +170,34 @@ export async function collectionTitle(
   return collections.find((collection) => collection.id === collectionId)?.title ?? "";
 }
 
+/** One table query the API ran for an answer: the SQL as written and its result. */
+export interface ExecutedQuery {
+  sql: string;
+  columns: string[];
+  rows: unknown[][];
+}
+
+/** The answer of /ask: the text, its cited passages, and the route that produced it. */
+export interface AskAnswer {
+  answer: string;
+  sources: CitedPassage[];
+  route: string | null;
+  executed_sql: ExecutedQuery[] | null;
+}
+
+/** Ask one question through the router (no streaming, nothing saved) and return the route too. */
+export async function askCollection(
+  base: string,
+  collectionId: string,
+  query: string,
+): Promise<AskAnswer> {
+  return requestJson<AskAnswer>(`${base}/collections/${collectionId}/ask?include_sql=true`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ query }),
+  });
+}
+
 /** List the user's saved conversations in the collection, newest first. */
 export async function listConversations(
   base: string,
