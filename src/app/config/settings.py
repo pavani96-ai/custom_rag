@@ -199,6 +199,11 @@ class Settings(BaseSettings):
         ["gemini-embedding-001:768", "gemini-embedding-001:1536", "gemini-embedding-001:3072"],
         validation_alias="EMBEDDING_PROFILE_OPTIONS",
     )
+    # A rebuild that has made no progress for this long (the worker was killed) counts as failed
+    # and can be started again, resuming where it stopped.
+    embedding_migration_stale_s: int = Field(
+        900, ge=60, validation_alias="EMBEDDING_MIGRATION_STALE_S"
+    )
     # One embedding request: its timeout, and the attempts and base wait (seconds, doubled each
     # time, with jitter) for a rate limit (429), server error, or timeout.
     embedding_timeout_ms: int = Field(30000, gt=0, validation_alias="EMBEDDING_TIMEOUT_MS")

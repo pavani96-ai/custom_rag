@@ -228,3 +228,32 @@ async def test_documents_wait_while_a_rebuild_runs(monkeypatch: pytest.MonkeyPat
     assert caught.value.status_code == 409
     state[0] = False
     await embedding_change.refuse_while_migrating(None, uuid4())
+
+
+async def test_a_stalled_rebuild_counts_as_failed_and_can_restart(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The reads share one stale rule: a running rebuild with an old stamp is not alive."""
+    monkeypatch.undo()  # the autouse fixture fakes is_migrating; this test needs the real one
+    sent: list[tuple[str, tuple]] = []
+
+    class FakeDb:
+        """Records the SQL and returns what the test sets."""
+
+        async def execute(self, sql: str, params: tuple) -> int:
+            """Record the update and report one row changed."""
+            sent.append((sql, params))
+            return 1
+
+        async def query_value(self, sql: str, params: tuple) -> str:
+            """Record the read and report the stalled rebuild as the database would."""
+            sent.append((sql, params))
+            return "failed"
+
+    stale = get_settings().embedding_migration_stale_s
+    collection = uuid4()
+    assert await embedding_profile.start_migration(FakeDb(), collection, TARGET)
+    assert not await embedding_profile.is_migrating(FakeDb(), collection)
+    assert sent[0][1] == (TARGET, "running", collection, stale)
+    assert "make_interval" in sent[0][0] and "make_interval" in sent[1][0]
+    assert sent[1][1] == (stale, collection)

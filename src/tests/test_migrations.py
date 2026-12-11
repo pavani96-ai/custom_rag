@@ -22,6 +22,7 @@ def test_migrations_are_ordered_and_named() -> None:
         "0020_research_backfill.sql",
         "0021_agents_papers_follow_collection.sql",
         "0022_embedding_migration.sql",
+        "0023_embedding_migration_heartbeat.sql",
     ]
 
 
