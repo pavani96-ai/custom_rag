@@ -13,7 +13,7 @@ from pydantic import ValidationError
 from app.config.settings import Settings
 from app.guardrails.untrusted import model_text
 from app.observability.logs import get_logger
-from app.observability.metrics import llm_stage
+from app.observability.metrics import llm_stage, record_sufficiency
 from app.observability.tracing import timed_stage
 from app.rag.prompts import prompts
 from app.rag.providers.llm import ajson_chat, build_llm
@@ -36,9 +36,11 @@ async def missing_questions(
             reply = await _ask_model(settings, question, sources)
     except Exception as caught:  # any provider error: answer from the first search
         logger.warning("sufficiency_failed", error_type=type(caught).__name__)
+        record_sufficiency("failed")
         return []
     missing = clean_missing(reply, question, settings.sufficiency_max_missing)
     logger.info("sufficiency_checked", missing=len(missing))
+    record_sufficiency("retried" if missing else "enough")
     return missing
 
 

@@ -96,6 +96,10 @@ class RagMetrics:
         self.job_outcomes: Counter = meter.create_counter(
             "rag_job_outcomes", description="Worker task outcomes by task name."
         )
+        self.sufficiency_checks: Counter = meter.create_counter(
+            "rag_sufficiency_checks",
+            description="Multihop passage checks by outcome: enough, retried, or failed.",
+        )
         self.provider_errors: Counter = meter.create_counter(
             "rag_provider_errors", description="Failed provider calls by provider and kind."
         )
@@ -274,6 +278,11 @@ def record_first_token(duration_ms: float, route: str) -> None:
 def record_job_outcome(task: str, outcome: str) -> None:
     """Count one finished worker task, labelled with its task name and outcome."""
     _instruments.job_outcomes.add(1, {"task": task, "outcome": outcome})
+
+
+def record_sufficiency(outcome: str) -> None:
+    """Count one multihop passage check: 'enough', 'retried' (facts missing), or 'failed'."""
+    _instruments.sufficiency_checks.add(1, {"outcome": outcome})
 
 
 def record_provider_error(provider: str, error: BaseException) -> None:

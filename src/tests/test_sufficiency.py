@@ -135,3 +135,24 @@ async def test_enough_passages_or_no_multihop_means_one_search(
     )
     assert asked == ["whole?"]
     assert len(recorder.searches) == 3 and recorder.part_searches == []
+
+
+async def test_each_check_is_counted_by_outcome(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A check that finds gaps counts as retried, a full one as enough, an error as failed."""
+    counted: list[str] = []
+    monkeypatch.setattr(sufficiency, "record_sufficiency", counted.append)
+    replies = iter([
+        '{"sufficient": false, "missing": ["a?"]}', '{"sufficient": true, "missing": []}', None,
+    ])
+
+    async def ask(*args: Any) -> str:
+        """Give the next pretend reply, or fail when there is none."""
+        reply = next(replies)
+        if reply is None:
+            raise RuntimeError("504")
+        return reply
+
+    monkeypatch.setattr(sufficiency, "_ask_model", ask)
+    for _ in range(3):
+        await sufficiency.missing_questions(settings(), "q?", [cited("text")])
+    assert counted == ["retried", "enough", "failed"]

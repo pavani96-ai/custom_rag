@@ -94,6 +94,7 @@ STAGE_TYPES = {
     "hybrid_search": "retriever", "vector_search": "retriever", "keyword_search": "retriever",
     "table_sql_run": "tool", "neighbors": "retriever", "rerank": "retriever",
     "embed_chunks": "embedding", "guard_answer": "guardrail", "scan_chunks": "guardrail",
+    "sufficiency": "evaluator",
 }
 LLM_METHODS = (
     "complete", "chat", "stream_complete", "stream_chat",
