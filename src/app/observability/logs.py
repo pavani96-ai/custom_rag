@@ -13,7 +13,10 @@ from typing import Any, TextIO
 import structlog
 from opentelemetry import trace
 
+from app.config.settings import get_settings
+
 Processor = Any
+_configured = False
 
 
 def add_trace_context(
@@ -47,7 +50,10 @@ def configure_logging(level: str, gcp_project: str = "", stream: TextIO | None =
     """Send every log line to stream (stdout unless a CLI keeps stdout for its output) as JSON.
 
     stdout is looked up here, not in the signature, so a test that swaps sys.stdout sees the logs.
+    App code does not call this: `get_logger` does, with the settings.
     """
+    global _configured
+    _configured = True
     logging.basicConfig(
         format="%(message)s", stream=stream or sys.stdout, level=level.upper(), force=True
     )
@@ -62,6 +68,25 @@ def configure_logging(level: str, gcp_project: str = "", stream: TextIO | None =
         wrapper_class=structlog.stdlib.BoundLogger,
         cache_logger_on_first_use=True,
     )
+
+
+def ensure_logging_configured() -> None:
+    """Set logging up from settings (LOG_LEVEL, GOOGLE_CLOUD_PROJECT, LOG_STREAM) once."""
+    global _configured
+    if _configured:
+        return
+    settings = get_settings()
+    stream = sys.stderr if settings.log_stream == "stderr" else sys.stdout
+    configure_logging(settings.log_level, settings.google_cloud_project, stream)
+
+
+def get_logger(name: str) -> structlog.stdlib.BoundLogger:
+    """Return the logger for a module: call it as `logger = get_logger(__name__)`.
+
+    The first call sets logging up from settings, so no entry point has to.
+    """
+    ensure_logging_configured()
+    return structlog.get_logger(name)
 
 
 def start_log_context(**fields: Any) -> None:

@@ -6,7 +6,6 @@ import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 
-import structlog
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
@@ -14,19 +13,7 @@ from opentelemetry.trace import Span
 
 from app.api.routes import router
 from app.config.settings import get_settings
-from app.observability import configure_logging, start_log_context
-from app.observability.metrics import (
-    install_usage_logging,
-    record_request,
-    register_api_gauges,
-    setup_metrics,
-)
-from app.observability.tracing import (
-    configure_langfuse,
-    configure_tracing,
-    get_tracer,
-    shutdown_langfuse,
-)
+from app.observability import get_logger, metrics, start_log_context, tracing
 from app.rag.storage.chunk_store import close_async_chunk_stores
 
 # Methods and headers the web UI (another origin) sends to the API.
@@ -34,23 +21,22 @@ CORS_METHODS = ["GET", "POST", "DELETE"]
 CORS_HEADERS = ["content-type", "x-request-id", "authorization"]
 
 settings = get_settings()
-configure_logging(settings.log_level, settings.google_cloud_project)
-configure_tracing("rag-api")
+tracing.configure_tracing("rag-api")
 # After configure_tracing: Langfuse adds its exporter to the app's tracer provider.
-configure_langfuse(settings)
-install_usage_logging()
-tracer = get_tracer(__name__)
-logger = structlog.get_logger(__name__)
+tracing.configure_langfuse(settings)
+metrics.install_usage_logging()
+tracer = tracing.get_tracer(__name__)
+logger = get_logger(__name__)
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     """Install metrics at start (Prometheus locally, push in cloud); send queued traces at stop."""
-    setup_metrics("rag-api")
-    register_api_gauges(settings)
+    metrics.setup_metrics("rag-api")
+    metrics.register_api_gauges(settings)
     yield
     await close_async_chunk_stores()
-    shutdown_langfuse()
+    tracing.shutdown_langfuse()
 
 
 def parse_origins(raw: str) -> list[str]:
@@ -119,7 +105,7 @@ def _finish_request(request: Request, status_code: int, started: float) -> None:
         "request_completed", method=request.method, path=request.url.path,
         status_code=status_code, duration_ms=duration_ms,
     )
-    record_request(request.method, route_template(request), status_code, duration_ms)
+    metrics.record_request(request.method, route_template(request), status_code, duration_ms)
 
 
 def route_template(request: Request) -> str:

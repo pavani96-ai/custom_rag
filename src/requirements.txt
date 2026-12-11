@@ -48,5 +48,7 @@ sqlglot==30.38.0
 typesafe-sdk==0.7.6
 # Orchestration graphs: the RAG's route and multistep graphs and QueryMesh (src/agents).
 langgraph==1.2.25
+# QueryMesh run-state checkpoints in PostgreSQL (owner, 2026-12-09; built 2026-12-11).
+langgraph-checkpoint-postgres==3.3.0
 # QueryMesh arXiv feed parsing (src/agents/discovery).
 defusedxml==0.7.1

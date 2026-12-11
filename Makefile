@@ -116,9 +116,10 @@ ask:
 # evals/agent/report-$(AGENT_RUN)-$(MODE).json; grade it by hand, then summarize with
 # `python -m agents.evaluation.eval_report`. Real models: run it in a subagent, not in the main session.
 # Example: make agent-eval MODE=loop AGENT_RUN=20261210 COLLECTION_ID=<uuid>
+# MODE=mesh needs the worker services running first: make research-up.
 AGENT_RUN ?= $(shell date -u +%Y%m%d)
 agent-eval:
-	@test -n "$$COLLECTION_ID" -a -n "$(MODE)" || { echo 'Usage: make agent-eval MODE=direct|loop|discovery COLLECTION_ID=<uuid> [AGENT_RUN=name] [AGENT_ARGS="--ids L01,C02"]' >&2; exit 2; }
+	@test -n "$$COLLECTION_ID" -a -n "$(MODE)" || { echo 'Usage: make agent-eval MODE=direct|loop|discovery|mesh COLLECTION_ID=<uuid> [AGENT_RUN=name] [AGENT_ARGS="--ids L01,C02"]' >&2; exit 2; }
 	@$(COMPOSE) build --quiet agents >&2
 	$(COMPOSE) run --rm --no-deps -T -v $(CURDIR)/evals/agent:/evals/agent:ro --entrypoint python agents \
 		-m agents.evaluation.eval_cli /evals/agent/questions.json --mode $(MODE) --collection-id "$$COLLECTION_ID" $(AGENT_ARGS) \

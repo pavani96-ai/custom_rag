@@ -9,6 +9,7 @@ from fastapi.testclient import TestClient
 from app.api import auth, upload_pipeline
 from app.api.main import app
 from app.api.routes import get_db
+from app.db import jobs
 from app.db.jobs import RetryCandidate
 from app.workers import ingest
 
@@ -42,8 +43,8 @@ def queue(monkeypatch: pytest.MonkeyPatch) -> FakeTask:
         auth, "collection_membership", aresult(lambda conn, cid, uid: (str(uuid4()), "owner"))
     )
     monkeypatch.setattr(ingest, "index_document_task", task)
-    monkeypatch.setattr(ingest, "mark_published", aresult(lambda conn, job_id: None))
-    monkeypatch.setattr(ingest, "reset_for_retry", aresult(lambda conn, cid, cand: str(uuid4())))
+    monkeypatch.setattr(jobs, "mark_published", aresult(lambda conn, job_id: None))
+    monkeypatch.setattr(jobs, "reset_for_retry", aresult(lambda conn, cid, cand: str(uuid4())))
     return task
 
 
@@ -97,6 +98,6 @@ def test_concurrent_retry_returns_409(
     """When another request already moved the document on, this retry is refused."""
     cand = candidate("failed")
     use_candidate(monkeypatch, cand)
-    monkeypatch.setattr(ingest, "reset_for_retry", aresult(lambda conn, cid, c: None))
+    monkeypatch.setattr(jobs, "reset_for_retry", aresult(lambda conn, cid, c: None))
     assert retry(client, cand.document_id).status_code == 409
     assert queue.sent == []

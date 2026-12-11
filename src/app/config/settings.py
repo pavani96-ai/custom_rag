@@ -33,6 +33,8 @@ class Settings(BaseSettings):
     # Local Prometheus port. Each worker child serves this port plus its pool index.
     metrics_port: int = Field(9464, validation_alias="METRICS_PORT")
     log_level: str = Field("INFO", validation_alias="LOG_LEVEL")
+    # stderr for the command-line tools, which keep stdout for their JSON result.
+    log_stream: Literal["stdout", "stderr"] = Field("stdout", validation_alias="LOG_STREAM")
     redis_url: str = Field("redis://localhost:6379/0", validation_alias="REDIS_URL")
     database_url: str = Field("", validation_alias="DATABASE_URL")
     # Read-only role used to run dataset queries. Migration 0007 creates rag_readonly (NOLOGIN).
@@ -526,6 +528,18 @@ class Settings(BaseSettings):
     agent_injection_screen: bool = Field(True, validation_alias="AGENT_INJECTION_SCREEN")
     agent_max_tool_calls: int = Field(20, ge=1, validation_alias="AGENT_MAX_TOOL_CALLS")
     agent_max_cost_usd: float = Field(0.50, gt=0, validation_alias="AGENT_MAX_COST_USD")
+    # The gateway's exact-match answer cache in Redis (milestone 5): seconds an answer is kept
+    # (0 turns it off; at most a day, which is also how long cited passage text stays in Redis),
+    # seconds to wait for Redis before answering uncached, and the key prefix.
+    agent_cache_ttl_seconds: int = Field(
+        3600, ge=0, le=86400, validation_alias="AGENT_CACHE_TTL_SECONDS"
+    )
+    agent_cache_timeout_seconds: float = Field(
+        1.0, gt=0, validation_alias="AGENT_CACHE_TIMEOUT_SECONDS"
+    )
+    agent_cache_prefix: str = Field(
+        "qm:answer:", min_length=1, validation_alias="AGENT_CACHE_PREFIX"
+    )
     # Passages quoted in an agent answer, and characters of each.
     agent_answer_max_passages: int = Field(
         3, ge=1, le=10, validation_alias="AGENT_ANSWER_MAX_PASSAGES"
@@ -580,6 +594,26 @@ class Settings(BaseSettings):
     # Seconds to wait when the agents open their registry connection.
     agent_db_connect_timeout_seconds: int = Field(
         10, ge=1, validation_alias="AGENT_DB_CONNECT_TIMEOUT_SECONDS"
+    )
+    # QueryMesh conversation memory (owner, 2026-12-11), kept in the checkpointer: the last
+    # AGENT_HISTORY_TURNS question-and-answer pairs word for word (each answer cut at
+    # AGENT_HISTORY_ANSWER_CHARS), older ones folded by the small model into a rolling summary of
+    # at most AGENT_SUMMARY_MAX_WORDS words. 0 turns turns memory off. Needs AGENT_CHECKPOINTS.
+    agent_history_turns: int = Field(3, ge=0, validation_alias="AGENT_HISTORY_TURNS")
+    agent_history_answer_chars: int = Field(
+        600, ge=100, validation_alias="AGENT_HISTORY_ANSWER_CHARS"
+    )
+    agent_summary_max_words: int = Field(120, ge=20, validation_alias="AGENT_SUMMARY_MAX_WORDS")
+    # QueryMesh run-state checkpoints (owner, 2026-12-09): the gateway saves each question's graph
+    # state per step in the `agents` schema (AGENT_CHECKPOINTS=false turns it off). A checkpoint
+    # holds the question and passages, so a run older than AGENT_CHECKPOINT_TTL_DAYS is deleted by
+    # the scheduler. The pool is the connections the saver may open.
+    agent_checkpoints: bool = Field(True, validation_alias="AGENT_CHECKPOINTS")
+    agent_checkpoint_ttl_days: int = Field(
+        7, ge=1, validation_alias="AGENT_CHECKPOINT_TTL_DAYS"
+    )
+    agent_checkpoint_pool_size: int = Field(
+        4, ge=1, validation_alias="AGENT_CHECKPOINT_POOL_SIZE"
     )
     # Supervisor and workers (milestone 4). AGENT_WORKERS: "local" runs the five workers inside
     # the calling process (the CLI, evals, tests); "remote" calls them as services over MCP, and

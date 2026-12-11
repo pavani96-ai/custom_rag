@@ -7,18 +7,18 @@ never a document-search answer.
 
 from uuid import UUID
 
-import structlog
 from fastapi import HTTPException
 
 from app.config.settings import Settings
 from app.db.database import AsyncDb
+from app.observability.logs import get_logger
 from app.rag.providers.llm import build_plan_llm
 from app.rag.routing.classifier import table_for
 from app.rag.routing.datasets import table_aliases
 from app.rag.structured.table_query import answer_from_dataset, answer_from_datasets
 from app.schema.models import Answer, DatasetSummary, RouteDecision
 
-logger = structlog.get_logger(__name__)
+logger = get_logger(__name__)
 
 
 TABLE_FAILED = (

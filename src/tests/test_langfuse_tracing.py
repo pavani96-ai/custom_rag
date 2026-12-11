@@ -99,3 +99,33 @@ async def test_a_failed_or_cut_stream_ends_the_trace_as_an_error(
     root = _spans(exporter)["chat-turn"]
     assert root.attributes[LEVEL] == "ERROR"
     assert root.attributes["langfuse.observation.status_message"] == message
+
+
+class FakeSpan:
+    """A span with a scope name, a span name, and the attributes set on it."""
+
+    def __init__(self, scope: str, name: str) -> None:
+        """Keep the scope and name."""
+        self.instrumentation_scope = type("Scope", (), {"name": scope})()
+        self.name = name
+        self.attributes: dict[str, str] = {}
+
+    def set_attribute(self, key: str, value: str) -> None:
+        """Record one attribute."""
+        self.attributes[key] = value
+
+
+def test_agent_spans_are_exported_and_typed() -> None:
+    """Spans of tracers named `agents.*` pass the export filter and get an observation type."""
+    worker = FakeSpan("agents.workers.runtime.execution", "worker.grader.grade")
+    node = FakeSpan("agents.middleware.node", "node.retrieve")
+    other = FakeSpan("agents.cache.answer_cache", "agent.cache")
+    processor = tracing.AgentObservationProcessor()
+
+    for span in (worker, node, other):
+        processor.on_start(span)  # type: ignore[arg-type]
+
+    assert tracing.export_span(worker)  # type: ignore[arg-type]
+    assert worker.attributes[tracing.OBSERVATION_TYPE] == "agent"
+    assert node.attributes[tracing.OBSERVATION_TYPE] == "chain"
+    assert other.attributes == {}

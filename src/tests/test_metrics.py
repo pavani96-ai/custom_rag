@@ -56,3 +56,24 @@ def test_server_error_increments_error_counter(monkeypatch) -> None:  # type: ig
     [error] = data_points(reader, "rag_request_errors")
     assert error.value == 1
     assert error.attributes["http.response.status_class"] == "5xx"
+
+
+def test_agent_metrics_use_bounded_labels(monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    """Agent counters carry outcomes, workers, and status classes; a transport failure has none."""
+    reader = in_memory_metrics(monkeypatch)
+
+    metrics_module.record_agent_question("steps", 4200.0, 7)
+    metrics_module.record_agent_worker("grader", "grade", "mcp", "budget", 12.0)
+    metrics_module.record_agent_http("rag", "search", None, 30.0)
+    metrics_module.record_agent_http("arxiv", "query", 503, 30.0)
+
+    [question] = data_points(reader, "agent_questions")
+    assert question.attributes == {"outcome": "steps"}
+    [steps] = data_points(reader, "agent_question_steps")
+    assert steps.sum == 7
+    [worker] = data_points(reader, "agent_worker_calls")
+    assert worker.attributes == {
+        "worker": "grader", "skill": "grade", "transport": "mcp", "outcome": "budget",
+    }
+    classes = {p.attributes["status_class"] for p in data_points(reader, "agent_http_calls")}
+    assert classes == {"transport", "5xx"}

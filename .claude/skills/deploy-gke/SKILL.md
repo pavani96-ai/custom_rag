@@ -1,6 +1,7 @@
 ---
 name: deploy-gke
 description: Use when building an image, changing Terraform or Kubernetes manifests for GKE, deploying to cloud, or rolling back a release. Triggers on deploy, terraform, GKE, image tag, or rollback.
+disable-model-invocation: true
 ---
 
 # Deploy to GKE

@@ -19,7 +19,6 @@ from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 
-import structlog
 from nemoguardrails import LLMRails, RailsConfig
 from nemoguardrails.rails.llm.options import RailStatus, RailType
 from typesafe_sdk import Choice
@@ -27,6 +26,7 @@ from typesafe_sdk import Choice
 from app.config.settings import Settings
 from app.guardrails.leaks import has_leak
 from app.guardrails.provider import register_guard_provider
+from app.observability.logs import get_logger
 from app.observability.metrics import llm_stage, record_call
 from app.observability.tracing import record_step, timed_stage
 from app.rag.prompts.prompts import ANSWER_RAIL_CRITERIA, ANSWER_RAIL_INSTRUCTIONS
@@ -34,7 +34,7 @@ from app.rag.providers.typesafe import open_rail_client
 from app.schema.models import AnswerRailAnswers
 from app.utils.fingerprint import fingerprint
 
-logger = structlog.get_logger(__name__)
+logger = get_logger(__name__)
 
 CONFIG_DIR = Path(__file__).parent / "config"
 

@@ -1,11 +1,12 @@
 """Tests for the health endpoint, request IDs, and JSON log lines. No real services are called."""
 
 import json
+from types import SimpleNamespace
 
 from fastapi.testclient import TestClient
 
 from app.api.main import app
-from app.observability import configure_logging
+from app.observability import configure_logging, get_logger, logs
 
 client = TestClient(app)
 
@@ -45,3 +46,26 @@ def test_request_that_raises_is_logged_as_500(capsys) -> None:  # type: ignore[n
     record = find_json_log(capsys.readouterr().out, "request_completed")
     assert record["status_code"] == 500
     assert record["path"] == "/test-boom"
+
+
+def test_get_logger_made_before_configure_logs_json(capsys) -> None:  # type: ignore[no-untyped-def]
+    """A module logger made at import time writes JSON once configure_logging has run."""
+    early = get_logger("tests.early")
+    configure_logging("INFO")
+    early.info("early_logger_event", count=2)
+    record = find_json_log(capsys.readouterr().out, "early_logger_event")
+    assert record["count"] == 2
+
+
+def test_get_logger_sets_logging_up_from_settings_and_log_stream(capsys, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    """The first get_logger call configures logging; LOG_STREAM=stderr keeps stdout clean."""
+    fake = SimpleNamespace(log_level="INFO", google_cloud_project="", log_stream="stderr")
+    monkeypatch.setattr(logs, "get_settings", lambda: fake)
+    monkeypatch.setattr(logs, "_configured", False)
+    try:
+        get_logger("tests.stream").info("stream_event")
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert find_json_log(captured.err, "stream_event")["level"] == "info"
+    finally:
+        configure_logging("INFO")

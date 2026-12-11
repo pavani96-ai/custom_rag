@@ -6,8 +6,8 @@ import httpx
 import pytest
 from agent_fixtures import COLLECTION_ID
 
-from agents.llm.factory import ResearchModels
 from agents.llm.prompts import CHAT_REPLIES, INJECTION_BLOCKED
+from agents.llm.schemas import ResearchModels
 from agents.retrieval.factory import build_rag_client
 from agents.screening.chat_patterns import chat_kind, is_catalog_question
 from agents.screening.injection_patterns import matching_category

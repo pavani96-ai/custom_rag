@@ -15,6 +15,7 @@ from agents.papers.arxiv.client import ArxivClient
 from agents.papers.arxiv.factory import build_arxiv_client
 from agents.papers.arxiv.models import ArxivPaper
 from agents.papers.registry import PaperRegistry
+from agents.papers.schemas import PaperRecord
 from app.config.settings import Settings
 
 
@@ -38,6 +39,12 @@ class Registry(Protocol):
 
     async def queued_today(self) -> int:
         """Return how many papers questions queued in the last day."""
+        ...
+
+    async def status_of(
+        self, arxiv_id: str, collection_id: UUID, version: int | None
+    ) -> list[PaperRecord]:
+        """Return the paper's rows for the collection, newest version first."""
         ...
 
     async def queue(self, papers: list[ArxivPaper], collection_id: UUID) -> list[ArxivPaper]:

@@ -19,17 +19,10 @@ from route_patches import patch_routes
 from app.api import answer_pipeline, auth, routes
 from app.api.main import app
 from app.guardrails.refusals import ANSWER_REFUSAL
-from app.rag.prompts.prompts import (
-    GENERATION_UNAVAILABLE,
-)
+from app.rag.prompts import prompts
 from app.rag.storage.document_storage import LocalStorage
 from app.schema.models import CitedPassage, Passage
-from app.utils.chat_stream import (
-    CitationMarkerFilter,
-    citations_are_valid,
-    cited_ids,
-    strip_citation_markers,
-)
+from app.utils import chat_stream
 
 pytestmark = pytest.mark.anyio
 NO_RAILS = Mock(guardrails_enabled=False)
@@ -64,17 +57,17 @@ def parse_events(body: str) -> list[tuple[str, dict]]:
 
 def test_cited_ids_are_distinct_and_in_order() -> None:
     """Repeated markers count once, and order follows the answer text."""
-    assert cited_ids("First [2], then [1], and [2] again.") == [2, 1]
-    assert cited_ids("Both [1, 2] and [3][1].") == [1, 2, 3]
-    assert cited_ids("No citations here.") == []
+    assert chat_stream.cited_ids("First [2], then [1], and [2] again.") == [2, 1]
+    assert chat_stream.cited_ids("Both [1, 2] and [3][1].") == [1, 2, 3]
+    assert chat_stream.cited_ids("No citations here.") == []
 
 
 def test_citations_must_refer_to_supplied_passages() -> None:
     """IDs outside 1..count are rejected."""
-    assert citations_are_valid([1, 2], 2)
-    assert citations_are_valid([], 0)
-    assert not citations_are_valid([3], 2)
-    assert not citations_are_valid([0], 2)
+    assert chat_stream.citations_are_valid([1, 2], 2)
+    assert chat_stream.citations_are_valid([], 0)
+    assert not chat_stream.citations_are_valid([3], 2)
+    assert not chat_stream.citations_are_valid([0], 2)
 
 
 async def test_turn_streams_deltas_then_saves_cited_turn(monkeypatch) -> None:  # type: ignore[no-untyped-def]
@@ -166,7 +159,7 @@ async def test_gemini_failure_reports_error_without_saving(monkeypatch) -> None:
                 )
             )
         )
-        assert parse_events(body)[-1] == ("error", {"detail": GENERATION_UNAVAILABLE})
+        assert parse_events(body)[-1] == ("error", {"detail": prompts.GENERATION_UNAVAILABLE})
         persist.assert_not_called()
 
 
@@ -192,12 +185,12 @@ def test_chat_stream_rejects_unknown_collection(client: TestClient, monkeypatch)
 def test_strip_citation_markers_removes_markers_and_spaces_before_them() -> None:
     """Markers such as [1] and [2, 3] disappear with the space before them; other brackets stay."""
     text = "A fact [1]. Next [2, 3] item [x]."
-    assert strip_citation_markers(text) == "A fact. Next item [x]."
+    assert chat_stream.strip_citation_markers(text) == "A fact. Next item [x]."
 
 
 def test_marker_filter_drops_a_marker_split_across_deltas() -> None:
     """A marker that arrives in pieces is removed, and its leading space goes with it."""
-    marker_filter = CitationMarkerFilter()
+    marker_filter = chat_stream.CitationMarkerFilter()
     pieces = ["The sky is blue", " [", "1", "]."]
     visible = "".join(marker_filter.feed(piece) for piece in pieces) + marker_filter.flush()
     assert visible == "The sky is blue."

@@ -20,33 +20,16 @@ from test_agent_ingestion import FakeRegistry, paper
 from test_agent_rag_client import Recorder
 from test_agent_research import ScriptedLlm, grade, models
 
-from agents.llm.client import ModelOutputError
+from agents.exceptions import BudgetExceededError, ModelOutputError, RagError, WorkerError
 from agents.llm.schemas import ArxivQuery, DraftAnswer, RouteChoice
-from agents.middleware.limits import BudgetExceededError
 from agents.papers.discovery import Discovery
 from agents.retrieval.auth import user_token_scope
-from agents.retrieval.client import RagError
 from agents.retrieval.factory import build_rag_client
-from agents.supervisor.research import (
-    ResearchDone,
-    ResearchStatus,
-    build_research_graph,
-    build_supervisor_graph,
-    stream_research,
-)
-from agents.workers.contracts import (
-    GRADE,
-    SEARCH,
-    SKILLS,
-    Budget,
-    FindReport,
-    FindTask,
-    GradeTask,
-    SearchTask,
-    SkillSpec,
-)
+from agents.supervisor.research import build_research_graph, build_supervisor_graph, stream_research
+from agents.supervisor.schemas import ResearchDone, ResearchStatus
+from agents.workers import contracts
 from agents.workers.directory import WORKER_NAMES, worker_url
-from agents.workers.runtime import WorkerError, failure_of, raise_failure
+from agents.workers.runtime import failure_of, raise_failure
 from agents.workers.services.discovery import DiscoveryWorker
 from agents.workers.services.grader import GraderWorker
 from agents.workers.services.ingestion import IngestionWorker
@@ -59,7 +42,7 @@ from app.config.settings import Settings
 
 pytestmark = pytest.mark.anyio
 COLLECTION = UUID(COLLECTION_ID)
-BUDGET = Budget(tool_calls_left=20, cost_left_usd=0.5)
+BUDGET = contracts.Budget(tool_calls_left=20, cost_left_usd=0.5)
 
 
 class HostRouter(httpx.AsyncBaseTransport):
@@ -91,7 +74,7 @@ async def worker_services(
         "grader": GraderWorker(grader, settings, peers).skills(),
         "synthesizer": SynthesizerWorker(writer, settings).skills(),
         "discovery": DiscoveryWorker(discovery, grader, settings, peers).skills(),
-        "ingestion": IngestionWorker(discovery.open_registry, settings).skills(),
+        "ingestion": IngestionWorker(discovery, settings).skills(),
     }
     async with AsyncExitStack() as stack:
         for name in WORKER_NAMES:
@@ -135,8 +118,8 @@ def descends_from(
 
 def test_every_skill_is_declared_once_for_a_known_worker() -> None:
     """Names are unique and each skill belongs to a worker in the registry."""
-    assert len({spec.name for spec in SKILLS}) == len(SKILLS)
-    assert {spec.worker for spec in SKILLS} <= set(WORKER_NAMES)
+    assert len({spec.name for spec in contracts.SKILLS}) == len(contracts.SKILLS)
+    assert {spec.worker for spec in contracts.SKILLS} <= set(WORKER_NAMES)
 
 
 def test_a_failure_crosses_a_transport_and_is_raised_again_as_its_own_type() -> None:
@@ -167,7 +150,10 @@ async def test_a_worker_serves_its_agent_card_and_health(agent_settings: Setting
             health = (await http.get("/health")).json()
     names = {skill["id"] for skill in card["skills"]}
     assert card["name"] == "querymesh-grader" and card["url"] == "http://127.0.0.1:8202/"
-    assert names == {"grade_passages", "rewrite_query", "classify_question"}
+    assert names == {
+        "grade_passages", "rewrite_query", "classify_question", "condense_question",
+        "summarize_history",
+    }
     assert health == {"status": "ok", "worker": "grader"}
 
 
@@ -178,8 +164,8 @@ async def test_the_supervisor_calls_a_skill_as_an_mcp_tool(agent_settings: Setti
         agent_settings, search_rag(seen), ScriptedLlm(), ScriptedLlm(), idle_discovery()
     ) as router:
         mesh = RemoteMesh(agent_settings, transport=router)
-        task = SearchTask(budget=BUDGET, collection_id=COLLECTION, query="crag", top_k=5)
-        report = await mesh.call(SEARCH, task)
+        task = contracts.SearchTask(budget=BUDGET, collection_id=COLLECTION, query="crag", top_k=5)
+        report = await mesh.call(contracts.SEARCH, task)
     assert [p.page for p in report.passages] == [1]
     assert seen[0].url.path == f"/collections/{COLLECTION}/search"
 
@@ -192,10 +178,10 @@ async def test_the_callers_token_reaches_the_rag_through_the_worker(
     async with worker_services(
         agent_settings, search_rag(seen), ScriptedLlm(), ScriptedLlm(), idle_discovery()
     ) as router:
-        task = SearchTask(budget=BUDGET, collection_id=COLLECTION, query="crag", top_k=5)
+        task = contracts.SearchTask(budget=BUDGET, collection_id=COLLECTION, query="crag", top_k=5)
         with user_token_scope("user-token"):
-            await RemoteMesh(agent_settings, transport=router).call(SEARCH, task)
-        await RemoteMesh(agent_settings, transport=router).call(SEARCH, task)
+            await RemoteMesh(agent_settings, transport=router).call(contracts.SEARCH, task)
+        await RemoteMesh(agent_settings, transport=router).call(contracts.SEARCH, task)
     assert seen[0].headers["authorization"] == "Bearer user-token"
     assert "authorization" not in seen[1].headers
 
@@ -208,9 +194,9 @@ async def test_a_rag_error_in_a_worker_is_raised_with_its_status(
     async with worker_services(
         agent_settings, refused, ScriptedLlm(), ScriptedLlm(), idle_discovery()
     ) as router:
-        task = SearchTask(budget=BUDGET, collection_id=COLLECTION, query="crag", top_k=5)
+        task = contracts.SearchTask(budget=BUDGET, collection_id=COLLECTION, query="crag", top_k=5)
         with pytest.raises(RagError) as raised:
-            await RemoteMesh(agent_settings, transport=router).call(SEARCH, task)
+            await RemoteMesh(agent_settings, transport=router).call(contracts.SEARCH, task)
     assert raised.value.status_code == 403
 
 
@@ -221,10 +207,10 @@ async def test_a_task_with_no_budget_is_refused_over_mcp(agent_settings: Setting
     async with worker_services(
         agent_settings, search_rag(seen), ScriptedLlm(), ScriptedLlm(), idle_discovery()
     ) as router:
-        broke = Budget(tool_calls_left=0, cost_left_usd=0.5)
-        task = SearchTask(budget=broke, collection_id=COLLECTION, query="crag", top_k=5)
+        broke = contracts.Budget(tool_calls_left=0, cost_left_usd=0.5)
+        task = contracts.SearchTask(budget=broke, collection_id=COLLECTION, query="crag", top_k=5)
         with pytest.raises(BudgetExceededError) as raised:
-            await RemoteMesh(agent_settings, transport=router).call(SEARCH, task)
+            await RemoteMesh(agent_settings, transport=router).call(contracts.SEARCH, task)
     assert raised.value.cap == "tool_calls" and seen == []
 
 
@@ -234,9 +220,9 @@ async def test_a_worker_that_is_down_is_a_clear_error(agent_settings: Settings) 
         agent_settings, search_rag([]), ScriptedLlm(), ScriptedLlm(), idle_discovery(),
         skip=("retrieval",),
     ) as router:
-        task = SearchTask(budget=BUDGET, collection_id=COLLECTION, query="crag", top_k=5)
+        task = contracts.SearchTask(budget=BUDGET, collection_id=COLLECTION, query="crag", top_k=5)
         with pytest.raises(WorkerError, match="retrieval worker did not answer"):
-            await RemoteMesh(agent_settings, transport=router).call(SEARCH, task)
+            await RemoteMesh(agent_settings, transport=router).call(contracts.SEARCH, task)
 
 
 async def test_the_grader_delegates_to_discovery_over_a2a(agent_settings: Settings) -> None:
@@ -249,13 +235,14 @@ async def test_the_grader_delegates_to_discovery_over_a2a(agent_settings: Settin
         agent_settings, search_rag([]), grader, ScriptedLlm(), discovery
     ) as router:
         passages = (await RemoteMesh(agent_settings, transport=router).call(
-            SEARCH, SearchTask(budget=BUDGET, collection_id=COLLECTION, query="q", top_k=5)
+            contracts.SEARCH,
+            contracts.SearchTask(budget=BUDGET, collection_id=COLLECTION, query="q", top_k=5),
         )).passages
-        task = GradeTask(
+        task = contracts.GradeTask(
             budget=BUDGET, collection_id=COLLECTION, question="What is CRAG?", passages=passages,
             can_discover=True,
         )
-        report = await RemoteMesh(agent_settings, transport=router).call(GRADE, task)
+        report = await RemoteMesh(agent_settings, transport=router).call(contracts.GRADE, task)
     assert report.delegated and report.pending_papers == ["A Paper"]
     assert report.tool_calls_used == 2 and report.cost_usd == pytest.approx(0.02)
     assert [p.arxiv_id for p in registry.queued] == ["2411.00002"]
@@ -271,13 +258,14 @@ async def test_a_peer_that_is_down_costs_the_delegation_not_the_grade(
         skip=("discovery",),
     ) as router:
         passages = (await RemoteMesh(agent_settings, transport=router).call(
-            SEARCH, SearchTask(budget=BUDGET, collection_id=COLLECTION, query="q", top_k=5)
+            contracts.SEARCH,
+            contracts.SearchTask(budget=BUDGET, collection_id=COLLECTION, query="q", top_k=5),
         )).passages
-        task = GradeTask(
+        task = contracts.GradeTask(
             budget=BUDGET, collection_id=COLLECTION, question="q", passages=passages,
             can_discover=True,
         )
-        report = await RemoteMesh(agent_settings, transport=router).call(GRADE, task)
+        report = await RemoteMesh(agent_settings, transport=router).call(contracts.GRADE, task)
     assert report.delegated and report.pending_papers == []
     assert "discovery worker did not answer" in (report.peer_error or "")
     assert [p.page for p in report.relevant] == [1]
@@ -289,8 +277,10 @@ async def test_a_bad_a2a_task_is_refused(agent_settings: Settings) -> None:
         agent_settings, search_rag([]), ScriptedLlm(), ScriptedLlm(), idle_discovery()
     ) as router:
         peers = A2aPeers(agent_settings, transport=router)
-        bad = SkillSpec("discovery", "no_such_skill", "d", FindTask, FindReport)
-        task = FindTask(budget=BUDGET, collection_id=COLLECTION, question="q")
+        bad = contracts.SkillSpec(
+            "discovery", "no_such_skill", "d", contracts.FindTask, contracts.FindReport
+        )
+        task = contracts.FindTask(budget=BUDGET, collection_id=COLLECTION, question="q")
         with pytest.raises(WorkerError, match="refused"):
             await peers.call(bad, task)
 

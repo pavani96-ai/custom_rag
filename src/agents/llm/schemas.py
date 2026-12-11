@@ -4,9 +4,13 @@ Each reply is validated with these models before it enters the graph state. The 
 data from a model that has read user text and passages: it is never logged.
 """
 
-from typing import Literal
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
+
+if TYPE_CHECKING:  # client.py imports this module, so a runtime import would be circular
+    from agents.llm.client import AgentLlm
 
 
 class PassageGrade(BaseModel):
@@ -38,6 +42,22 @@ class QueryRewrite(BaseModel):
     query: str = Field(min_length=1)  # the length cap is AGENT_REWRITE_MAX_CHARS, checked in code
 
 
+class StandaloneQuestion(BaseModel):
+    """A follow-up question rewritten so it stands on its own."""
+
+    model_config = ConfigDict(frozen=True)
+
+    question: str = Field(min_length=1)  # the length cap is AGENT_REWRITE_MAX_CHARS, in code
+
+
+class HistorySummary(BaseModel):
+    """The rolling summary of the older turns of a conversation."""
+
+    model_config = ConfigDict(frozen=True)
+
+    summary: str = Field(min_length=1)  # the word cap is AGENT_SUMMARY_MAX_WORDS, in code
+
+
 class ArxivQuery(BaseModel):
     """Keywords for an arXiv search for the papers the passages did not cover."""
 
@@ -61,3 +81,19 @@ class RouteChoice(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     route: Literal["lookup", "research"]
+
+
+@dataclass(frozen=True)
+class ResearchModels:
+    """The two models of the graded loop: a small one to grade and rewrite, one to answer."""
+
+    grader: "AgentLlm"
+    writer: "AgentLlm"
+
+
+@dataclass(frozen=True)
+class Reply[T: BaseModel]:
+    """A validated model reply and the USD the call cost (0 when the model reports no tokens)."""
+
+    value: T
+    cost_usd: float

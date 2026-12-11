@@ -13,7 +13,6 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Literal
 from uuid import UUID
 
-import structlog
 from fastapi import HTTPException
 from llama_index.core import PromptTemplate, SummaryIndex
 from llama_index.core.base.response.schema import AsyncStreamingResponse
@@ -26,13 +25,10 @@ from app.config.settings import Settings
 from app.db.database import AsyncDb
 from app.db.document_summaries import cached_summary, store_summary
 from app.guardrails.untrusted import user_question
+from app.observability.logs import get_logger
 from app.observability.metrics import llm_stage, record_summary_cache
 from app.observability.tracing import timed_stage
-from app.rag.prompts.prompts import (
-    GENERIC_SUMMARY_QUESTION,
-    SUMMARY_FOCUS_PROMPT,
-    SUMMARY_INSTRUCTIONS,
-)
+from app.rag.prompts import prompts
 from app.rag.providers.llm import ajson_chat, build_llm
 from app.rag.routing.classifier import document_for
 from app.rag.storage.chunk_store import get_async_chunk_store
@@ -41,7 +37,7 @@ from app.schema.models import Answer, DocumentSummary, RouteDecision, SummaryFoc
 from app.utils.chat_stream import raise_in_stream, text_stream
 from app.utils.fingerprint import fingerprint_parts
 
-logger = structlog.get_logger(__name__)
+logger = get_logger(__name__)
 
 
 # Owner (2026-12-07): a summary is a short overview of the whole document, not a section-by-section
@@ -52,7 +48,7 @@ logger = structlog.get_logger(__name__)
 # tree_summarize fills {context_str} with document text, or with earlier partial answers when the
 # document needed several prompts; {query_str} is the wrapped question.
 SUMMARY_TEMPLATE = PromptTemplate(
-    SUMMARY_INSTRUCTIONS
+    prompts.SUMMARY_INSTRUCTIONS
     + "\n\nThe context is the document's text in order, or answers that each cover one "
     "part of it, in order.\n\nContext:\n{context_str}\n\nQuestion: {query_str}\n\nAnswer:"
 )
@@ -133,7 +129,9 @@ def summary_identity(texts: list[str], model: str) -> str:
 
 async def summary_focus(settings: Settings, question: str, filename: str) -> Focus:
     """Return off_topic, generic, or focused for a summary question ("focused" on failure)."""
-    prompt = SUMMARY_FOCUS_PROMPT.format(filename=filename, question=user_question(question))
+    prompt = prompts.SUMMARY_FOCUS_PROMPT.format(
+        filename=filename, question=user_question(question)
+    )
     try:
         with timed_stage("summary_focus"), llm_stage("summary_focus"):
             llm = build_llm(settings, model=settings.gemini_summary_model)
@@ -162,7 +160,7 @@ async def generic_summary(
     if cached is not None:
         logger.info("summary_cache_hit", document_id=document_id)
         return cached
-    text = await summarize(GENERIC_SUMMARY_QUESTION)
+    text = await summarize(prompts.GENERIC_SUMMARY_QUESTION)
     try:
         await store_summary(db, document_id, identity, model, text)
     except Exception:

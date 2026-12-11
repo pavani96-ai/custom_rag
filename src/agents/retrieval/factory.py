@@ -5,13 +5,7 @@ import functools
 import httpx
 
 from agents.middleware.retry import RetryPolicy
-from agents.retrieval.auth import (
-    GoogleIdTokenProvider,
-    NoToken,
-    TokenProvider,
-    UserTokenFirst,
-    impersonated_id_token_credentials,
-)
+from agents.retrieval import auth
 from agents.retrieval.client import RagClient
 from app.config.settings import Settings
 
@@ -32,7 +26,7 @@ def build_rag_client(
     http = httpx.AsyncClient(
         base_url=str(settings.rag_base_url), timeout=timeout, transport=transport
     )
-    return RagClient(http, retry_policy(settings), UserTokenFirst(token_provider(settings)))
+    return RagClient(http, retry_policy(settings), auth.UserTokenFirst(token_provider(settings)))
 
 
 def retry_policy(settings: Settings) -> RetryPolicy:
@@ -44,17 +38,17 @@ def retry_policy(settings: Settings) -> RetryPolicy:
     )
 
 
-def token_provider(settings: Settings) -> TokenProvider:
+def token_provider(settings: Settings) -> auth.TokenProvider:
     """Return no token locally, and an impersonated Google ID token in cloud mode."""
     if not settings.is_cloud:
-        return NoToken()
+        return auth.NoToken()
     if not settings.rag_id_token_audience or not settings.rag_service_account:
         raise ValueError(
             "Cloud mode needs RAG_ID_TOKEN_AUDIENCE and RAG_SERVICE_ACCOUNT to call the RAG."
         )
     build = functools.partial(
-        impersonated_id_token_credentials,
+        auth.impersonated_id_token_credentials,
         settings.rag_id_token_audience,
         settings.rag_service_account,
     )
-    return GoogleIdTokenProvider(build)
+    return auth.GoogleIdTokenProvider(build)

@@ -14,7 +14,6 @@ second chunk that names the same entity would get no link. MentionRecorder remem
 import re
 from typing import Any
 
-import structlog
 from llama_index.core import PropertyGraphIndex
 from llama_index.core.graph_stores.types import KG_NODES_KEY, KG_RELATIONS_KEY
 from llama_index.core.indices.property_graph import SimpleLLMPathExtractor
@@ -23,20 +22,16 @@ from llama_index.graph_stores.neo4j.neo4j_property_graph import BASE_ENTITY_LABE
 from pydantic import PrivateAttr
 
 from app.config.settings import Settings
+from app.observability.logs import get_logger
 from app.observability.metrics import llm_stage
 from app.observability.tracing import timed_stage
 from app.rag.providers.embedder import VertexEmbedder
 from app.rag.providers.llm import VertexLlamaEmbedding, build_llm
+from app.rag.storage import graph_store
 from app.rag.storage.chunk_store import ChunkStore
-from app.rag.storage.graph_store import (
-    delete_document_graph,
-    get_graph_store,
-    save_identity,
-    stored_identity,
-)
 from app.utils.fingerprint import fingerprint, fingerprint_parts
 
-logger = structlog.get_logger(__name__)
+logger = get_logger(__name__)
 LINK_BATCH = 500
 # Bump when the extraction settings or the entity naming below change, so graphs rebuild.
 GRAPH_VERSION = "2"
@@ -127,7 +122,7 @@ def chunk_nodes(
 
 def link_mentions(settings: Settings, pairs: list[tuple[str, str]]) -> None:
     """Write a MENTIONS link from each chunk to each entity it names (idempotent)."""
-    store = get_graph_store(settings)
+    store = graph_store.get_graph_store(settings)
     rows = [{"chunk": chunk_id, "entity": entity_id} for chunk_id, entity_id in pairs]
     for start in range(0, len(rows), LINK_BATCH):
         store.structured_query(
@@ -168,11 +163,11 @@ def build_document_graph(
     chunks = chunk_store.all_chunks(document_id, skip_references=True)
     if not chunks:
         return "no_chunks"
-    store = get_graph_store(settings)
+    store = graph_store.get_graph_store(settings)
     identity = graph_identity(chunks, graph_model(settings), settings.graph_max_paths_per_chunk)
-    if stored_identity(store, document_id) == identity:
+    if graph_store.stored_identity(store, document_id) == identity:
         return "unchanged"
-    delete_document_graph(store, document_id)
+    graph_store.delete_document_graph(store, document_id)
     recorder = MentionRecorder()
     extractor = SimpleLLMPathExtractor(
         llm=build_llm(settings, model=graph_model(settings)),
@@ -194,6 +189,6 @@ def build_document_graph(
         )
     link_mentions(settings, recorder.pairs)
     embed_entities(store, passage, [name for _, name in recorder.pairs], settings.embed_batch_size)
-    save_identity(store, document_id, identity)
+    graph_store.save_identity(store, document_id, identity)
     logger.info("graph_built", document_id=document_id, chunks=len(chunks))
     return "built"

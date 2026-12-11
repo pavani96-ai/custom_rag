@@ -9,18 +9,19 @@ AGENT_QUEUE_STALE_SECONDS.
 
 from uuid import UUID, uuid4
 
-import structlog
 from opentelemetry import trace
 
 from agents.papers.arxiv.factory import build_arxiv_client
 from agents.papers.arxiv.models import ArxivPaper
-from agents.papers.ingestion import IngestOutcome, ingest_papers
+from agents.papers.ingestion import ingest_papers
 from agents.papers.registry import PaperRegistry
+from agents.papers.schemas import IngestOutcome
 from agents.retrieval.factory import build_rag_client
 from app.config.settings import Settings
+from app.observability.logs import get_logger
 from app.observability.tracing import current_trace_id
 
-logger = structlog.get_logger(__name__)
+logger = get_logger(__name__)
 tracer = trace.get_tracer(__name__)
 
 

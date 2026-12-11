@@ -11,19 +11,16 @@ import json
 import sys
 from uuid import UUID
 
-import structlog
-
-from agents.llm.client import ModelOutputError
-from agents.llm.factory import ModelNotConfiguredError
-from agents.retrieval.client import RagError
+from agents.exceptions import ModelOutputError, RagError
 from agents.supervisor.research import answer_research_question, build_supervisor_graph
 from agents.workers.wiring import build_mesh
+from app.config.gemini import ModelNotConfiguredError
 from app.config.settings import Settings, get_settings
-from app.observability.logs import configure_logging
+from app.observability import tracing
+from app.observability.logs import get_logger
 from app.observability.metrics import install_usage_logging
-from app.observability.tracing import configure_tracing
 
-logger = structlog.get_logger(__name__)
+logger = get_logger(__name__)
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
@@ -37,9 +34,14 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 async def run(question: str, collection_id: UUID, settings: Settings) -> dict[str, object]:
     """Answer the question and return the JSON-ready result."""
     setup = build_mesh(settings)
+    metadata = {"collection_id": str(collection_id)}
     try:
         graph = build_supervisor_graph(setup.mesh, settings, setup.can_discover)
-        trace_id, answer = await answer_research_question(graph, question, collection_id, settings)
+        with tracing.job_trace("ask", {"question": question}, metadata=metadata) as step:
+            trace_id, answer = await answer_research_question(
+                graph, question, collection_id, settings
+            )
+            step.finish({"answer": answer.text, "limited_by": answer.limited_by})
     finally:
         await setup.aclose()
     return {"trace_id": trace_id, "answer": answer.model_dump(mode="json")}
@@ -49,8 +51,8 @@ def main(argv: list[str] | None = None) -> int:
     """Run the command and return its exit code."""
     args = parse_args(sys.argv[1:] if argv is None else argv)
     settings = get_settings()
-    configure_logging(settings.log_level, stream=sys.stderr)
-    configure_tracing("agents-cli")
+    tracing.configure_tracing("agents-cli")
+    tracing.configure_langfuse(settings)
     install_usage_logging()
     collection_id = args.collection_id or settings.rag_collection_id
     if collection_id is None:
@@ -66,6 +68,8 @@ def main(argv: list[str] | None = None) -> int:
         logger.error("question_failed", error=type(exc).__name__)
         sys.stderr.write(f"{exc}\n")
         return 1
+    finally:
+        tracing.shutdown_langfuse()
     sys.stdout.write(json.dumps(result, indent=2, ensure_ascii=False) + "\n")
     return 0
 

@@ -9,7 +9,6 @@ import json
 from collections.abc import AsyncIterator
 from uuid import UUID
 
-import structlog
 from fastapi import HTTPException
 from llama_index.core.base.llms.types import ChatResponse
 from llama_index.llms.google_genai import GoogleGenAI
@@ -22,44 +21,26 @@ from app.db.conversations import collection_prompt_settings
 from app.db.database import AsyncDb
 from app.exception_handling.exceptions import EmbeddingError, RerankError
 from app.guardrails.untrusted import drop_excluded, model_text
+from app.observability.logs import get_logger
 from app.observability.metrics import llm_stage, record_provider_error
 from app.observability.tracing import timed_stage
-from app.rag.prompts.prompts import (
-    GENERATION_UNAVAILABLE,
-    INSUFFICIENT_EVIDENCE,
-    QUESTION_SPLIT_PROMPT,
-    SEARCH_UNAVAILABLE,
-    SYSTEM_INSTRUCTION,
-    with_style,
-)
+from app.rag.prompts import prompts
 from app.rag.providers.embedder import Embedder
 from app.rag.providers.llm import GENERATION_ERRORS, ajson_chat, build_llm, make_messages
 from app.rag.providers.reranker import VERTEX_RANK_PROVIDER
-from app.rag.retrieval.retrieval import (
-    fused_search,
-    rerank_part_searches,
-    rerank_passages,
-    to_passage,
-)
+from app.rag.retrieval import retrieval
 from app.rag.storage.chunk_store import get_async_chunk_store
-from app.schema.models import (
-    Answer,
-    CitedPassage,
-    GeneratedAnswer,
-    Passage,
-    QuestionParts,
-    SearchIn,
-)
+from app.schema import models
 from app.utils.chat_stream import stream_answer, strip_citation_markers
 from app.utils.concurrency import gather_all
 
-logger = structlog.get_logger(__name__)
+logger = get_logger(__name__)
 
 
 async def search_passages(
-    db: AsyncDb, collection_id: UUID, body: SearchIn, embedder: Embedder,
+    db: AsyncDb, collection_id: UUID, body: models.SearchIn, embedder: Embedder,
     settings: Settings,
-) -> list[Passage]:
+) -> list[models.Passage]:
     """Rank passages from ready documents in the collection. 503 when search is unavailable.
 
     body.document_id narrows the search to that ready document.
@@ -83,13 +64,13 @@ async def search_passages(
             "provider_failed", stage="search_neo4j",
             error=f"{type(cause).__name__}: {cause}"[:500],
         )
-        raise HTTPException(status_code=503, detail=SEARCH_UNAVAILABLE) from exc
+        raise HTTPException(status_code=503, detail=prompts.SEARCH_UNAVAILABLE) from exc
 
 
 async def search_reranked(
-    db: AsyncDb, collection_id: UUID, body: SearchIn, embedder: Embedder,
+    db: AsyncDb, collection_id: UUID, body: models.SearchIn, embedder: Embedder,
     settings: Settings,
-) -> list[Passage]:
+) -> list[models.Passage]:
     """Return the top body.top_k passages: fused candidates, reranked against the question."""
     candidates = body.model_copy(update={"top_k": settings.rerank_candidates})
     passages = await search_passages(db, collection_id, candidates, embedder, settings)
@@ -97,7 +78,7 @@ async def search_reranked(
     return [source.passage for source in ranked]
 
 
-async def _scoped_documents(db: AsyncDb, collection_id: UUID, body: SearchIn) -> list[str]:
+async def _scoped_documents(db: AsyncDb, collection_id: UUID, body: models.SearchIn) -> list[str]:
     """Return the ready documents to search: the named one, or all."""
     document_ids = await ready_document_ids(db, collection_id)
     named = None if body.document_id is None else str(body.document_id)
@@ -107,21 +88,22 @@ async def _scoped_documents(db: AsyncDb, collection_id: UUID, body: SearchIn) ->
 
 
 async def _run_search(
-    collection_id: str, document_ids: list[str], body: SearchIn, embedder: Embedder,
+    collection_id: str, document_ids: list[str], body: models.SearchIn, embedder: Embedder,
     settings: Settings,
-) -> list[Passage]:
+) -> list[models.Passage]:
     """Run the vector, keyword and graph branches and return the fused passages."""
     store = get_async_chunk_store(settings)
-    matches = await fused_search(
+    matches = await retrieval.fused_search(
         store, embedder, collection_id, document_ids, body.top_k, body.query, settings,
         multihop=body.multihop,
     )
-    return drop_excluded([to_passage(match) for match in matches], settings)
+    return drop_excluded([retrieval.to_passage(match) for match in matches], settings)
 
 
 async def rerank_sources(
-    passages: list[Passage], query: str, top_n: int, settings: Settings, multihop: bool = False,
-) -> list[CitedPassage]:
+    passages: list[models.Passage], query: str, top_n: int, settings: Settings,
+    multihop: bool = False,
+) -> list[models.CitedPassage]:
     """Rerank passages for citation. Empty input gives no sources. 503 when reranking fails.
 
     A multihop question gets the wider neighbor window. /ask, chat, and search all rerank the
@@ -130,7 +112,7 @@ async def rerank_sources(
     if not passages:
         return []
     try:
-        ranked = await rerank_passages(passages, query, top_n, settings, multihop)
+        ranked = await retrieval.rerank_passages(passages, query, top_n, settings, multihop)
     except RerankError as exc:
         cause = exc.__cause__ or exc
         logger.error(
@@ -147,14 +129,16 @@ async def rerank_sources(
 
 
 async def rerank_part_sources(
-    searches: list[tuple[str, list[Passage]]], settings: Settings, multihop: bool = False,
-) -> list[CitedPassage]:
+    searches: list[tuple[str, list[models.Passage]]], settings: Settings, multihop: bool = False,
+) -> list[models.CitedPassage]:
     """Rerank a split question's searches, each against its own question. 503 on failure."""
     passages = [passage for _, found in searches for passage in found]
     if not passages:
         return []
     try:
-        ranked = await rerank_part_searches(searches, settings.answer_top_k, settings, multihop)
+        ranked = await retrieval.rerank_part_searches(
+            searches, settings.answer_top_k, settings, multihop
+        )
     except RerankError as exc:
         cause = exc.__cause__ or exc
         logger.error(
@@ -171,14 +155,14 @@ async def rerank_part_sources(
 
 
 async def generate_answer(
-    db: AsyncDb, collection_id: UUID, question: str, sources: list[CitedPassage],
+    db: AsyncDb, collection_id: UUID, question: str, sources: list[models.CitedPassage],
     settings: Settings,
-) -> GeneratedAnswer:
+) -> models.GeneratedAnswer:
     """Ask Gemini for a structured, cited answer. 502 when the reply does not parse."""
     preferences = await collection_prompt_settings(db, collection_id)
     response = await _call_structured_llm(settings, preferences, question, sources)
     try:
-        return GeneratedAnswer.model_validate_json(response.message.content or "")
+        return models.GeneratedAnswer.model_validate_json(response.message.content or "")
     except ValidationError:
         raise HTTPException(status_code=502, detail="Gemini returned an invalid answer.") from None
 
@@ -189,19 +173,19 @@ def _answer_llm(settings: Settings) -> GoogleGenAI:
 
 
 async def _call_structured_llm(
-    settings: Settings, preferences: dict, question: str, sources: list[CitedPassage],
+    settings: Settings, preferences: dict, question: str, sources: list[models.CitedPassage],
 ) -> ChatResponse:
     """Send the question and passages to Gemini with a JSON response schema."""
     try:
         with llm_stage("answer"):
             response = await _answer_llm(settings).achat(
                 make_messages(
-                    with_style(SYSTEM_INSTRUCTION, preferences),
+                    prompts.with_style(prompts.SYSTEM_INSTRUCTION, preferences),
                     _question_payload(question, sources),
                 ),
                 generation_config={
                     "response_mime_type": "application/json",
-                    "response_schema": GeneratedAnswer,
+                    "response_schema": models.GeneratedAnswer,
                 },
             )
     except GENERATION_ERRORS as exc:
@@ -211,11 +195,11 @@ async def _call_structured_llm(
             error=f"{type(cause).__name__}: {cause}"[:500],
         )
         record_provider_error("gemini", cause)
-        raise HTTPException(status_code=503, detail=GENERATION_UNAVAILABLE) from exc
+        raise HTTPException(status_code=503, detail=prompts.GENERATION_UNAVAILABLE) from exc
     return response
 
 
-def _question_payload(question: str, sources: list[CitedPassage]) -> str:
+def _question_payload(question: str, sources: list[models.CitedPassage]) -> str:
     """Serialize the numbered passages, then the question, as the model's user message.
 
     The question goes last: passages that repeat between questions then form a shared prefix
@@ -233,19 +217,19 @@ def _question_payload(question: str, sources: list[CitedPassage]) -> str:
 
 
 def answer_from_generated(
-    generated: GeneratedAnswer, sources: list[CitedPassage], include_contexts: bool
-) -> Answer:
+    generated: models.GeneratedAnswer, sources: list[models.CitedPassage], include_contexts: bool
+) -> models.Answer:
     """Check the citations in a generated answer and build the response."""
     retrieved_contexts = sources if include_contexts else None
     source_ids = list(dict.fromkeys(generated.source_ids))
     if not source_ids:
-        return Answer(
-            answer=INSUFFICIENT_EVIDENCE, sources=[], retrieved_contexts=retrieved_contexts
+        return models.Answer(
+            answer=prompts.INSUFFICIENT_EVIDENCE, sources=[], retrieved_contexts=retrieved_contexts
         )
     valid_sources = all(1 <= index <= len(sources) for index in source_ids)
     if not generated.answer.strip() or not valid_sources:
         raise HTTPException(status_code=502, detail="Gemini returned an invalid cited answer.")
-    return Answer(
+    return models.Answer(
         answer=strip_citation_markers(generated.answer),
         sources=[sources[index - 1] for index in source_ids], retrieved_contexts=retrieved_contexts,
     )
@@ -253,21 +237,21 @@ def answer_from_generated(
 
 async def retrieve_for_question(
     db: AsyncDb, embedder: Embedder, collection_id: UUID, query: str,
-    settings: Settings, multihop: bool = False, options: SearchIn | None = None,
-) -> list[CitedPassage]:
+    settings: Settings, multihop: bool = False, options: models.SearchIn | None = None,
+) -> list[models.CitedPassage]:
     """Return the reranked passages that may support an answer. Empty when nothing matched.
 
     options carries the router's search choices (multihop, named document).
     """
-    base = options or SearchIn(query=query)
+    base = options or models.SearchIn(query=query)
     body = base.model_copy(update={"query": query, "multihop": multihop or base.multihop})
     return await retrieve_sources(db, collection_id, body, embedder, settings)
 
 
 async def retrieve_sources(
-    db: AsyncDb, collection_id: UUID, body: SearchIn, embedder: Embedder, settings: Settings,
+    db: AsyncDb, collection_id: UUID, body: models.SearchIn, embedder: Embedder, settings: Settings,
     split: bool = True,
-) -> list[CitedPassage]:
+) -> list[models.CitedPassage]:
     """Search and rerank for body.query; a split question also searches each of its parts.
 
     split allows the question split (rag/retrieval/question_parts.py) for a multihop question;
@@ -289,29 +273,29 @@ async def retrieve_sources(
 
 
 async def _part_passages(
-    db: AsyncDb, collection_id: UUID, candidates: SearchIn, part: str, embedder: Embedder,
+    db: AsyncDb, collection_id: UUID, candidates: models.SearchIn, part: str, embedder: Embedder,
     settings: Settings,
-) -> list[Passage]:
+) -> list[models.Passage]:
     """Search one part of a split question, for QUESTION_PART_CANDIDATES candidates."""
     body = candidates.model_copy(update={"query": part, "top_k": settings.question_part_candidates})
     return await search_passages(db, collection_id, body, embedder, settings)
 
 
 async def answer_deltas(
-    llm: GoogleGenAI | None, contents: str, sources: list[CitedPassage], instruction: str
+    llm: GoogleGenAI | None, contents: str, sources: list[models.CitedPassage], instruction: str
 ) -> AsyncIterator[str]:
     """Yield answer text. With no passages there is nothing to send to the model."""
     if not sources or llm is None:
-        yield INSUFFICIENT_EVIDENCE
+        yield prompts.INSUFFICIENT_EVIDENCE
         return
     async for piece in stream_answer(llm, contents, instruction):
         yield piece
 
 
 async def answer_documents(
-    db: AsyncDb, embedder: Embedder, collection_id: UUID, body: SearchIn,
+    db: AsyncDb, embedder: Embedder, collection_id: UUID, body: models.SearchIn,
     include_contexts: bool, settings: Settings, split: bool = True,
-) -> Answer:
+) -> models.Answer:
     """Answer from the document passages: search, rerank, then a cited answer.
 
     split allows the question split for a multihop question (retrieve_sources); plan steps
@@ -319,8 +303,8 @@ async def answer_documents(
     """
     sources = await retrieve_sources(db, collection_id, body, embedder, settings, split)
     if not sources:
-        return Answer(
-            answer=INSUFFICIENT_EVIDENCE, sources=[],
+        return models.Answer(
+            answer=prompts.INSUFFICIENT_EVIDENCE, sources=[],
             retrieved_contexts=[] if include_contexts else None,
         )
     with timed_stage("generation"):
@@ -330,7 +314,7 @@ async def answer_documents(
 
 # Question split: a multihop question becomes short parts, each searched and reranked.
 
-def wants_split(settings: Settings, body: SearchIn) -> bool:
+def wants_split(settings: Settings, body: models.SearchIn) -> bool:
     """True for a multihop question when the question split is on."""
     return settings.question_split_enabled and body.multihop
 
@@ -354,7 +338,7 @@ async def split_question(settings: Settings, question: str) -> list[str]:
 def clean_parts(reply: str, question: str, max_parts: int) -> list[str]:
     """Return the reply's distinct non-empty parts unlike the question, up to max_parts."""
     try:
-        parsed = QuestionParts.model_validate_json(reply)
+        parsed = models.QuestionParts.model_validate_json(reply)
     except ValidationError:
         logger.warning("question_split_unusable")
         return []
@@ -370,8 +354,8 @@ async def _ask_model(settings: Settings, question: str) -> str:
     """Send the split prompt to the small model and return its JSON reply."""
     model = settings.question_split_model or settings.gemini_summary_model
     llm = build_llm(settings, model, settings.rewrite_thinking_level)
-    prompt = QUESTION_SPLIT_PROMPT.format(
+    prompt = prompts.QUESTION_SPLIT_PROMPT.format(
         max_parts=settings.question_split_max_parts, question=json.dumps(question)
     )
     with llm_stage("question_split"):
-        return await ajson_chat(llm, prompt, QuestionParts)
+        return await ajson_chat(llm, prompt, models.QuestionParts)

@@ -13,9 +13,9 @@ from llama_index.core.llms import LLM, ChatMessage, MessageRole
 from llama_index.llms.google_genai import GoogleGenAI
 from pydantic import BaseModel, PrivateAttr
 
+from app.config.gemini import ModelNotConfiguredError, build_gemini
 from app.config.settings import Settings, ThinkingLevel
 from app.rag.providers.embedder import Embedder
-from app.utils.retry import RETRY_STATUS
 
 # What a Gemini call can raise: an API error, a credentials error, or a transport failure. The
 # async client (aiohttp) reports a call past its timeout as a plain TimeoutError.
@@ -31,42 +31,16 @@ def build_llm(
     """Return a Gemini chat model: the answer model by default, or the named model.
 
     A thinking level limits how long the model reasons before answering; every call defaults to
-    low (owner's decision, 2026-12-06). Uses Vertex AI when GEMINI_VERTEX is true or no API key
-    is set (a project is then required), otherwise the API key (Google AI Studio). timeout_ms
-    overrides GENERATION_TIMEOUT_MS (Vertex also enforces it on its side, as a 504). The SDK
-    retries a passing failure (GENERATION_RETRY_ATTEMPTS in all), so no call site loops.
+    low (owner's decision, 2026-12-06). `build_gemini` picks Vertex AI or the API key and sets the
+    retry rule; a model that is not configured is HTTP 503 here. timeout_ms overrides
+    GENERATION_TIMEOUT_MS.
     """
-    name = model or settings.gemini_model
-    timeout = timeout_ms or settings.generation_timeout_ms
-    options = types.HttpOptions(
-        api_version="v1", timeout=timeout, retry_options=_retry_options(settings)
-    )
-    config = thinking_config(thinking_level)
-    key = settings.gemini_api_key.get_secret_value().strip()
-    if key and not settings.gemini_vertex:
-        return GoogleGenAI(model=name, api_key=key, http_options=options, generation_config=config)
-    if settings.google_cloud_project:
-        return GoogleGenAI(
-            model=name,
-            vertexai_config={
-                "project": settings.google_cloud_project,
-                "location": settings.google_cloud_location,
-            },
-            http_options=options,
-            generation_config=config,
+    try:
+        return build_gemini(
+            settings, model or settings.gemini_model, thinking_config(thinking_level), timeout_ms
         )
-    raise HTTPException(
-        status_code=503,
-        detail="Set GOOGLE_CLOUD_PROJECT and Vertex AI credentials, or GEMINI_API_KEY.",
-    )
-
-
-def _retry_options(settings: Settings) -> types.HttpRetryOptions:
-    """Return the SDK retry rule for a Gemini call: the same statuses as app.utils.retry."""
-    return types.HttpRetryOptions(
-        attempts=settings.generation_retry_attempts, initial_delay=settings.generation_retry_base_s,
-        max_delay=settings.generation_retry_max_s, http_status_codes=sorted(RETRY_STATUS),
-    )
+    except ModelNotConfiguredError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 
 def thinking_config(level: ThinkingLevel | None) -> types.GenerateContentConfig | None:

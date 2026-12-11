@@ -5,10 +5,11 @@ import time
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Any, Protocol
 
-import structlog
 from opentelemetry import trace
 
 from agents.middleware.limits import Limits, Usage, check_budget
+from app.observability.logs import get_logger
+from app.observability.metrics import record_agent_node
 
 StateUpdate = dict[str, Any]
 
@@ -21,7 +22,7 @@ class Node[S](Protocol):
         ...
 
 
-logger = structlog.get_logger(__name__)
+logger = get_logger(__name__)
 tracer = trace.get_tracer(__name__)
 
 
@@ -34,8 +35,15 @@ def usage_of(state: Mapping[str, Any]) -> Usage:
     )
 
 
-def guarded_node[S: Mapping[str, Any]](name: str, limits: Limits) -> Callable[[Node[S]], Node[S]]:
-    """Wrap a node: refuse it past a cap, trace and time it, and count it as a step."""
+def guarded_node[S: Mapping[str, Any]](
+    name: str, limits: Limits, capped: bool = True
+) -> Callable[[Node[S]], Node[S]]:
+    """Wrap a node: refuse it past a cap, trace and time it, and count it as a step.
+
+    `capped=False` is for housekeeping after the answer exists (saving the turn to the
+    conversation): it is traced and timed but never refused and never counted, so a question that
+    used its last step cannot lose its answer to it.
+    """
 
     def decorate(node: Node[S]) -> Node[S]:
         """Return the wrapped node."""
@@ -44,14 +52,20 @@ def guarded_node[S: Mapping[str, Any]](name: str, limits: Limits) -> Callable[[N
         async def run(state: S) -> StateUpdate:
             """Run the node inside its span and add one step to the state."""
             usage = usage_of(state)
-            check_budget(usage, limits)
+            if capped:
+                check_budget(usage, limits)
             started = time.perf_counter()
-            with tracer.start_as_current_span(f"node.{name}") as span:
-                span.set_attribute("node.step", usage.steps + 1)
-                update = await node(state)
-            duration_ms = round((time.perf_counter() - started) * 1000, 1)
+            outcome = "error"
+            try:
+                with tracer.start_as_current_span(f"node.{name}") as span:
+                    span.set_attribute("node.step", usage.steps + 1)
+                    update = await node(state)
+                outcome = "ok"
+            finally:
+                duration_ms = round((time.perf_counter() - started) * 1000, 1)
+                record_agent_node(name, outcome, duration_ms)
             logger.info("node_finished", node=name, step=usage.steps + 1, duration_ms=duration_ms)
-            return {**update, "steps": usage.steps + 1}
+            return {**update, "steps": usage.steps + 1} if capped else update
 
         return run
 

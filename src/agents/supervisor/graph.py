@@ -11,7 +11,8 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 from opentelemetry import trace
 
-from agents.middleware.limits import BudgetExceededError, Limits
+from agents.exceptions import BudgetExceededError
+from agents.middleware.limits import Limits
 from agents.middleware.node import StateUpdate, guarded_node
 from agents.retrieval.client import RagClient
 from agents.retrieval.models import Passage

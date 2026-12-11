@@ -3,18 +3,8 @@
 from dataclasses import dataclass
 from typing import Self
 
+from agents.exceptions import BudgetExceededError
 from app.config.settings import Settings
-
-
-class BudgetExceededError(Exception):
-    """A question used up one of its caps; the graph stops and answers with what it has."""
-
-    def __init__(self, cap: str, used: float, limit: float) -> None:
-        """Record which cap was hit and by how much."""
-        super().__init__(f"{cap} cap reached ({used} of {limit})")
-        self.cap = cap
-        self.used = used
-        self.limit = limit
 
 
 @dataclass(frozen=True)

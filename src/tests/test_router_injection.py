@@ -14,6 +14,7 @@ from typesafe_sdk import Choice, ChoiceAnswer, Usage
 from app.api import question_router
 from app.guardrails.refusals import QUESTION_REFUSAL
 from app.rag.routing.classifier import classify_question
+from app.rag.services import multistep_pipeline
 from app.schema.models import DatasetSummary, RouteAnswers, RouteDecision, SearchIn
 
 pytestmark = pytest.mark.anyio
@@ -69,8 +70,10 @@ def _blocked_router(monkeypatch: Any) -> Mock:
         )
     )
     search = Mock(side_effect=AssertionError("searched"))
-    for name in ("answer_documents", "answer_table", "answer_multistep", "stream_multistep"):
+    for name in ("answer_documents", "answer_table"):
         monkeypatch.setattr(question_router, name, search)
+    for name in ("answer_multistep", "stream_multistep"):
+        monkeypatch.setattr(multistep_pipeline, name, search)
     return search
 
 

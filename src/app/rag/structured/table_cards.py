@@ -13,24 +13,21 @@ from typing import Any
 from psycopg import sql
 
 from app.db.database import Db
+from app.rag.structured import table_query
 from app.rag.structured.table_ingest import safe_name
-from app.rag.structured.table_query import (
-    CHILD_ROWS_SQL,
-    TableRef,
-    describe_text,
-    hidden_columns,
-    sample_query,
-    short_cell,
-)
 
 CARD_SAMPLE_ROWS = 3
 
 
-def _describe_table(db: Db, ref: TableRef, samples: int) -> str:
+def _describe_table(db: Db, ref: table_query.TableRef, samples: int) -> str:
     """Describe one table the way the SQL prompt does, reading its sample rows."""
     columns = ref.shown_columns()
-    rows = db.query_table(sample_query(ref, columns), (int(samples),), int(samples)).rows
-    return describe_text(ref, columns, [tuple(short_cell(cell) for cell in row) for row in rows])
+    rows = db.query_table(
+        table_query.sample_query(ref, columns), (int(samples),), int(samples)
+    ).rows
+    return table_query.describe_text(
+        ref, columns, [tuple(table_query.short_cell(cell) for cell in row) for row in rows]
+    )
 
 
 @dataclass(frozen=True)
@@ -65,16 +62,16 @@ def _table_card(
     db: Db, sheet: dict[str, Any], filename: str, max_values: int, max_chars: int
 ) -> TableCard:
     """Build the card of one stored sheet from its dataset_tables row."""
-    hidden = hidden_columns(db.query(CHILD_ROWS_SQL, (sheet["id"],)))
+    hidden = table_query.hidden_columns(db.query(table_query.CHILD_ROWS_SQL, (sheet["id"],)))
     name = safe_name(PurePath(filename).stem)
-    ref = TableRef(name, sheet["table_name"], list(sheet["columns"]), hidden=hidden)
+    ref = table_query.TableRef(name, sheet["table_name"], list(sheet["columns"]), hidden=hidden)
     header = f"Table file {filename}, sheet {sheet['sheet_name']}: {sheet['row_count']} rows."
     texts = _card_texts(db, ref, header, max_values, max_chars)
     return TableCard(sheet["sheet_name"], texts)
 
 
 def _card_texts(
-    db: Db, ref: TableRef, header: str, max_values: int, max_chars: int,
+    db: Db, ref: table_query.TableRef, header: str, max_values: int, max_chars: int,
 ) -> list[str]:
     """Write one sheet's description texts, then one run of texts per key column's values."""
     lines = _describe_table(db, ref, CARD_SAMPLE_ROWS).splitlines()
@@ -86,7 +83,7 @@ def _card_texts(
     return texts
 
 
-def _key_columns(ref: TableRef) -> list[dict[str, Any]]:
+def _key_columns(ref: table_query.TableRef) -> list[dict[str, Any]]:
     """Return the text columns with too many distinct values to be listed in the description."""
     return [
         column for column in ref.shown_columns()
@@ -101,7 +98,7 @@ def _key_values(db: Db, table: str, column: str, limit: int) -> list[str]:
         "ORDER BY 1 LIMIT %s"
     ).format(col=sql.Identifier(column), table=sql.Identifier(table))
     rows = db.query_table(query, (int(limit),), int(limit)).rows
-    return [str(short_cell(row[0])) for row in rows]
+    return [str(table_query.short_cell(row[0])) for row in rows]
 
 
 def _packed(prefix: str, pieces: list[str], separator: str, max_chars: int) -> list[str]:

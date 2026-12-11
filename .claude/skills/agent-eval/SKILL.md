@@ -13,7 +13,7 @@ Changes to the loop need an eval on the fixed arXiv query set before merging. Co
 
 1. Run the agent eval on the branch base for the baseline: pass rate, paper recall, citation validity, steps, latency, and cost per question. Put them in the PR description.
 2. Make one change per PR.
-3. Run the eval again and compare per question and in total, for each mode (direct answer, graded loop, loop with discovery).
+3. Run the eval again and compare per question and in total, for each mode (direct answer, graded loop, loop with discovery, and `mesh`: the gateway's graph over the worker services, run after `make research-up`).
 4. Report baseline, change, and the questions that got worse. Don't hide regressions.
 5. Worse overall: don't merge. Better overall but worse on some questions: say so and ask the owner.
 6. Change the query set only in its own commit, with a reason. Never change it to make a change look better.

@@ -10,7 +10,6 @@ from collections.abc import AsyncIterator, Callable
 from typing import Any
 from uuid import UUID
 
-import structlog
 from fastapi import HTTPException
 from llama_index.core import PromptTemplate
 from llama_index.core.llms import LLM
@@ -20,73 +19,45 @@ from app.config.settings import Settings
 from app.db.database import AsyncDb, connect_async_db
 from app.exception_handling.exceptions import PlanError
 from app.guardrails.untrusted import user_question
+from app.observability.logs import get_logger
 from app.observability.metrics import astream_text, llm_stage
 from app.observability.tracing import timed_stage
-from app.rag.orchestration.multistep_graph import (
-    EXECUTION_GRAPH,
-    MULTISTEP_GRAPH,
-    PlanRun,
-    PlanState,
-    StepResult,
-    StepRunner,
-    dependencies,
-    in_plan_order,
-    plan_events,
-    run_graph,
-)
-from app.rag.prompts.prompts import (
-    EXTRACT_VALUE_PROMPT,
-    INSUFFICIENT_EVIDENCE,
-    PLAN_PROMPT,
-    SYNTHESIS_PROMPT,
-)
+from app.rag.orchestration import multistep_graph
+from app.rag.prompts import prompts
 from app.rag.providers.embedder import Embedder
 from app.rag.providers.llm import ajson_chat, build_plan_llm
 from app.rag.routing.classifier import table_for_number
 from app.rag.services.hybrid_pipeline import answer_documents
 from app.rag.services.sql_pipeline import joined_tables
+from app.rag.structured import table_query
 from app.rag.structured.table_ingest import is_table_file
-from app.rag.structured.table_query import (
-    NOT_FOUND_MARKER,
-    answer_from_dataset,
-    answer_from_datasets,
-    nested_column_notes,
-)
-from app.schema.models import (
-    Answer,
-    CitedPassage,
-    DatasetSummary,
-    DocumentSummary,
-    PlanStep,
-    QueryPlan,
-    SearchIn,
-)
+from app.schema import models
 from app.utils.chat_stream import ChatStatus
 
-logger = structlog.get_logger(__name__)
+logger = get_logger(__name__)
 
 
-def parse_plan(text: str) -> QueryPlan:
+def parse_plan(text: str) -> models.QueryPlan:
     """Read the model's JSON plan. Raises PlanError when it is not a valid plan."""
     try:
-        return QueryPlan.model_validate_json(text)
+        return models.QueryPlan.model_validate_json(text)
     except ValidationError as caught:
         count = caught.error_count()
         raise PlanError(f"the plan does not match the plan schema ({count} errors)") from caught
 
 
 async def plan_question(
-    settings: Settings, question: str, datasets: list[DatasetSummary],
-    documents: list[DocumentSummary],
-) -> QueryPlan:
+    settings: Settings, question: str, datasets: list[models.DatasetSummary],
+    documents: list[models.DocumentSummary],
+) -> models.QueryPlan:
     """Ask the model for a plan and return it once it passes the checks. Raises PlanError."""
     llm = build_plan_llm(settings, settings.plan_thinking_level, settings.planner_model)
-    prompt = PromptTemplate(PLAN_PROMPT).format(
+    prompt = PromptTemplate(prompts.PLAN_PROMPT).format(
         max_steps=str(settings.plan_max_steps), tables=_table_lines(datasets),
         documents=_document_lines(documents), question=user_question(question),
     )
     with timed_stage("plan"), llm_stage("planner"):
-        reply = await ajson_chat(llm, prompt, QueryPlan)
+        reply = await ajson_chat(llm, prompt, models.QueryPlan)
     plan = parse_plan(reply)
     problems = plan_problems(plan, len(datasets), settings.plan_max_steps)
     if problems:
@@ -97,7 +68,7 @@ async def plan_question(
     return plan
 
 
-def without_table_numbers(plan: QueryPlan) -> QueryPlan:
+def without_table_numbers(plan: models.QueryPlan) -> models.QueryPlan:
     """Remove "in table 2"-style phrases from table steps; the step already names its table."""
     steps = [
         step.model_copy(update={"question": strip_table_numbers(step.question)})
@@ -108,7 +79,7 @@ def without_table_numbers(plan: QueryPlan) -> QueryPlan:
     return plan.model_copy(update={"steps": steps})
 
 
-def plan_problems(plan: QueryPlan, table_count: int, max_steps: int) -> list[str]:
+def plan_problems(plan: models.QueryPlan, table_count: int, max_steps: int) -> list[str]:
     """Return every reason the plan cannot run. An empty list means the plan is valid."""
     if not 1 <= len(plan.steps) <= max_steps:
         return [f"plan has {len(plan.steps)} steps; allowed 1 to {max_steps}"]
@@ -120,11 +91,11 @@ def plan_problems(plan: QueryPlan, table_count: int, max_steps: int) -> list[str
     return problems
 
 
-def _step_problems(step: PlanStep, table_count: int) -> list[str]:
+def _step_problems(step: models.PlanStep, table_count: int) -> list[str]:
     """Check one step's dependencies, placeholders, and table number."""
     problems = [
         f"step {step.id} depends on step {other}, which does not run before it"
-        for other in sorted(dependencies(step))
+        for other in sorted(multistep_graph.dependencies(step))
         if not 1 <= other < step.id
     ]
     names = [item.name for item in step.inputs]
@@ -146,7 +117,7 @@ def _step_problems(step: PlanStep, table_count: int) -> list[str]:
     return problems
 
 
-def _join_problems(step: PlanStep, table_count: int) -> list[str]:
+def _join_problems(step: models.PlanStep, table_count: int) -> list[str]:
     """Check that joined tables exist, belong to a table step, and are not repeated."""
     if not step.join_tables:
         return []
@@ -168,7 +139,7 @@ def _valid_table(number: int | None, table_count: int) -> bool:
     return number is not None and 1 <= number <= table_count
 
 
-def _table_lines(datasets: list[DatasetSummary]) -> str:
+def _table_lines(datasets: list[models.DatasetSummary]) -> str:
     """Describe each numbered table by file, sheet, and columns."""
     if not datasets:
         return "(none)"
@@ -178,7 +149,7 @@ def _table_lines(datasets: list[DatasetSummary]) -> str:
     )
 
 
-def _document_lines(documents: list[DocumentSummary]) -> str:
+def _document_lines(documents: list[models.DocumentSummary]) -> str:
     """List the text documents by file name. Table files are left out: they are stored only as
     tables (no chunks), so a documents step about one would find nothing."""
     texts = [d for d in documents if not is_table_file(d.filename)]
@@ -212,7 +183,9 @@ def strip_table_numbers(question: str) -> str:
     return TABLE_NUMBER_PHRASE.sub("", question).strip()
 
 
-async def run_plan(plan: QueryPlan, run_step: StepRunner, max_parallel: int) -> list[StepResult]:
+async def run_plan(
+    plan: models.QueryPlan, run_step: multistep_graph.StepRunner, max_parallel: int
+) -> list[multistep_graph.StepResult]:
     """Run every step once in dependency order and return the results in plan order.
 
     max_parallel caps how many independent steps run at the same time (PLAN_MAX_PARALLEL_STEPS).
@@ -220,26 +193,28 @@ async def run_plan(plan: QueryPlan, run_step: StepRunner, max_parallel: int) -> 
     results = {
         result.step.id: result async for result in iter_plan(plan, run_step, max_parallel)
     }
-    return in_plan_order(plan, results)
+    return multistep_graph.in_plan_order(plan, results)
 
 
 async def iter_plan(
-    plan: QueryPlan, run_step: StepRunner, max_parallel: int
-) -> AsyncIterator[StepResult]:
+    plan: models.QueryPlan, run_step: multistep_graph.StepRunner, max_parallel: int
+) -> AsyncIterator[multistep_graph.StepResult]:
     """Run every step once in dependency order, yielding each result as soon as it is known.
 
     Steps of one wave run at the same time; their results arrive in the order they finish.
     Steps that can never run (their dependencies failed or never ran) are yielded as blocked.
     The steps run on the execution graph (rag/orchestration/multistep_graph.py).
     """
-    state = PlanState(plan=plan, results={})
-    run = PlanRun(runner_for=lambda _plan: run_step)
-    async for event in plan_events(EXECUTION_GRAPH, state, run, max_parallel):
+    state = multistep_graph.PlanState(plan=plan, results={})
+    run = multistep_graph.PlanRun(runner_for=lambda _plan: run_step)
+    async for event in multistep_graph.plan_events(
+        multistep_graph.EXECUTION_GRAPH, state, run, max_parallel
+    ):
         if "result" in event:
             yield event["result"]
 
 
-def used_as_input(plan: QueryPlan) -> set[int]:
+def used_as_input(plan: models.QueryPlan) -> set[int]:
     """Return the IDs of steps whose value a later step takes as an input."""
     return {item.step for step in plan.steps for item in step.inputs}
 
@@ -254,7 +229,7 @@ def value_text(value: Any) -> str:
 
 
 async def synthesize_stream(
-    llm: LLM, question: str, results: list[StepResult]
+    llm: LLM, question: str, results: list[multistep_graph.StepResult]
 ) -> AsyncIterator[str]:
     """Stream the final answer from the step results, with the same rules as synthesize.
 
@@ -262,36 +237,36 @@ async def synthesize_stream(
     """
     usable = [result for result in results if result.status == "ok"]
     if not usable:
-        yield INSUFFICIENT_EVIDENCE
+        yield prompts.INSUFFICIENT_EVIDENCE
         return
     if len(results) == 1:
         yield usable[0].text
         return
-    prompt = SYNTHESIS_PROMPT.format(
+    prompt = prompts.SYNTHESIS_PROMPT.format(
         question=user_question(question), results=_results_text(results)
     )
     async for piece in astream_text(llm, prompt, "plan_synthesis"):
         yield piece
 
 
-async def synthesize(llm: LLM, question: str, results: list[StepResult]) -> str:
+async def synthesize(llm: LLM, question: str, results: list[multistep_graph.StepResult]) -> str:
     """Write the final answer from the step results. No usable result means no evidence.
 
     A one-step plan returns that step's answer as-is, with no model call.
     """
     usable = [result for result in results if result.status == "ok"]
     if not usable:
-        return INSUFFICIENT_EVIDENCE
+        return prompts.INSUFFICIENT_EVIDENCE
     if len(results) == 1:
         return usable[0].text
-    prompt = SYNTHESIS_PROMPT.format(
+    prompt = prompts.SYNTHESIS_PROMPT.format(
         question=user_question(question), results=_results_text(results)
     )
     with timed_stage("plan_synthesis"), llm_stage("plan_synthesis"):
         return str((await llm.acomplete(prompt)).text).strip()
 
 
-def _results_text(results: list[StepResult]) -> str:
+def _results_text(results: list[multistep_graph.StepResult]) -> str:
     """List each step's question, status, and answer for the synthesis prompt."""
     lines = []
     for result in results:
@@ -319,10 +294,11 @@ STEP_OUTCOMES = {
 
 
 async def answer_multistep(
-    db: AsyncDb, embedder: Embedder, collection_id: UUID, body: SearchIn,
-    datasets: list[DatasetSummary], documents: list[DocumentSummary], settings: Settings,
+    db: AsyncDb, embedder: Embedder, collection_id: UUID, body: models.SearchIn,
+    datasets: list[models.DatasetSummary], documents: list[models.DocumentSummary],
+    settings: Settings,
     include_contexts: bool = False,
-) -> Answer:
+) -> models.Answer:
     """Plan the sub-questions, run them, and write one answer from the checked results.
 
     Runs the multistep graph (rag/orchestration/multistep_graph.py). Raises a 502 when planning
@@ -330,23 +306,24 @@ async def answer_multistep(
     retrieved are returned in retrieved_contexts (for evals).
     """
 
-    async def write_answer(results: list[StepResult]) -> AsyncIterator[str]:
+    async def write_answer(results: list[multistep_graph.StepResult]) -> AsyncIterator[str]:
         """Write the whole answer in one piece."""
         yield await synthesize(_synthesis_llm(settings), body.query, results)
 
     run = _plan_run(db, embedder, collection_id, body, datasets, documents, settings, write_answer)
-    final = await run_graph(
-        MULTISTEP_GRAPH, PlanState(results={}), run, settings.plan_max_parallel_steps
+    final = await multistep_graph.run_graph(
+        multistep_graph.MULTISTEP_GRAPH, multistep_graph.PlanState(results={}), run,
+        settings.plan_max_parallel_steps
     )
-    results = in_plan_order(final["plan"], final["results"])
+    results = multistep_graph.in_plan_order(final["plan"], final["results"])
     contexts = _step_contexts(results) if include_contexts else None
-    return Answer(answer=final["answer"], sources=[], retrieved_contexts=contexts)
+    return models.Answer(answer=final["answer"], sources=[], retrieved_contexts=contexts)
 
 
-def _step_contexts(results: list[StepResult]) -> list[CitedPassage]:
+def _step_contexts(results: list[multistep_graph.StepResult]) -> list[models.CitedPassage]:
     """Return the passages the steps retrieved, each chunk once, in step order."""
     seen: set[UUID] = set()
-    contexts: list[CitedPassage] = []
+    contexts: list[models.CitedPassage] = []
     for result in results:
         for cited in result.contexts:
             if cited.passage.chunk_id not in seen:
@@ -356,8 +333,9 @@ def _step_contexts(results: list[StepResult]) -> list[CitedPassage]:
 
 
 async def stream_multistep(
-    embedder: Embedder, collection_id: UUID, body: SearchIn, datasets: list[DatasetSummary],
-    documents: list[DocumentSummary], settings: Settings,
+    embedder: Embedder, collection_id: UUID, body: models.SearchIn,
+    datasets: list[models.DatasetSummary],
+    documents: list[models.DocumentSummary], settings: Settings,
 ) -> AsyncIterator[str | ChatStatus]:
     """Plan, run the steps, and stream the answer, with a status note before each stage.
 
@@ -366,7 +344,7 @@ async def stream_multistep(
     """
     yield ChatStatus(STATUS_PLANNING)
 
-    def write_answer(results: list[StepResult]) -> AsyncIterator[str]:
+    def write_answer(results: list[multistep_graph.StepResult]) -> AsyncIterator[str]:
         """Stream the answer piece by piece."""
         return synthesize_stream(_synthesis_llm(settings), body.query, results)
 
@@ -374,8 +352,9 @@ async def stream_multistep(
         run = _plan_run(
             db, embedder, collection_id, body, datasets, documents, settings, write_answer
         )
-        events = plan_events(
-            MULTISTEP_GRAPH, PlanState(results={}), run, settings.plan_max_parallel_steps
+        events = multistep_graph.plan_events(
+            multistep_graph.MULTISTEP_GRAPH, multistep_graph.PlanState(results={}), run,
+            settings.plan_max_parallel_steps
         )
         async for piece in chat_pieces(events):
             yield piece
@@ -408,22 +387,23 @@ def _synthesis_llm(settings: Settings) -> LLM:
 
 
 def _plan_run(
-    db: AsyncDb, embedder: Embedder, collection_id: UUID, body: SearchIn,
-    datasets: list[DatasetSummary], documents: list[DocumentSummary], settings: Settings,
-    write_answer: Callable[[list[StepResult]], AsyncIterator[str]],
-) -> PlanRun:
+    db: AsyncDb, embedder: Embedder, collection_id: UUID, body: models.SearchIn,
+    datasets: list[models.DatasetSummary], documents: list[models.DocumentSummary],
+    settings: Settings,
+    write_answer: Callable[[list[multistep_graph.StepResult]], AsyncIterator[str]],
+) -> multistep_graph.PlanRun:
     """Return what the multistep graph's nodes call: planner, step runner, answer writer."""
 
-    async def make_plan() -> QueryPlan:
+    async def make_plan() -> models.QueryPlan:
         """Return the checked plan, or raise a 502 when planning fails."""
         plan = await _plan(db, body, datasets, documents, settings)
         if plan is None:
             raise HTTPException(status_code=502, detail=PLAN_FAILED)
         return plan
 
-    runners: dict[int, StepRunner] = {}
+    runners: dict[int, multistep_graph.StepRunner] = {}
 
-    def runner_for(plan: QueryPlan) -> StepRunner:
+    def runner_for(plan: models.QueryPlan) -> multistep_graph.StepRunner:
         """Return the step runner for the plan, built once per plan."""
         if id(plan) not in runners:
             runners[id(plan)] = _step_runner(
@@ -431,13 +411,15 @@ def _plan_run(
             )
         return runners[id(plan)]
 
-    return PlanRun(runner_for=runner_for, make_plan=make_plan, write_answer=write_answer)
+    return multistep_graph.PlanRun(
+        runner_for=runner_for, make_plan=make_plan, write_answer=write_answer
+    )
 
 
 async def _plan(
-    db: AsyncDb, body: SearchIn, datasets: list[DatasetSummary],
-    documents: list[DocumentSummary], settings: Settings,
-) -> QueryPlan | None:
+    db: AsyncDb, body: models.SearchIn, datasets: list[models.DatasetSummary],
+    documents: list[models.DocumentSummary], settings: Settings,
+) -> models.QueryPlan | None:
     """Return the checked plan for the question, or None when planning fails."""
     try:
         described = await _planning_datasets(db, datasets)
@@ -448,13 +430,15 @@ async def _plan(
 
 
 def _step_runner(
-    db: AsyncDb, embedder: Embedder, collection_id: UUID, body: SearchIn,
-    plan: QueryPlan, datasets: list[DatasetSummary], settings: Settings,
-) -> StepRunner:
+    db: AsyncDb, embedder: Embedder, collection_id: UUID, body: models.SearchIn,
+    plan: models.QueryPlan, datasets: list[models.DatasetSummary], settings: Settings,
+) -> multistep_graph.StepRunner:
     """Return the function that runs one step on its table or on the documents."""
     feeds = used_as_input(plan)
 
-    async def run_step(step: PlanStep, inputs: dict[str, object]) -> StepResult:
+    async def run_step(
+        step: models.PlanStep, inputs: dict[str, object]
+    ) -> multistep_graph.StepResult:
         """Run one plan step with the values of the steps it depends on."""
         if step.source == "table":
             return await _table_step(db, settings, collection_id, step, inputs, datasets)
@@ -467,8 +451,8 @@ def _step_runner(
 
 
 async def _planning_datasets(
-    db: AsyncDb, datasets: list[DatasetSummary]
-) -> list[DatasetSummary]:
+    db: AsyncDb, datasets: list[models.DatasetSummary]
+) -> list[models.DatasetSummary]:
     """Add the fields inside list and dict columns to each column name, for the planner.
 
     orders "items" becomes "items (list of records with fields sku, qty, unit_price)", so the
@@ -478,7 +462,10 @@ async def _planning_datasets(
         return datasets
     try:
         with timed_stage("plan_columns"):
-            notes = {d.table_name: await nested_column_notes(db, d.table_name) for d in datasets}
+            notes = {
+                d.table_name: await table_query.nested_column_notes(db, d.table_name)
+                for d in datasets
+            }
     except Exception:
         logger.exception("plan_columns_failed")
         return datasets
@@ -496,9 +483,9 @@ def _noted(label: str, notes: dict[str, str]) -> str:
 
 
 async def _table_step(
-    db: AsyncDb, settings: Settings, collection_id: UUID, step: PlanStep,
-    inputs: dict[str, object], datasets: list[DatasetSummary],
-) -> StepResult:
+    db: AsyncDb, settings: Settings, collection_id: UUID, step: models.PlanStep,
+    inputs: dict[str, object], datasets: list[models.DatasetSummary],
+) -> multistep_graph.StepResult:
     """Answer one step from its table, joined with any join_tables.
 
     Earlier values are bound as $name SQL parameters.
@@ -506,31 +493,33 @@ async def _table_step(
     numbers = [step.table_number, *step.join_tables]
     names = [table_for_number(number, datasets) for number in numbers]
     if any(name is None for name in names):
-        return StepResult(step=step, status="failed")
+        return multistep_graph.StepResult(step=step, status="failed")
     question = fill_question(step.question, {name: f"${name}" for name in inputs})
     llm = build_plan_llm(
         settings, settings.table_sql_thinking_level, settings.table_sql_model,
         settings.table_sql_model_timeout_ms,
     )
     if step.join_tables:
-        result = await answer_from_datasets(
+        result = await table_query.answer_from_datasets(
             settings=settings, llm=llm, app_db=db, collection_id=collection_id,
             tables=joined_tables(numbers, datasets), question=question, params=dict(inputs),
         )
     else:
-        result = await answer_from_dataset(
+        result = await table_query.answer_from_dataset(
             settings=settings, llm=llm, app_db=db, collection_id=collection_id,
             table_name=str(names[0]), question=question, params=dict(inputs),
         )
     if result is None:
-        return StepResult(step=step, status="not_found")
-    return StepResult(step=step, status="ok", text=result.answer, value=result.value)
+        return multistep_graph.StepResult(step=step, status="not_found")
+    return multistep_graph.StepResult(
+        step=step, status="ok", text=result.answer, value=result.value
+    )
 
 
 async def _document_step(
-    db: AsyncDb, embedder: Embedder, collection_id: UUID, body: SearchIn,
-    step: PlanStep, inputs: dict[str, object], settings: Settings,
-) -> StepResult:
+    db: AsyncDb, embedder: Embedder, collection_id: UUID, body: models.SearchIn,
+    step: models.PlanStep, inputs: dict[str, object], settings: Settings,
+) -> multistep_graph.StepResult:
     """Answer one step from the documents. No evidence means not_found, not an answer."""
     values = {name: value_text(value) for name, value in inputs.items()}
     question = fill_question(step.question, values)
@@ -539,22 +528,24 @@ async def _document_step(
         db, embedder, collection_id, step_body, True, settings, split=False
     )
     contexts = tuple(answer.retrieved_contexts or ())
-    if not answer.sources or INSUFFICIENT_EVIDENCE in answer.answer:
-        return StepResult(step=step, status="not_found", contexts=contexts)
-    return StepResult(
+    if not answer.sources or prompts.INSUFFICIENT_EVIDENCE in answer.answer:
+        return multistep_graph.StepResult(step=step, status="not_found", contexts=contexts)
+    return multistep_graph.StepResult(
         step=step, status="ok", text=answer.answer, value=answer.answer, contexts=contexts
     )
 
 
-async def _with_extracted_value(settings: Settings, result: StepResult) -> StepResult:
+async def _with_extracted_value(
+    settings: Settings, result: multistep_graph.StepResult
+) -> multistep_graph.StepResult:
     """Cut a document answer down to the short value a later step needs."""
-    prompt = EXTRACT_VALUE_PROMPT.format(
+    prompt = prompts.EXTRACT_VALUE_PROMPT.format(
         output=result.step.output or "answer", question=user_question(result.step.question),
         answer=result.text,
     )
     with timed_stage("plan_extract"), llm_stage("value_extract"):
         llm = build_plan_llm(settings, settings.plan_synthesis_thinking_level)
         value = str((await llm.acomplete(prompt)).text).strip()
-    if not value or NOT_FOUND_MARKER in value:
-        return StepResult(step=result.step, status="not_found", text=result.text)
-    return StepResult(step=result.step, status="ok", text=result.text, value=value)
+    if not value or prompts.NOT_FOUND_MARKER in value:
+        return multistep_graph.StepResult(step=result.step, status="not_found", text=result.text)
+    return multistep_graph.StepResult(step=result.step, status="ok", text=result.text, value=value)

@@ -3,36 +3,16 @@
 The graph nodes take an `AgentLlm`, so tests pass a fake and make no network call.
 """
 
-from dataclasses import dataclass
 from typing import Protocol
 
 from llama_index.core.llms import LLM, ChatMessage, MessageRole
 from pydantic import BaseModel, ValidationError
 
+from agents.exceptions import ModelOutputError
+from agents.llm.prompts import TERMINATED_EARLY
+from agents.llm.schemas import Reply
 from app.config.settings import Settings
 from app.observability.metrics import call_cost_usd, llm_stage
-
-
-class ModelOutputError(Exception):
-    """The model's reply did not match its schema, or ended before it was complete."""
-
-    def __init__(self, stage: str) -> None:
-        """Name the stage whose reply was unusable (never the reply: it holds user text)."""
-        super().__init__(f"{stage}: the model reply did not match its schema")
-        self.stage = stage
-
-
-# The text of the error LlamaIndex raises when Gemini stops before a reply is complete (for
-# example MAX_TOKENS after the model degenerates into one endless string).
-TERMINATED_EARLY = "terminated early"
-
-
-@dataclass(frozen=True)
-class Reply[T: BaseModel]:
-    """A validated model reply and the USD the call cost (0 when the model reports no tokens)."""
-
-    value: T
-    cost_usd: float
 
 
 class AgentLlm(Protocol):

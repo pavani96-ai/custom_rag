@@ -9,18 +9,17 @@ import argparse
 import asyncio
 import sys
 
-import structlog
 import uvicorn
 
 from agents.workers.directory import WORKER_NAMES, worker_port
 from agents.workers.transport.server import build_worker_app
 from agents.workers.wiring import build_worker
 from app.config.settings import Settings, get_settings
-from app.observability.logs import configure_logging
-from app.observability.metrics import install_usage_logging
-from app.observability.tracing import configure_tracing
+from app.observability import tracing
+from app.observability.logs import get_logger
+from app.observability.metrics import install_usage_logging, setup_metrics
 
-logger = structlog.get_logger(__name__)
+logger = get_logger(__name__)
 
 
 async def serve(name: str, settings: Settings) -> None:
@@ -44,10 +43,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("name", choices=WORKER_NAMES)
     args = parser.parse_args(sys.argv[1:] if argv is None else argv)
     settings = get_settings()
-    configure_logging(settings.log_level)
-    configure_tracing(f"agents-{args.name}-worker")
+    service = f"agents-{args.name}-worker"
+    tracing.configure_tracing(service)
+    tracing.configure_langfuse(settings)
+    setup_metrics(service)
     install_usage_logging()
-    asyncio.run(serve(args.name, settings))
+    try:
+        asyncio.run(serve(args.name, settings))
+    finally:
+        tracing.shutdown_langfuse()
     return 0
 
 

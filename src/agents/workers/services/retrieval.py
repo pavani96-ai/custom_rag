@@ -8,17 +8,7 @@ carries no user token. It builds no retrieval of its own.
 from uuid import uuid4
 
 from agents.retrieval.client import RagClient
-from agents.workers.contracts import (
-    ASK,
-    LIST_PAPERS,
-    SEARCH,
-    AskReport,
-    AskTask,
-    ListReport,
-    ListTask,
-    SearchReport,
-    SearchTask,
-)
+from agents.workers import contracts
 from agents.workers.runtime import BoundSkill
 from app.observability.tracing import current_trace_id
 
@@ -33,26 +23,26 @@ class RetrievalWorker:
     def skills(self) -> list[BoundSkill]:
         """Return the skills this worker serves."""
         return [
-            BoundSkill(SEARCH, self.search), BoundSkill(ASK, self.ask),
-            BoundSkill(LIST_PAPERS, self.list_papers),
+            BoundSkill(contracts.SEARCH, self.search), BoundSkill(contracts.ASK, self.ask),
+            BoundSkill(contracts.LIST_PAPERS, self.list_papers),
         ]
 
-    async def search(self, task: SearchTask) -> SearchReport:
+    async def search(self, task: contracts.SearchTask) -> contracts.SearchReport:
         """Return the ranked passages for the query."""
         passages = await self._rag.search(
             task.collection_id, task.query, task.top_k, request_id()
         )
-        return SearchReport(passages=passages)
+        return contracts.SearchReport(passages=passages)
 
-    async def ask(self, task: AskTask) -> AskReport:
+    async def ask(self, task: contracts.AskTask) -> contracts.AskReport:
         """Return the RAG's routed, cited answer."""
         answer = await self._rag.ask(task.collection_id, task.question, request_id())
-        return AskReport(answer=answer)
+        return contracts.AskReport(answer=answer)
 
-    async def list_papers(self, task: ListTask) -> ListReport:
+    async def list_papers(self, task: contracts.ListTask) -> contracts.ListReport:
         """Return the collection's documents."""
         documents = await self._rag.list_documents(task.collection_id, request_id())
-        return ListReport(documents=documents)
+        return contracts.ListReport(documents=documents)
 
 
 def request_id() -> str:

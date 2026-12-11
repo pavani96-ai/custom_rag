@@ -16,13 +16,13 @@ from pathlib import PurePosixPath
 from urllib.parse import unquote
 
 import httpx
-import structlog
 
 from app.config.settings import Settings
+from app.observability.logs import get_logger
 from app.rag.prompts.patterns import LINK_CONTENT_TYPES
 from app.rag.storage.document_storage import allowed_suffixes, file_suffix
 
-logger = structlog.get_logger(__name__)
+logger = get_logger(__name__)
 
 REDIRECT_STATUS = frozenset({301, 302, 303, 307, 308})
 DEFAULT_PORTS = frozenset({None, 80, 443})

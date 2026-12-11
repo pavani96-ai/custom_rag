@@ -67,8 +67,9 @@ flowchart TB
     WEB --> QM
     OTHER --> API
 
-    QM["QueryMesh :8100<br/>research loop + arXiv ingestion<br/>(HTTP only)"]
+    QM["QueryMesh :8100<br/>research loop · workers · arXiv ingestion<br/>(HTTP only)"]
     QM -- "/search, uploads" --> API
+    QM -- "answer cache" --> REDIS
 
     API["FastAPI API (async)<br/>auth · uploads · /ask · /search · chat<br/>router → hybrid · sql · summary · multistep"]
     API -- "queue job" --> WORK["Celery workers<br/>parse · OCR · chunk · embed · tables · graph"]
@@ -78,7 +79,7 @@ flowchart TB
     WORK --> NEO
     WORK --> PG
     API --> FILES[("Original files")]
-    API --> REDIS[("Redis<br/>job queue")]
+    API --> REDIS[("Redis<br/>job queue · agent answer cache")]
     REDIS --> WORK
 
     API -.-> MODELS["Vertex AI Gemini · embeddings · ranking<br/>Document AI OCR · TypeSafe router"]
@@ -99,7 +100,7 @@ flowchart TB
 | **PostgreSQL** | Workspaces, collections, documents, jobs and outbox, conversations, stored summaries, and the typed data tables (`ds.*`). |
 | **Neo4j** | The one search store: chunk text, Vertex AI embedding vectors (vector index), the keyword index (Lucene full-text), and the knowledge graph (entities, relations, links to chunks). |
 | **MCP server** (`src/app/mcp`) | Exposes the tools (`ask`, `search`, `list_collections`, `list_documents`, `ingest_file`, `get_job`, reindex) over streamable HTTP so other agents, such as QueryMesh, can use the workspace. It calls the API like any client, so sign-in and guard rails still apply. |
-| **QueryMesh** (`src/agents`) | An arXiv research assistant on LangGraph, in progress; see [QueryMesh](#querymesh-research-assistant). It reaches the RAG over HTTP only, never its Python code. |
+| **QueryMesh** (`src/agents`) | An arXiv research assistant on LangGraph with five worker services over MCP and A2A; built, not fully accepted; see [QueryMesh](#querymesh-research-assistant). It reaches the RAG over HTTP only, never its Python code. |
 | **Prometheus, Grafana, Langfuse** | Metrics dashboards and model-call traces. |
 
 ---
@@ -186,14 +187,18 @@ flowchart LR
     G -->|"not enough, cap reached"| S
 ```
 
-Built, and run live on two papers, but not yet accepted against their milestone checks ([docs/plan.md](docs/plan.md), "QueryMesh"):
+Built and run live, but not all of it accepted against its milestone checks ([docs/plan.md](docs/plan.md), "QueryMesh"):
 
-- **RAG client and arXiv client.** A typed async client with timeouts and retries that honor `Retry-After`, and an arXiv client limited to one request every 3 s.
-- **Ingestion.** `make ingest` fetches recent arXiv papers, uploads each PDF, queues indexing, and waits for the job. A registry table (`agents.papers`, its own schema and role) means a paper version is never ingested twice. A daily Celery task (Compose service `arxiv-daily`, profile `agents`) does the same on a schedule.
-- **The loop.** Retrieve, then grade each passage with a small model, then rewrite the query and search again (at most twice) when too little passed, or, once per question, search arXiv for papers the collection lacks and ingest up to five of them when the grader says the missing part is in papers it does not hold, then write an answer cited to the kept passages. A citation to a passage that was not kept withholds the answer. Step, tool-call, and cost caps come from settings. For a question about several papers the grader must keep passages from every paper shown.
-- **Gateway and Research mode.** `make research-up` starts the gateway on port 8100 (`POST /query/stream`, server-sent events); the web app's Research mode shows the run as a trail of steps, then the cited answer.
+- **RAG client and arXiv client.** A typed async client with timeouts and retries that honor `Retry-After`, and an arXiv client limited to one request every 3 s per process.
+- **Ingestion.** `make ingest` fetches recent arXiv papers, uploads each PDF, queues indexing, and waits for the job. A registry table (`agents.papers`, its own schema and role) means a paper version is never ingested twice. A daily Celery task (Compose service `arxiv-daily`, profile `agents`) does the same on a schedule, and a queue task ingests papers that questions asked for in the background.
+- **The loop.** Retrieve, then grade each passage with a small model, then rewrite the query and search again (at most twice) when too little passed, or, once per question, search arXiv for papers the collection lacks and queue up to five of them for background ingestion when the grader says the missing part is in papers it does not hold. The answer is written from the passages in hand and lists the papers still pending. It is cited to the kept passages; a citation to a passage that was not kept withholds the answer. Step, tool-call, and cost caps come from settings. A refusal now says what is missing.
+- **Workers.** Retrieval, grader, synthesizer, discovery, and ingestion run as separate Compose services (`worker-<name>`). Each skill is declared once and served as an MCP tool and an A2A skill; the gateway calls them over MCP, and the grader reaches Discovery, and Discovery reaches Ingestion, over A2A, with one trace and one remaining budget carried on every hop. The tools include `search_arxiv`, `get_paper`, `ingest_paper`, `ingest_status`, and `check_citations`. `AGENT_WORKERS=local` runs the same workers in one process (CLI, evals, tests).
+- **Answer cache.** The gateway keeps cited answers in Redis for an hour (`AGENT_CACHE_TTL_SECONDS`, 0 turns it off), keyed by the question, the collection, and the collection's document list, which is read through the RAG first so access checks still apply. It never stores refusals, capped answers, answers without citations, or answers that still have papers pending, and a Redis failure is just a miss. Checked live on 2026-12-10: a Self-RAG question took 10.9 s, the same question again 0.14 s.
+- **Screening and chat.** A question screen blocks listed injection patterns before any model call; greetings and questions about the assistant get a fixed reply; "which papers do you have" is answered from the document list.
+- **Gateway and Research mode.** `make research-up` starts the gateway on port 8100 (`POST /query/stream`, server-sent events); the web app's Research mode shows the run as a trail of steps, then the cited answer; the Mesh card says how many passages were kept and whether the answer cited any.
+- **Agent eval.** 40 questions in three modes. On 2026-12-10 the loop passed 0.775, with discovery 0.775 and direct RAG 0.55 (the loop's lead is the 8 injection rows the RAG's router refuses). The owner accepted the loop milestone with caveats.
 
-**Not built yet:** the Supervisor, FastMCP and A2A workers, the 40-question agent eval, a Postgres checkpointer, saved research turns and follow-up rewriting, and live checks of sign-in (built with mocked tests only).
+**Not done yet:** a Postgres checkpointer, saved research turns and follow-up rewriting, the supervisor's lookup route (built, off until it is evaluated), a real paper ingested end to end through the background queue, the five new paper tools checked live, and live checks of sign-in (mocked tests only). The 3 s arXiv limit is per process, so the discovery worker, the ingestion worker, and the queue task can together go faster than one request every 3 s.
 
 ---
 
@@ -417,7 +422,7 @@ make eval-sql COLLECTION_ID=<uuid>                 # does the workflow's SQL ret
 make check    # lint and tests for the API and agents, web type check and build, all in Docker
 ```
 
-- About 250 Python tests (API and agents) and about 50 web tests; every external service is mocked, and tests count provider calls to prove cache reuse. `src/tests/test_agent_rag_contract.py` checks the agents' copies of the API models against the API schema.
+- About 320 Python tests (API and agents) and about 70 web tests; every external service is mocked, and tests count provider calls to prove cache reuse. `src/tests/test_agent_rag_contract.py` checks the agents' copies of the API models against the API schema.
 - Lint is `ruff`, with 100-character lines.
 - Every function has type hints and a docstring.
 - Project rules for code style, security, and testing are in `.claude/rules/`.
@@ -443,7 +448,7 @@ make check    # lint and tests for the API and agents, web type check and build,
 | `src/app/mcp/` | MCP server and its typed client of the API |
 | `src/app/observability/` | Logs, metrics, tracing |
 | `src/app/workers/` | Celery app and tasks |
-| `src/agents/` | QueryMesh: research loop, gateway, RAG and arXiv clients, ingestion and paper registry, daily scheduler, shared middleware |
+| `src/agents/` | QueryMesh: supervisor graph, MCP and A2A workers, answer cache, question screen, gateway, RAG and arXiv clients, ingestion and paper registry, scheduler, shared middleware |
 | `ops/` | Compose file, Dockerfile, eval and demo scripts, Grafana dashboards |
 | `evals/v4/` | Questions, golden SQL, and reports |
 
@@ -466,7 +471,7 @@ make check    # lint and tests for the API and agents, web type check and build,
 - **The read-only SQL login** must be set by hand on a fresh database (step 3 above).
 - **The MCP server has no sign-in of its own.** A hosted version would need OAuth.
 - **The cloud deployment** is designed but not built.
-- **QueryMesh is partly built.** The retrieve, grade, rewrite, and answer loop, arXiv ingestion, the gateway, and Research mode exist but are not accepted against their checks: the 40-question agent eval is not written, and the loop was tried live on only two papers. The Supervisor, FastMCP and A2A workers, and saved research turns are not built; sign-in on the web app and the gateway is built but was not tried against a real Google client ([docs/plan.md](docs/plan.md), "QueryMesh"). The RAG has no document delete route yet, which new paper versions need, so an older version stays indexed.
+- **QueryMesh is mostly built, not fully accepted.** The loop passed the 40-question agent eval at 0.775 (injection rows aside, discovery and loop are close to direct RAG on comparison questions, where the loop loses C03 and C08), and the workers, background ingestion, and answer cache were checked live on one question each. A few gaps remain: no real paper has gone through the background queue, the answer cache and the new paper tools were tried on one question, the Mesh "Kept 46 of 46" refusal on broad questions is explained but not fixed in the grader prompt, and logged agent model cost shows 0 because the Gemini prices for those models are not set. Sign-in is built but was not tried against a real Google client. The RAG has no document delete route yet, which new paper versions need, so an older version stays indexed ([docs/plan.md](docs/plan.md), "QueryMesh").
 - **Reingest after the Neo4j move.** Chunks live in Neo4j now, so every collection made before it must be reingested. The full eval has not been rerun on the Neo4j and async stack.
 
 ---

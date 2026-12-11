@@ -9,32 +9,20 @@ peer.
 from uuid import uuid4
 
 import httpx
-import structlog
-from a2a.client import (
-    A2ACardResolver,
-    A2AClientError,
-    A2AClientTimeoutError,
-    ClientCallContext,
-    ClientConfig,
-    ClientFactory,
-)
+from a2a import client as a2a_client
 from a2a.client.client import Client
 from a2a.types import AgentCard, DataPart, Message, Part, Role, TaskState
 from opentelemetry import trace
 
+from agents.exceptions import WorkerError
 from agents.workers.contracts import Report, SkillSpec, Task
 from agents.workers.directory import worker_url
-from agents.workers.runtime import WorkerError, raise_failure
-from agents.workers.transport.common import (
-    REFUSED,
-    TIMED_OUT,
-    UNREACHABLE,
-    timeout_for,
-    trace_headers,
-)
+from agents.workers.runtime import raise_failure
+from agents.workers.transport import common
 from app.config.settings import Settings
+from app.observability.logs import get_logger
 
-logger = structlog.get_logger(__name__)
+logger = get_logger(__name__)
 tracer = trace.get_tracer(__name__)
 
 
@@ -64,25 +52,27 @@ class A2aPeers:
         """Resolve the peer's card, send one non-streaming message, and read its artifact."""
         seconds = self._settings.agent_peer_timeout_seconds
         base = worker_url(self._settings, spec.worker)
-        context = ClientCallContext(state={"http_kwargs": {"headers": trace_headers()}})
+        headers = common.trace_headers()
+        context = a2a_client.ClientCallContext(state={"http_kwargs": {"headers": headers}})
         try:
             async with httpx.AsyncClient(
-                timeout=timeout_for(seconds, self._settings), transport=self._transport,
+                timeout=common.timeout_for(seconds, self._settings), transport=self._transport,
             ) as http:
-                card = self._cards.get(base) or await A2ACardResolver(http, base).get_agent_card()
+                resolver = a2a_client.A2ACardResolver(http, base)
+                card = self._cards.get(base) or await resolver.get_agent_card()
                 self._cards[base] = card
-                config = ClientConfig(httpx_client=http, streaming=False)
-                client = ClientFactory(config).create(card)
+                config = a2a_client.ClientConfig(httpx_client=http, streaming=False)
+                client = a2a_client.ClientFactory(config).create(card)
                 return await self._first_report(client, spec, task, context)
-        except (httpx.TimeoutException, A2AClientTimeoutError) as exc:
-            message = TIMED_OUT.format(worker=spec.worker, seconds=seconds)
+        except (httpx.TimeoutException, a2a_client.A2AClientTimeoutError) as exc:
+            message = common.TIMED_OUT.format(worker=spec.worker, seconds=seconds)
             raise WorkerError(message) from exc
-        except (A2AClientError, httpx.HTTPError, OSError) as exc:
+        except (a2a_client.A2AClientError, httpx.HTTPError, OSError) as exc:
             logger.warning("peer_call_failed", worker=spec.worker, error=type(exc).__name__)
-            raise WorkerError(UNREACHABLE.format(worker=spec.worker)) from exc
+            raise WorkerError(common.UNREACHABLE.format(worker=spec.worker)) from exc
 
     async def _first_report[T: Task, R: Report](
-        self, client: Client, spec: SkillSpec[T, R], task: T, context: ClientCallContext
+        self, client: Client, spec: SkillSpec[T, R], task: T, context: a2a_client.ClientCallContext
     ) -> R:
         """Send the task message and return the report the peer put in its result artifact."""
         data = {"skill": spec.name, "task": task.model_dump(mode="json")}
@@ -95,7 +85,7 @@ class A2aPeers:
                     for part in artifact.parts:
                         if isinstance(part.root, DataPart):
                             return spec.report.model_validate(part.root.data)
-        raise WorkerError(REFUSED.format(worker=spec.worker, skill=spec.name))
+        raise WorkerError(common.REFUSED.format(worker=spec.worker, skill=spec.name))
 
     async def aclose(self) -> None:
         """Close nothing: each call opens and closes its own HTTP client."""

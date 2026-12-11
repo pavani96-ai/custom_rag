@@ -9,20 +9,15 @@ from agent_fixtures import COLLECTION_ID, passage_json
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from pydantic import BaseModel
 
-from agents.llm.client import AgentLlm, ModelOutputError, Reply
-from agents.llm.factory import ResearchModels
+from agents.exceptions import CitationError, ModelOutputError
+from agents.llm import schemas
+from agents.llm.client import AgentLlm
 from agents.llm.grading import grade_passages
 from agents.llm.prompts import ANSWER_FAILED, CITATION_REJECTED, NOT_ANSWERABLE
-from agents.llm.schemas import DraftAnswer, GradeResult, PassageGrade, QueryRewrite
-from agents.llm.synthesis import CitationError, checked_answer, write_answer
+from agents.llm.synthesis import checked_answer, write_answer
 from agents.retrieval.factory import build_rag_client
 from agents.retrieval.models import Passage
-from agents.supervisor.research import (
-    answer_research_question,
-    build_research_graph,
-    merge_passages,
-    route_after_grade,
-)
+from agents.supervisor import research
 from agents.supervisor.state import MeshState
 from app.config.settings import Settings
 
@@ -38,20 +33,22 @@ class ScriptedLlm:
         self.prompts: list[str] = []
         self.cost = cost
 
-    async def reply[T: BaseModel](self, prompt: str, schema: type[T], stage: str) -> Reply[T]:
+    async def reply[T: BaseModel](
+        self, prompt: str, schema: type[T], stage: str
+    ) -> schemas.Reply[T]:
         """Return the next queued reply, which must be of the asked schema."""
         self.prompts.append(prompt)
         value = self.replies.pop(0)
         assert isinstance(value, schema)
-        return Reply(value, self.cost)
+        return schemas.Reply(value, self.cost)
 
 
 def grade(
     *relevant: int, total: int = 3, sufficient: bool = True, missing: str = ""
-) -> GradeResult:
+) -> schemas.GradeResult:
     """Return a grader reply that keeps the given passage numbers out of `total`."""
-    grades = [PassageGrade(passage=n, relevant=n in relevant) for n in range(1, total + 1)]
-    return GradeResult(grades=grades, sufficient=sufficient, missing=missing)
+    grades = [schemas.PassageGrade(passage=n, relevant=n in relevant) for n in range(1, total + 1)]
+    return schemas.GradeResult(grades=grades, sufficient=sufficient, missing=missing)
 
 
 def rag_with(rounds: list[list[int]], seen: list[httpx.Request]) -> httpx.MockTransport:
@@ -66,9 +63,9 @@ def rag_with(rounds: list[list[int]], seen: list[httpx.Request]) -> httpx.MockTr
     return httpx.MockTransport(handle)
 
 
-def models(grader: ScriptedLlm, writer: ScriptedLlm) -> ResearchModels:
+def models(grader: ScriptedLlm, writer: ScriptedLlm) -> schemas.ResearchModels:
     """Bundle the two scripted models."""
-    return ResearchModels(grader=grader, writer=writer)
+    return schemas.ResearchModels(grader=grader, writer=writer)
 
 
 async def run(
@@ -76,8 +73,8 @@ async def run(
 ):
     """Answer one question on the research graph; return (trace ID, answer)."""
     rag = build_rag_client(settings, transport=transport)
-    graph = build_research_graph(rag, settings, models(grader, writer))
-    return await answer_research_question(graph, "What is CRAG?", COLLECTION, settings)
+    graph = research.build_research_graph(rag, settings, models(grader, writer))
+    return await research.answer_research_question(graph, "What is CRAG?", COLLECTION, settings)
 
 
 @pytest.mark.anyio
@@ -87,7 +84,7 @@ async def test_enough_passages_give_a_cited_answer(
     """One search, one grade, one answer: citations are renumbered and the cost adds up."""
     seen: list[httpx.Request] = []
     grader = ScriptedLlm(grade(2, 3))
-    writer = ScriptedLlm(DraftAnswer(answerable=True, text="Y [2] and X [1]."))
+    writer = ScriptedLlm(schemas.DraftAnswer(answerable=True, text="Y [2] and X [1]."))
     trace_id, answer = await run(agent_settings, rag_with([[1, 2, 3]], seen), grader, writer)
 
     assert answer.text == "Y [1] and X [2]."
@@ -107,10 +104,10 @@ async def test_not_enough_rewrites_the_query_and_searches_again(agent_settings: 
     seen: list[httpx.Request] = []
     grader = ScriptedLlm(
         grade(1, total=2, sufficient=False, missing="the dataset"),
-        QueryRewrite(query="CRAG benchmark dataset"),
+        schemas.QueryRewrite(query="CRAG benchmark dataset"),
         grade(1, 3, total=3),
     )
-    writer = ScriptedLlm(DraftAnswer(answerable=True, text="Found [1][2]."))
+    writer = ScriptedLlm(schemas.DraftAnswer(answerable=True, text="Found [1][2]."))
     _, answer = await run(agent_settings, rag_with([[1, 2], [2, 3]], seen), grader, writer)
 
     queries = [json.loads(r.read())["query"] for r in seen]
@@ -125,8 +122,8 @@ async def test_rewrite_cap_answers_with_what_is_missing(agent_settings: Settings
     """After the last allowed rewrite the answer is written and says what is still missing."""
     capped = agent_settings.model_copy(update={"agent_max_rewrites": 1})
     insufficient = grade(1, total=1, sufficient=False, missing="the training data")
-    grader = ScriptedLlm(insufficient, QueryRewrite(query="again"), insufficient)
-    writer = ScriptedLlm(DraftAnswer(answerable=True, text="Partly [1]."))
+    grader = ScriptedLlm(insufficient, schemas.QueryRewrite(query="again"), insufficient)
+    writer = ScriptedLlm(schemas.DraftAnswer(answerable=True, text="Partly [1]."))
     seen: list[httpx.Request] = []
     _, answer = await run(capped, rag_with([[1]], seen), grader, writer)
 
@@ -139,7 +136,7 @@ async def test_rewrite_cap_answers_with_what_is_missing(agent_settings: Settings
 async def test_citation_to_an_unknown_passage_is_withheld(agent_settings: Settings) -> None:
     """An answer that cites a passage number it was not given is not returned."""
     grader = ScriptedLlm(grade(1, total=1))
-    writer = ScriptedLlm(DraftAnswer(answerable=True, text="Claim [7]."))
+    writer = ScriptedLlm(schemas.DraftAnswer(answerable=True, text="Claim [7]."))
     _, answer = await run(agent_settings, rag_with([[1]], []), grader, writer)
     assert answer.text == CITATION_REJECTED
     assert answer.citations == [] and answer.limited_by == "citations"
@@ -149,9 +146,21 @@ async def test_citation_to_an_unknown_passage_is_withheld(agent_settings: Settin
 async def test_unanswerable_question_says_so_without_citations(agent_settings: Settings) -> None:
     """A writer that says answerable=false gives the fixed message."""
     grader = ScriptedLlm(grade(1, total=1))
-    writer = ScriptedLlm(DraftAnswer(answerable=False, text=""))
+    writer = ScriptedLlm(schemas.DraftAnswer(answerable=False, text=""))
     _, answer = await run(agent_settings, rag_with([[1]], []), grader, writer)
     assert answer.text == NOT_ANSWERABLE and answer.citations == []
+
+
+@pytest.mark.anyio
+async def test_refusal_names_what_the_grader_said_is_missing(agent_settings: Settings) -> None:
+    """A refusal after an insufficient grade says what was still needed, like a partial answer."""
+    missing = "a comparison of the files"
+    grader = ScriptedLlm(grade(1, total=1, sufficient=False, missing=missing))
+    writer = ScriptedLlm(schemas.DraftAnswer(answerable=False, text=""))
+    capped = agent_settings.model_copy(update={"agent_max_rewrites": 0})
+    _, answer = await run(capped, rag_with([[1]], []), grader, writer)
+    assert answer.text.startswith(NOT_ANSWERABLE)
+    assert "a comparison of the files" in answer.text and answer.citations == []
 
 
 @pytest.mark.anyio
@@ -179,7 +188,7 @@ async def test_recursion_limit_is_a_backstop(agent_settings: Settings) -> None:
     """LangGraph's recursion limit ends a run the caps did not, with what is kept so far."""
     tight = agent_settings.model_copy(update={"agent_recursion_limit": 5, "agent_max_rewrites": 5})
     insufficient = grade(1, total=1, sufficient=False)
-    grader = ScriptedLlm(*[insufficient, QueryRewrite(query="q")] * 4)
+    grader = ScriptedLlm(*[insufficient, schemas.QueryRewrite(query="q")] * 4)
     _, answer = await run(tight, rag_with([[1]], []), grader, ScriptedLlm())
     assert answer.limited_by == "recursion"
 
@@ -187,10 +196,11 @@ async def test_recursion_limit_is_a_backstop(agent_settings: Settings) -> None:
 def test_route_after_grade_covers_every_branch() -> None:
     """Rewrite only while the grader wants one and rewrites are left."""
     base: MeshState = {"question": "q", "collection_id": COLLECTION, "trace_id": "t"}
-    assert route_after_grade({**base, "decision": "enough"}, 2) == "synthesize"
-    assert route_after_grade({**base, "decision": "rewrite", "rewrites": 1}, 2) == "rewrite"
-    assert route_after_grade({**base, "decision": "rewrite", "rewrites": 2}, 2) == "synthesize"
-    assert route_after_grade({**base, "decision": "rewrite"}, 0) == "synthesize"
+    assert research.route_after_grade({**base, "decision": "enough"}, 2) == "synthesize"
+    rewrite = {**base, "decision": "rewrite"}
+    assert research.route_after_grade({**rewrite, "rewrites": 1}, 2) == "rewrite"
+    assert research.route_after_grade({**rewrite, "rewrites": 2}, 2) == "synthesize"
+    assert research.route_after_grade({**base, "decision": "rewrite"}, 0) == "synthesize"
 
 
 def passages(*numbers: int) -> list[Passage]:
@@ -200,7 +210,7 @@ def passages(*numbers: int) -> list[Passage]:
 
 def test_merge_passages_skips_chunks_already_seen() -> None:
     """New passages go after the known ones and a repeated chunk is not added twice."""
-    merged = merge_passages(passages(1, 2), passages(2, 3))
+    merged = research.merge_passages(passages(1, 2), passages(2, 3))
     assert [p.page for p in merged] == [1, 2, 3]
 
 
@@ -221,8 +231,11 @@ def test_a_grouped_citation_is_split_checked_and_renumbered() -> None:
 @pytest.mark.anyio
 async def test_grader_ignores_numbers_it_was_not_shown(agent_settings: Settings) -> None:
     """A verdict for passage 9 of 2 is ignored; an ungraded passage is not kept."""
-    reply = GradeResult(
-        grades=[PassageGrade(passage=1, relevant=True), PassageGrade(passage=9, relevant=True)],
+    reply = schemas.GradeResult(
+        grades=[
+            schemas.PassageGrade(passage=1, relevant=True),
+            schemas.PassageGrade(passage=9, relevant=True),
+        ],
         sufficient=True,
     )
     grading = await grade_passages(ScriptedLlm(reply), "q", passages(1, 2), agent_settings)
@@ -238,7 +251,7 @@ async def test_prompts_ask_for_every_paper_when_the_question_spans_several(
     question = "What do these papers claim?"
     grading = await grade_passages(grader, question, passages(1, 2), agent_settings)
     assert "every paper shown" in grader.prompts[0] and "source=" in grader.prompts[0]
-    writer = ScriptedLlm(DraftAnswer(answerable=True, text="Paper one [1]. Paper two [2]."))
+    writer = ScriptedLlm(schemas.DraftAnswer(answerable=True, text="Paper one [1]. Paper two [2]."))
     await write_answer(writer, question, grading.relevant, "", agent_settings)
     assert "answer for each paper in turn" in writer.prompts[0]
 
@@ -265,11 +278,11 @@ async def test_model_reply_that_misses_its_schema_is_an_error() -> None:
 
     settings = Settings(llm_prices_per_mtok={"m": (2.0, 8.0)})
     good = GeminiJson(FakeLlm('{"query": "x"}'), "m", settings)  # type: ignore[arg-type]
-    reply = await good.reply("p", QueryRewrite, "agent_rewrite")
+    reply = await good.reply("p", schemas.QueryRewrite, "agent_rewrite")
     assert reply.value.query == "x" and reply.cost_usd == pytest.approx(2.0)
     bad = GeminiJson(FakeLlm("not json"), "m", settings)  # type: ignore[arg-type]
     with pytest.raises(ModelOutputError):
-        await bad.reply("p", QueryRewrite, "agent_rewrite")
+        await bad.reply("p", schemas.QueryRewrite, "agent_rewrite")
 
     class CutOffLlm:
         """A model whose reply ends before it is complete, and one that fails otherwise."""
@@ -284,10 +297,10 @@ async def test_model_reply_that_misses_its_schema_is_an_error() -> None:
 
     cut = GeminiJson(CutOffLlm("Response was terminated early: MAX_TOKENS"), "m", settings)  # type: ignore[arg-type]
     with pytest.raises(ModelOutputError):
-        await cut.reply("p", QueryRewrite, "agent_rewrite")
+        await cut.reply("p", schemas.QueryRewrite, "agent_rewrite")
     other = GeminiJson(CutOffLlm("boom"), "m", settings)  # type: ignore[arg-type]
     with pytest.raises(RuntimeError, match="boom"):
-        await other.reply("p", QueryRewrite, "agent_rewrite")
+        await other.reply("p", schemas.QueryRewrite, "agent_rewrite")
 
 
 def test_scripted_llm_satisfies_the_protocol() -> None:
@@ -299,7 +312,9 @@ def test_scripted_llm_satisfies_the_protocol() -> None:
 class BrokenLlm:
     """A model whose reply ends early (MAX_TOKENS), as the client reports it."""
 
-    async def reply[T: BaseModel](self, prompt: str, schema: type[T], stage: str) -> Reply[T]:
+    async def reply[T: BaseModel](
+        self, prompt: str, schema: type[T], stage: str
+    ) -> schemas.Reply[T]:
         """Raise the error the client raises for a reply that ended before it was complete."""
         raise ModelOutputError(stage)
 
@@ -316,7 +331,9 @@ async def test_a_reply_that_ends_early_quotes_the_kept_passages(agent_settings: 
 class GradesThenBreaks(ScriptedLlm):
     """A grader that answers its queued replies, then returns an unusable reply."""
 
-    async def reply[T: BaseModel](self, prompt: str, schema: type[T], stage: str) -> Reply[T]:
+    async def reply[T: BaseModel](
+        self, prompt: str, schema: type[T], stage: str
+    ) -> schemas.Reply[T]:
         """Return the next queued reply, or fail like a reply that ended early."""
         if not self.replies:
             raise ModelOutputError(stage)
@@ -329,9 +346,10 @@ async def test_an_unusable_grade_keeps_the_passages_an_earlier_grade_kept(
 ) -> None:
     """The second grade breaks: the answer is written from the first grade's kept passage."""
     grader = GradesThenBreaks(
-        grade(1, total=2, sufficient=False, missing="the dataset"), QueryRewrite(query="again")
+        grade(1, total=2, sufficient=False, missing="the dataset"),
+        schemas.QueryRewrite(query="again"),
     )
-    writer = ScriptedLlm(DraftAnswer(answerable=True, text="Found [1]."))
+    writer = ScriptedLlm(schemas.DraftAnswer(answerable=True, text="Found [1]."))
     _, answer = await run(agent_settings, rag_with([[1, 2], [2, 3]], []), grader, writer)
 
     assert [c.page for c in answer.citations] == [1]

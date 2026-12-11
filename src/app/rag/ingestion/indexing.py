@@ -8,32 +8,25 @@ questions are answered by the table routes.
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 
-import structlog
 from llama_index.core.schema import TextNode
 
 from app.config.settings import Settings
 from app.db.database import Db
 from app.db.jobs import record_failure, record_success, set_status
 from app.guardrails.scan import InjectionScanner
+from app.observability.logs import get_logger
 from app.observability.metrics import record_ingest_path
 from app.observability.tracing import record_step, timed_stage
 from app.rag.ingestion.titles import document_title, embedded_title, section_kind, title_text
 from app.rag.providers.document_ai import OCR_MIME_TYPES, ocr_pages
 from app.rag.providers.embedder import Embedder
-from app.rag.services.ingest_pipeline import (
-    Chunk,
-    build_chunks,
-    build_layout_chunks,
-    build_table_card_chunks,
-    extract_pages,
-    uses_layout_reader,
-)
+from app.rag.services import ingest_pipeline
 from app.rag.storage.chunk_store import ChunkStore, chunk_row
 from app.rag.storage.document_storage import ObjectStorage
 from app.rag.structured.table_cards import table_cards
 from app.rag.structured.table_ingest import index_tables, is_table_file
 
-logger = structlog.get_logger(__name__)
+logger = get_logger(__name__)
 
 
 @dataclass(frozen=True)
@@ -120,14 +113,14 @@ def _run_table_steps(
     return len(chunks)
 
 
-def _table_card_chunks(db: Db, job: IndexJob, settings: Settings) -> list[Chunk]:
+def _table_card_chunks(db: Db, job: IndexJob, settings: Settings) -> list[ingest_pipeline.Chunk]:
     """Write the stored sheets' table cards as search chunks."""
     with timed_stage("table_cards"):
         cards = table_cards(
             db, job.document_id, job.filename, settings.table_card_max_values,
             settings.chunk_chars,
         )
-        chunks = build_table_card_chunks(job.document_id, cards)
+        chunks = ingest_pipeline.build_table_card_chunks(job.document_id, cards)
         record_step(output={"sheets": len(cards), "chunks": len(chunks)})
     return chunks
 
@@ -177,7 +170,7 @@ def _has_tables(db: Db, document_id: str) -> bool:
 
 def _load_chunks(
     data: bytes, storage_key: str, document_id: str, settings: Settings
-) -> tuple[int, list[Chunk], str]:
+) -> tuple[int, list[ingest_pipeline.Chunk], str]:
     """Return the page count, chunks, and reader name of the stored original's bytes."""
     suffix = PurePosixPath(storage_key).suffix
     with timed_stage("parse_document"):
@@ -189,7 +182,7 @@ def _load_chunks(
 
 def _parsed(
     data: bytes, suffix: str, document_id: str, settings: Settings
-) -> tuple[int, list[Chunk], str]:
+) -> tuple[int, list[ingest_pipeline.Chunk], str]:
     """Chunk with the layout ingestor when it reads the type; the plain reader for the rest.
 
     The ingestor failing counts as "cannot" and falls back to the plain reader. An image has no
@@ -199,10 +192,10 @@ def _parsed(
     kind = suffix.lower()
     if kind in OCR_MIME_TYPES and kind != ".pdf":
         return 0, [], "plain"
-    if not uses_layout_reader(suffix):
+    if not ingest_pipeline.uses_layout_reader(suffix):
         return (*_plain_chunks(data, suffix, document_id, settings), "plain")
     try:
-        pages, chunks = build_layout_chunks(document_id, data, suffix, settings)
+        pages, chunks = ingest_pipeline.build_layout_chunks(document_id, data, suffix, settings)
     except (RuntimeError, ValueError, OSError) as error:  # LayoutIngestorError is a RuntimeError
         logger.warning("layout_fallback", suffix=suffix, error_type=type(error).__name__)
         return (*_plain_chunks(data, suffix, document_id, settings), "layout_fallback")
@@ -213,15 +206,15 @@ def _parsed(
 
 def _plain_chunks(
     data: bytes, suffix: str, document_id: str, settings: Settings
-) -> tuple[int, list[Chunk]]:
+) -> tuple[int, list[ingest_pipeline.Chunk]]:
     """Read the file with SimpleDirectoryReader and split it with SentenceSplitter."""
-    text_pages = extract_pages(data, suffix)
-    return len(text_pages), build_chunks(document_id, text_pages, settings)
+    text_pages = ingest_pipeline.extract_pages(data, suffix)
+    return len(text_pages), ingest_pipeline.build_chunks(document_id, text_pages, settings)
 
 
 def _readable_chunks(
     data: bytes, job: IndexJob, settings: Settings
-) -> tuple[int, list[Chunk], str]:
+) -> tuple[int, list[ingest_pipeline.Chunk], str]:
     """Return the page count, chunks, and reader name (layout, plain, or ocr) of a document.
 
     A PDF or image that the first reader finds no text in goes to Document AI when it is set up.
@@ -245,12 +238,12 @@ def _suffix(storage_key: str) -> str:
 
 def _ocr_chunks(
     data: bytes, storage_key: str, document_id: str, settings: Settings
-) -> tuple[int, list[Chunk]]:
+) -> tuple[int, list[ingest_pipeline.Chunk]]:
     """Read a scanned PDF's or an image's pages with Document AI and chunk the text."""
     logger.info("index_ocr_started", document_id=document_id)
     with timed_stage("ocr_document"):
         pages = ocr_pages(data, settings, OCR_MIME_TYPES[_suffix(storage_key)])
-        chunks = build_chunks(document_id, pages, settings)
+        chunks = ingest_pipeline.build_chunks(document_id, pages, settings)
         record_step(output={"pages": len(pages), "chunks": len(chunks)})
     return len(pages), chunks
 
@@ -263,7 +256,7 @@ def _clear_old_chunks(store: ChunkStore, job: IndexJob, settings: Settings) -> N
 
 
 def _replace_chunks(
-    embedder: Embedder, store: ChunkStore, chunks: list[Chunk], job: IndexJob,
+    embedder: Embedder, store: ChunkStore, chunks: list[ingest_pipeline.Chunk], job: IndexJob,
     settings: Settings, title: str,
 ) -> None:
     """Write the new chunks, then delete the earlier run's chunks they replace.
@@ -296,7 +289,7 @@ def _undo_new_chunks(store: ChunkStore, chunk_ids: set[str], job: IndexJob) -> N
 
 
 def _title(
-    db: Db, job: IndexJob, chunks: list[Chunk], data: bytes, settings: Settings
+    db: Db, job: IndexJob, chunks: list[ingest_pipeline.Chunk], data: bytes, settings: Settings
 ) -> str:
     """Return the document's title: the file's own metadata title, else read from its chunks."""
     with timed_stage("title_extract"):
@@ -306,7 +299,8 @@ def _title(
 
 
 def _write_chunks(
-    embedder: Embedder, store: ChunkStore, chunks: list[Chunk], job: IndexJob, settings: Settings,
+    embedder: Embedder, store: ChunkStore, chunks: list[ingest_pipeline.Chunk], job: IndexJob,
+    settings: Settings,
     title: str = "",
 ) -> None:
     """Scan the chunks, embed them in batches, and write them to the chunk store."""
@@ -348,7 +342,7 @@ def _index_tables(
     return tables or []
 
 
-def _chunk_node(chunk: Chunk, job: IndexJob, title: str = "") -> TextNode:
+def _chunk_node(chunk: ingest_pipeline.Chunk, job: IndexJob, title: str = "") -> TextNode:
     """Build one node with a stable ID. Its metadata is stored on the chunk, never embedded.
 
     document_title is an answer label; section_kind keeps reference lists out of the graph.

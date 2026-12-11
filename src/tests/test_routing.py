@@ -17,19 +17,15 @@ from app.rag.routing.classifier import (
     classify_question,
     table_for,
 )
-from app.schema.models import (
-    DatasetSummary,
-    DocumentSummary,
-    RouteAnswers,
-)
+from app.schema import models
 
 pytestmark = pytest.mark.anyio
 
 DATASETS = [
-    DatasetSummary(
+    models.DatasetSummary(
         table_name="d_aaa", sheet_name="Jan", filename="sales.xlsx", columns=["item", "revenue"]
     ),
-    DatasetSummary(
+    models.DatasetSummary(
         table_name="d_bbb", sheet_name="Patients", filename="records.json", columns=["id", "age"]
     ),
 ]
@@ -62,13 +58,13 @@ class FakeClient:
     async def system_one(
         self, state: str, questions: dict[str, Choice], model: str | None = None,
         response_model: type | None = None,
-    ) -> RouteAnswers:
+    ) -> models.RouteAnswers:
         """Record the request and return the typed answers."""
         call = {"state": state, "questions": questions, "model": model}
         self.calls.append({**call, "response_model": response_model})
         if self.error is not None:
             raise self.error
-        return RouteAnswers(
+        return models.RouteAnswers(
             model=model or "m", usage=Usage(input_tokens=10, output_tokens=1),
             query_type=_choice(self.query_type, self.confidence),
             dataset=_choice(self.dataset, 0.8) if self.dataset is not None else None,
@@ -143,8 +139,8 @@ def test_decision_client_retries_a_busy_router_from_settings() -> None:
 
 
 DOCUMENTS = [
-    DocumentSummary(document_id="doc-a", filename="a.pdf"),
-    DocumentSummary(document_id="doc-b", filename="b.pdf"),
+    models.DocumentSummary(document_id="doc-a", filename="a.pdf"),
+    models.DocumentSummary(document_id="doc-b", filename="b.pdf"),
 ]
 
 

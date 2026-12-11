@@ -48,6 +48,8 @@ export interface ResearchDone {
   /** The cap that stopped the run (for example "rewrites"), or null when it finished. */
   limited_by: string | null;
   trace_id: string;
+  /** Send this with the next question so the run keeps the conversation's history. */
+  conversation_id?: string;
 }
 
 export interface ResearchHandlers {
@@ -131,6 +133,15 @@ export function lastGrade(statuses: ResearchStatus[]): { found: number; kept: nu
   return null;
 }
 
+/** The Query Mesh card's chip: what the grader kept, plus "none cited" when the answer cites nothing. */
+export function meshChip(grade: { found: number; kept: number } | null, cited: number): string {
+  if (grade === null) {
+    return "Done";
+  }
+  const kept = `Kept ${grade.kept} of ${grade.found}`;
+  return cited === 0 ? `${kept} · none cited` : kept;
+}
+
 /** The answer's citations in the shape the chat's answer text and source panel use. */
 export function citedPassages(done: ResearchDone): CitedPassage[] {
   return done.citations.map((citation) => ({
@@ -181,7 +192,7 @@ export function dispatchResearchEvent(event: StreamEvent, handlers: ResearchHand
 /** Ask one research question and stream its run. Resolves after the stream ends. */
 export async function streamResearch(
   base: string,
-  body: { query: string; collection_id: string },
+  body: { query: string; collection_id: string; conversation_id?: string },
   handlers: ResearchHandlers,
 ): Promise<void> {
   let response: Response;

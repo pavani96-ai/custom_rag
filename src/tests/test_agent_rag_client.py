@@ -6,8 +6,9 @@ import httpx
 import pytest
 from agent_fixtures import COLLECTION_ID, Handler, passage_json
 
+from agents.exceptions import RagError
 from agents.retrieval.auth import NoToken, TokenProvider
-from agents.retrieval.client import RagClient, RagError
+from agents.retrieval.client import RagClient
 from agents.retrieval.factory import retry_policy
 from app.config.settings import Settings
 

@@ -13,7 +13,7 @@ first; for adding a node or worker follow `add-agent-node`, which this skill bac
 
 - `src/requirements.txt` pins `langgraph==1.2.25` (runtime, test, and agents images; not on the
   host). Do not upgrade without `make check` and a CHANGELOG entry.
-- `langgraph-checkpoint-postgres` is **not** installed. Adding it is a decision (see Checkpointer).
+- `langgraph-checkpoint-postgres==3.3.0` is installed (owner approved a Postgres checkpointer, 2026-12-09; built 2026-12-11, see Checkpointer).
 
 | What | Where |
 |---|---|
@@ -73,13 +73,15 @@ say so and leave it out.
 - A checkpointer stores **run state** (where a run is in its loop) per `thread_id`. It is not
   chat memory: conversation history lives in the RAG (`conversation_id`; owner, 2026-12-09).
 - Tests use `InMemorySaver` (`langgraph.checkpoint.memory`).
-- `AsyncPostgresSaver` (`langgraph.checkpoint.postgres.aio`, package
-  `langgraph-checkpoint-postgres`) opens its own psycopg connection and creates its own tables
-  with `setup()`. That conflicts with CLAUDE.md ("all SQL goes through `Db`", migrations in
-  `db/migrations/`). **Ask the owner before adding it**; options are an accepted exception with
-  its own schema and role, or a saver built on `Db`.
-- `thread_id` is a server-made run ID, never user text. Checkpoints hold questions and passages,
-  so they follow the retention setting (`.claude/rules/data-privacy.md`).
+- `AsyncPostgresSaver` (`langgraph.checkpoint.postgres.aio`) is built in
+  `agents/supervisor/checkpoints.py` as an accepted exception to "all SQL goes through `Db`", like
+  the paper registry: the saver's tables live in schema `agents`, `setup()` runs on a login
+  connection, and the saver runs on a pool whose connections `SET ROLE agents_rw` (migration 0016
+  grants that role the saver's tables). `build_supervisor_graph(..., checkpointer=saver)`; the
+  gateway passes one (`AGENT_CHECKPOINTS`), the CLI and evals pass none.
+- `thread_id` is the conversation ID (a UUID the gateway issues or the caller sends back) or, with none, the question's trace ID; never free user text. A conversation's thread also holds its memory (`history`, `summary`): reset every other state field in the input of each question (`fresh_input`). Checkpoints
+  hold questions and passages, so the scheduler deletes runs older than
+  `AGENT_CHECKPOINT_TTL_DAYS` (hourly task `agents.purge_checkpoints`).
 - `interrupt(payload)` pauses a node; resume with `Command(resume=value)` on the same `thread_id`.
   The node **restarts from the top** on resume, so code before `interrupt()` must be idempotent.
   Interrupts need a checkpointer.

@@ -14,19 +14,45 @@ from agents.workers.contracts.base import (
     Task,
     WorkerFailure,
 )
-from agents.workers.contracts.discovery import FIND_PAPERS, FindReport, FindTask
+from agents.workers.contracts.discovery import (
+    FIND_PAPERS,
+    GET_PAPER,
+    SEARCH_ARXIV,
+    FindReport,
+    FindTask,
+    GetPaperReport,
+    GetPaperTask,
+    SearchArxivReport,
+    SearchArxivTask,
+)
 from agents.workers.contracts.grader import (
     CLASSIFY,
+    CONDENSE,
     GRADE,
     REWRITE,
+    SUMMARIZE,
     ClassifyReport,
     ClassifyTask,
+    CondenseReport,
+    CondenseTask,
     GradeReport,
     GradeTask,
     RewriteReport,
     RewriteTask,
+    SummarizeReport,
+    SummarizeTask,
 )
-from agents.workers.contracts.ingestion import QUEUE_PAPERS, QueueReport, QueueTask
+from agents.workers.contracts.ingestion import (
+    INGEST_PAPER,
+    INGEST_STATUS,
+    QUEUE_PAPERS,
+    IngestPaperReport,
+    IngestPaperTask,
+    IngestStatusReport,
+    IngestStatusTask,
+    QueueReport,
+    QueueTask,
+)
 from agents.workers.contracts.retrieval import (
     ASK,
     LIST_PAPERS,
@@ -38,16 +64,30 @@ from agents.workers.contracts.retrieval import (
     SearchReport,
     SearchTask,
 )
-from agents.workers.contracts.synthesizer import WRITE, WriteReport, WriteTask
+from agents.workers.contracts.synthesizer import (
+    CHECK_CITATIONS,
+    WRITE,
+    CheckReport,
+    CheckTask,
+    WriteReport,
+    WriteTask,
+)
 
 SKILLS: tuple[SkillSpec, ...] = (
-    SEARCH, ASK, LIST_PAPERS, GRADE, REWRITE, CLASSIFY, WRITE, FIND_PAPERS, QUEUE_PAPERS,
+    SEARCH, ASK, LIST_PAPERS, GRADE, REWRITE, CLASSIFY, CONDENSE, SUMMARIZE, WRITE,
+    CHECK_CITATIONS, FIND_PAPERS, SEARCH_ARXIV, GET_PAPER, QUEUE_PAPERS, INGEST_PAPER,
+    INGEST_STATUS,
 )
 
 __all__ = [
-    "ASK", "CLASSIFY", "FIND_PAPERS", "GRADE", "LIST_PAPERS", "QUEUE_PAPERS", "REWRITE", "SEARCH",
-    "SKILLS", "WRITE", "AskReport", "AskTask", "Budget", "ClassifyReport", "ClassifyTask",
-    "Contract", "FindReport", "FindTask", "GradeReport", "GradeTask", "ListReport", "ListTask",
-    "QueueReport", "QueueTask", "Report", "RewriteReport", "RewriteTask", "SearchReport",
-    "SearchTask", "SkillSpec", "Task", "WorkerFailure", "WriteReport", "WriteTask",
+    "ASK", "CHECK_CITATIONS", "CLASSIFY", "CONDENSE", "FIND_PAPERS", "GET_PAPER", "GRADE",
+    "INGEST_PAPER", "INGEST_STATUS", "LIST_PAPERS", "QUEUE_PAPERS", "REWRITE", "SEARCH",
+    "SEARCH_ARXIV", "SKILLS", "SUMMARIZE", "WRITE", "AskReport", "AskTask", "Budget",
+    "CheckReport", "CheckTask", "ClassifyReport", "ClassifyTask", "CondenseReport",
+    "CondenseTask", "Contract", "FindReport", "FindTask", "GetPaperReport", "GetPaperTask",
+    "GradeReport", "GradeTask", "IngestPaperReport", "IngestPaperTask", "IngestStatusReport",
+    "IngestStatusTask", "ListReport", "ListTask", "QueueReport", "QueueTask", "Report",
+    "RewriteReport", "RewriteTask", "SearchArxivReport", "SearchArxivTask", "SearchReport",
+    "SearchTask", "SkillSpec", "SummarizeReport", "SummarizeTask", "Task", "WorkerFailure",
+    "WriteReport", "WriteTask",
 ]

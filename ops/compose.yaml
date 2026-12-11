@@ -173,6 +173,10 @@ services:
       # The paper registry (agents.papers) that `make ingest` reads and writes as role agents_rw.
       DATABASE_URL: postgresql://rag:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/rag
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      # The commands run here (ask, ingest, agent-eval) print their JSON result on stdout.
+      LOG_STREAM: stderr
+      # Where the worker services listen: `agent-eval MODE=mesh` calls them (`make research-up`).
+      AGENT_WORKER_URLS: *agent-worker-urls
       # Google credentials for Gemini on Vertex AI (GEMINI_VERTEX=true), read-only: the grader
       # and the answer writer call Gemini like the API does.
       GOOGLE_APPLICATION_CREDENTIALS: /secrets/gcp-credentials.json
@@ -323,6 +327,13 @@ services:
       AGENT_WORKERS: ${AGENT_WORKERS:-remote}
       AGENT_WORKER_URLS: *agent-worker-urls
       AGENT_LOOKUP_ROUTE: ${AGENT_LOOKUP_ROUTE:-false}
+      # The answer cache (milestone 5): Redis, an exact-match answer kept this many seconds (0: off).
+      REDIS_URL: redis://redis:6379/0
+      AGENT_CACHE_TTL_SECONDS: ${AGENT_CACHE_TTL_SECONDS:-3600}
+      # Run-state checkpoints (the `agents` schema); AGENT_CHECKPOINTS=false turns them off.
+      DATABASE_URL: postgresql://rag:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/rag
+      AGENT_CHECKPOINTS: ${AGENT_CHECKPOINTS:-true}
+      AGENT_CHECKPOINT_TTL_DAYS: ${AGENT_CHECKPOINT_TTL_DAYS:-7}
     volumes:
       - ${DOCUMENT_AI_CREDENTIALS_FILE:-./no-credentials.json}:/secrets/gcp-credentials.json:ro
     ports:
@@ -330,6 +341,10 @@ services:
     depends_on:
       api:
         condition: service_started
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
       worker-retrieval:
         condition: service_healthy
       worker-grader:

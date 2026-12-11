@@ -5,15 +5,8 @@ from uuid import UUID
 
 from psycopg import errors
 
+from app.db import jobs
 from app.db.database import AsyncDb
-from app.db.jobs import (
-    ExistingDocument,
-    RetryCandidate,
-    find_active_document,
-    insert_queued,
-    mark_published,
-    reset_for_retry,
-)
 from app.rag.storage.document_storage import ObjectStorage, require_original
 from app.schema.models import IngestItem
 from app.workers.tasks import index_document_task
@@ -39,40 +32,40 @@ async def queue_document(
     loses the insert race (unique index violation) also gets the winner's document.
     """
     storage_key = await require_original(storage, collection_id, item.upload_id, item.filename)
-    existing = await find_active_document(db, collection_id, item.upload_id)
+    existing = await jobs.find_active_document(db, collection_id, item.upload_id)
     if existing is not None:
         return _duplicate(existing)
     try:
-        document_id, job_id = await insert_queued(
+        document_id, job_id = await jobs.insert_queued(
             db, workspace_id=workspace_id, collection_id=collection_id, item=item,
             storage_key=storage_key,
         )
     except errors.UniqueViolation:
-        winner = await find_active_document(db, collection_id, item.upload_id)
+        winner = await jobs.find_active_document(db, collection_id, item.upload_id)
         if winner is None:
             raise
         return _duplicate(winner)
     _send_job(job_id, document_id, collection_id, workspace_id, item.filename, storage_key)
-    await mark_published(db, job_id)
+    await jobs.mark_published(db, job_id)
     return QueueResult(document_id, job_id, item.filename, "queued")
 
 
 async def requeue_document(
-    db: AsyncDb, collection_id: UUID, candidate: RetryCandidate
+    db: AsyncDb, collection_id: UUID, candidate: jobs.RetryCandidate
 ) -> QueueResult | None:
     """Queue a failed or empty document again. Return None when another request got there first."""
-    job_id = await reset_for_retry(db, collection_id, candidate)
+    job_id = await jobs.reset_for_retry(db, collection_id, candidate)
     if job_id is None:
         return None
     _send_job(
         job_id, candidate.document_id, collection_id, candidate.workspace_id, candidate.filename,
         candidate.storage_key,
     )
-    await mark_published(db, job_id)
+    await jobs.mark_published(db, job_id)
     return QueueResult(candidate.document_id, job_id, candidate.filename, "queued")
 
 
-def _duplicate(existing: ExistingDocument) -> QueueResult:
+def _duplicate(existing: jobs.ExistingDocument) -> QueueResult:
     """Describe an existing document as a duplicate. Its IDs and original name are reused."""
     return QueueResult(existing.document_id, existing.job_id, existing.filename, "duplicate")
 

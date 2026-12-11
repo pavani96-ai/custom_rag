@@ -24,6 +24,7 @@ import {
   gatewayBase,
   lastGrade,
   limitNote,
+  meshChip,
   streamResearch,
 } from "../../lib/research-stream";
 import { papersCited, routeLabel, sourceLines, sourceTally, sqlStatements } from "../../lib/unified";
@@ -116,7 +117,7 @@ function MeshCard({ run }: { run: AskRun }) {
         <h3>Query Mesh</h3>
         {side.state === "working" ? <span className="ask-chip">Running</span> : null}
         {side.state === "done" ? (
-          <span className="ask-chip">{grade ? `Kept ${grade.kept} of ${grade.found}` : "Done"}</span>
+          <span className="ask-chip">{meshChip(grade, side.value.citations.length)}</span>
         ) : null}
       </header>
       {side.state === "error" ? <p role="alert">{side.message}</p> : null}
@@ -193,6 +194,8 @@ export default function AskPage() {
   const [selected, setSelected] = useState<CitedPassage | null>(null);
   const [draft, setDraft] = useState("");
   const [busy, setBusy] = useState(false);
+  // QueryMesh keeps this conversation's history (last turns plus a summary) behind this ID.
+  const [meshConversation, setMeshConversation] = useState<string | undefined>(undefined);
 
   const base = apiBase();
   const active = runs.find((run) => run.id === activeId) ?? null;
@@ -233,11 +236,14 @@ export default function AskPage() {
     const handlers = {
       onStatus: (status: ResearchStatus) =>
         updateRun(id, (run) => ({ ...run, statuses: [...run.statuses, status] })),
-      onDone: (value: ResearchDone) =>
-        updateRun(id, (run) => ({ ...run, mesh: { state: "done", value } })),
+      onDone: (value: ResearchDone) => {
+        setMeshConversation(value.conversation_id);
+        updateRun(id, (run) => ({ ...run, mesh: { state: "done", value } }));
+      },
     };
+    const body = { query, collection_id: collectionId, conversation_id: meshConversation };
     try {
-      await streamResearch(gatewayBase(), { query, collection_id: collectionId }, handlers);
+      await streamResearch(gatewayBase(), body, handlers);
     } catch (caught) {
       const message = messageOf(caught, "QueryMesh could not answer.");
       updateRun(id, (run) => ({ ...run, mesh: { state: "error", message } }));

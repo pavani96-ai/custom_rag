@@ -5,7 +5,8 @@ from typing import Any
 
 import pytest
 
-from agents.middleware.limits import BudgetExceededError, Limits, Usage, check_budget
+from agents.exceptions import BudgetExceededError
+from agents.middleware.limits import Limits, Usage, check_budget
 from agents.middleware.node import StateUpdate, guarded_node
 
 LIMITS = Limits(max_steps=3, max_tool_calls=2, max_cost_usd=0.10)

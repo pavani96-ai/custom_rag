@@ -8,20 +8,21 @@ here: a model call is not free to repeat, and the RAG client retries its own cal
 from datetime import timedelta
 
 import httpx
-import structlog
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 from mcp.shared.exceptions import McpError
 from opentelemetry import trace
 
+from agents.exceptions import WorkerError
 from agents.retrieval.auth import current_user_token
 from agents.workers.contracts import Report, SkillSpec, Task
 from agents.workers.directory import worker_url
-from agents.workers.runtime import WorkerError, raise_failure
+from agents.workers.runtime import raise_failure
 from agents.workers.transport.common import BEARER, REFUSED, UNREACHABLE, timeout_for, trace_headers
 from app.config.settings import Settings
+from app.observability.logs import get_logger
 
-logger = structlog.get_logger(__name__)
+logger = get_logger(__name__)
 tracer = trace.get_tracer(__name__)
 
 

@@ -10,8 +10,9 @@ over A2A.
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 
-from agents.llm.factory import ResearchModels, build_models
-from agents.papers.discovery import Discovery, build_discovery, open_discovery, registry_opener
+from agents.llm.factory import build_models
+from agents.llm.schemas import ResearchModels
+from agents.papers.discovery import Discovery, build_discovery, open_discovery
 from agents.retrieval.client import RagClient
 from agents.retrieval.factory import build_rag_client
 from agents.workers.directory import DISCOVERY, GRADER, INGESTION, RETRIEVAL, SYNTHESIZER
@@ -52,7 +53,7 @@ def build_local_mesh(
     mesh.register(SynthesizerWorker(models.writer, settings).skills())
     if discovery is not None:
         mesh.register(DiscoveryWorker(discovery, models.grader, settings, mesh).skills())
-        mesh.register(IngestionWorker(discovery.open_registry, settings).skills())
+        mesh.register(IngestionWorker(discovery, settings).skills())
     return mesh
 
 
@@ -86,5 +87,6 @@ def build_worker(name: str, settings: Settings) -> tuple[list[BoundSkill], list[
         )
         return worker.skills(), [discovery.aclose]
     if name == INGESTION:
-        return IngestionWorker(registry_opener(settings), settings).skills(), []
+        discovery = open_discovery(settings)
+        return IngestionWorker(discovery, settings).skills(), [discovery.aclose]
     raise ValueError(f"Unknown worker {name!r}.")

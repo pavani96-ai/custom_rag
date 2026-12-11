@@ -8,7 +8,7 @@ import pytest
 from app.config.settings import get_settings
 from app.exception_handling.exceptions import PlanError
 from app.rag.services import multistep_pipeline
-from app.schema.models import PlanStep, QueryPlan, StepInput
+from app.schema.models import DatasetSummary, PlanStep, QueryPlan, StepInput
 
 pytestmark = pytest.mark.anyio
 
@@ -65,7 +65,7 @@ async def test_plan_question_returns_a_checked_plan(monkeypatch: pytest.MonkeyPa
         lambda settings, level, model="": levels.append(level) or llm,
     )
     datasets = [
-        multistep_pipeline.DatasetSummary(
+        DatasetSummary(
             table_name="d_a", sheet_name="data", filename="records.json", columns=["id"]
         )
     ]

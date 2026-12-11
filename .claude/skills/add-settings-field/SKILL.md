@@ -1,6 +1,7 @@
 ---
 name: add-settings-field
 description: Use when a feature needs a new config value, environment variable, timeout, limit, or secret, or when code is about to read os.environ directly.
+disable-model-invocation: true
 ---
 
 # Add a settings field

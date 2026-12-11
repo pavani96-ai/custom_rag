@@ -11,6 +11,7 @@ from app.api import auth
 from app.api import routes as routes
 from app.api.main import app
 from app.api.routes import get_db, get_storage
+from app.db import jobs
 from app.db.jobs import ExistingDocument
 from app.rag.storage.document_storage import LocalStorage
 from app.workers import ingest
@@ -26,10 +27,10 @@ def queued(monkeypatch: pytest.MonkeyPatch) -> list[tuple]:
         auth, "collection_membership", aresult(lambda conn, cid, uid: (str(uuid4()), "owner"))
     )
     monkeypatch.setattr(
-        ingest, "insert_queued", aresult(lambda conn, **kwargs: (str(uuid4()), str(uuid4()))),
+        jobs, "insert_queued", aresult(lambda conn, **kwargs: (str(uuid4()), str(uuid4()))),
     )
-    monkeypatch.setattr(ingest, "mark_published", aresult(lambda conn, job_id: None))
-    monkeypatch.setattr(ingest, "find_active_document", aresult(lambda conn, cid, digest: None))
+    monkeypatch.setattr(jobs, "mark_published", aresult(lambda conn, job_id: None))
+    monkeypatch.setattr(jobs, "find_active_document", aresult(lambda conn, cid, digest: None))
 
     class FakeTask:
         def delay(self, *args):  # type: ignore[no-untyped-def]
@@ -78,8 +79,8 @@ def _fake_document_store(
     async def fake_find(conn, collection_id, content_hash):  # type: ignore[no-untyped-def]
         return store.get((str(collection_id), content_hash))
 
-    monkeypatch.setattr(ingest, "insert_queued", fake_insert)
-    monkeypatch.setattr(ingest, "find_active_document", fake_find)
+    monkeypatch.setattr(jobs, "insert_queued", fake_insert)
+    monkeypatch.setattr(jobs, "find_active_document", fake_find)
     return store
 
 

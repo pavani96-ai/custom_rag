@@ -4,7 +4,6 @@ An A2A task is one DataPart `{"skill": name, "task": {...}}`; the result is one 
 holding the report. A message that is not a task for a known skill fails the task.
 """
 
-import structlog
 from a2a.server.agent_execution import AgentExecutor, RequestContext
 from a2a.server.events import EventQueue
 from a2a.server.tasks import TaskUpdater
@@ -15,8 +14,9 @@ from agents.workers.contracts import Task
 from agents.workers.directory import DESCRIPTIONS, worker_url
 from agents.workers.runtime import BoundSkill, serve_skill
 from app.config.settings import Settings
+from app.observability.logs import get_logger
 
-logger = structlog.get_logger(__name__)
+logger = get_logger(__name__)
 
 CARD_VERSION = "1"
 JSON_MODE = "application/json"

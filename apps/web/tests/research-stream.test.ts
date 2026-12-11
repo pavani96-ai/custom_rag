@@ -12,6 +12,7 @@ import {
   dispatchResearchEvent,
   lastGrade,
   limitNote,
+  meshChip,
   timelineLines,
 } from "../lib/research-stream";
 
@@ -117,4 +118,10 @@ test("a timeline line carries its counts for the tally", () => {
   const [searched, checked] = timelineLines([SEARCHED, CHECKED], false);
   assert.deepEqual([searched.found, searched.kept], [8, null]);
   assert.deepEqual([checked.found, checked.kept], [8, 3]);
+});
+
+test("the Mesh chip says none cited when the grader kept passages but the answer cites none", () => {
+  assert.equal(meshChip(null, 0), "Done");
+  assert.equal(meshChip({ found: 46, kept: 46 }, 0), "Kept 46 of 46 · none cited");
+  assert.equal(meshChip({ found: 8, kept: 3 }, 2), "Kept 3 of 8");
 });

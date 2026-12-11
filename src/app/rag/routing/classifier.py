@@ -31,32 +31,17 @@ Prompt text lives in rag/prompts/prompts.py.
 import time
 from typing import Any
 
-import structlog
 from typesafe_sdk import Choice, ChoiceAnswer
 
+from app.observability.logs import get_logger
 from app.observability.metrics import record_call
 from app.observability.tracing import generation
+from app.rag.prompts import prompts
 from app.rag.prompts.patterns import SMALL_TALK_PATTERNS
-from app.rag.prompts.prompts import (
-    DATASET_INSTRUCTIONS,
-    DOCUMENT_INSTRUCTIONS,
-    INJECTION_CRITERIA,
-    INJECTION_INSTRUCTIONS,
-    JOIN_DATASET_INSTRUCTIONS,
-    MULTIHOP_CRITERIA,
-    MULTIHOP_INSTRUCTIONS,
-    NO_DOCUMENT_CRITERION,
-    NO_JOIN_CRITERION,
-    ROUTE_CRITERIA,
-    ROUTE_INSTRUCTIONS,
-    SMALL_TALK_REPLIES,
-    WHOLE_DOCUMENT_CRITERIA,
-    WHOLE_DOCUMENT_INSTRUCTIONS,
-)
 from app.rag.structured.table_ingest import is_table_file
 from app.schema.models import DatasetSummary, DocumentSummary, RouteAnswers, RouteDecision
 
-logger = structlog.get_logger(__name__)
+logger = get_logger(__name__)
 
 NO_TABLES_REASON = "The collection has no tables, so the question uses document search."
 TYPE_QUESTION = "query_type"
@@ -164,29 +149,34 @@ def _questions(
     """Build the route and injection choices, plus table, document, and multihop when they apply."""
     questions = {
         TYPE_QUESTION: Choice(
-            instructions=ROUTE_INSTRUCTIONS,
+            instructions=prompts.ROUTE_INSTRUCTIONS,
             criteria=_route_criteria(datasets, _text_documents(documents)),
         ),
         INJECTION_QUESTION: Choice(
-            instructions=INJECTION_INSTRUCTIONS, criteria=dict(INJECTION_CRITERIA)
+            instructions=prompts.INJECTION_INSTRUCTIONS, criteria=dict(prompts.INJECTION_CRITERIA)
         ),
     }
     if datasets:
         questions[DATASET_QUESTION] = Choice(
-            instructions=DATASET_INSTRUCTIONS, criteria=_dataset_criteria(datasets)
+            instructions=prompts.DATASET_INSTRUCTIONS, criteria=_dataset_criteria(datasets)
         )
     if len(datasets) > 1:
-        criteria = {NO_JOIN: NO_JOIN_CRITERION, **_dataset_criteria(datasets)}
-        questions[JOIN_QUESTION] = Choice(instructions=JOIN_DATASET_INSTRUCTIONS, criteria=criteria)
+        criteria = {NO_JOIN: prompts.NO_JOIN_CRITERION, **_dataset_criteria(datasets)}
+        questions[
+            JOIN_QUESTION
+        ] = Choice(instructions=prompts.JOIN_DATASET_INSTRUCTIONS, criteria=criteria)
     files = _text_documents(documents)
     if files:
-        criteria = {NO_DOCUMENT: NO_DOCUMENT_CRITERION, **files}
-        questions[DOCUMENT_QUESTION] = Choice(instructions=DOCUMENT_INSTRUCTIONS, criteria=criteria)
+        criteria = {NO_DOCUMENT: prompts.NO_DOCUMENT_CRITERION, **files}
+        questions[
+            DOCUMENT_QUESTION
+        ] = Choice(instructions=prompts.DOCUMENT_INSTRUCTIONS, criteria=criteria)
         questions[MULTIHOP_QUESTION] = Choice(
-            instructions=MULTIHOP_INSTRUCTIONS, criteria=dict(MULTIHOP_CRITERIA)
+            instructions=prompts.MULTIHOP_INSTRUCTIONS, criteria=dict(prompts.MULTIHOP_CRITERIA)
         )
         questions[WHOLE_DOCUMENT_QUESTION] = Choice(
-            instructions=WHOLE_DOCUMENT_INSTRUCTIONS, criteria=dict(WHOLE_DOCUMENT_CRITERIA)
+            instructions=prompts.WHOLE_DOCUMENT_INSTRUCTIONS,
+            criteria=dict(prompts.WHOLE_DOCUMENT_CRITERIA),
         )
     return questions
 
@@ -222,7 +212,7 @@ def _route_criteria(datasets: list[DatasetSummary], texts: dict[str, str]) -> di
     multistep is for questions that need document
     text and a table; a tables-only question is one sql query (owner, 2026-12-08).
     """
-    criteria = dict(ROUTE_CRITERIA)
+    criteria = dict(prompts.ROUTE_CRITERIA)
     if texts:
         criteria["off_topic"] += f". Documents: {_document_list(texts)}"
     else:
@@ -356,5 +346,5 @@ def small_talk_reply(message: str) -> str | None:
     text = " ".join(message.lower().split())
     for kind, pattern in SMALL_TALK_PATTERNS.items():
         if pattern.match(text):
-            return SMALL_TALK_REPLIES[kind]
+            return prompts.SMALL_TALK_REPLIES[kind]
     return None

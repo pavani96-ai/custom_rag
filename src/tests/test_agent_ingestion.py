@@ -7,11 +7,12 @@ import httpx
 import pytest
 from agent_fixtures import COLLECTION_ID
 
+from agents.exceptions import ArxivError
 from agents.interfaces import ingest_cli
 from agents.papers import pending
-from agents.papers.arxiv.feed import ArxivError
 from agents.papers.arxiv.models import ArxivPaper
-from agents.papers.ingestion import IngestOutcome, ingest_paper, ingest_papers
+from agents.papers.ingestion import ingest_paper, ingest_papers
+from agents.papers.schemas import IngestOutcome, PaperRecord
 from agents.retrieval.factory import build_rag_client
 from app.config.settings import Settings
 
@@ -217,6 +218,18 @@ class FakeRegistry:
     async def held(self) -> set[tuple[str, int]]:
         """Return the pairs already ingested or queued."""
         return self.known | {(paper.arxiv_id, paper.version) for paper in self.queued}
+
+    async def status_of(
+        self, arxiv_id: str, collection_id: object, version: int | None
+    ) -> list[PaperRecord]:
+        """Return a row per held version of the paper (`known` ingested, `queued` queued)."""
+        rows = [PaperRecord(arxiv_id=a, version=v, status="ingested") for a, v in self.known]
+        rows += [
+            PaperRecord(arxiv_id=p.arxiv_id, version=p.version, status="queued")
+            for p in self.queued
+        ]
+        wanted = [r for r in rows if r.arxiv_id == arxiv_id and version in (None, r.version)]
+        return sorted(wanted, key=lambda r: -r.version)
 
     async def queued_today(self) -> int:
         """Return the papers questions queued today."""

@@ -20,3 +20,10 @@
 - Never hardcode secrets, project IDs, or regions.
 - Keep logic simple. Split steps into small, named helper functions. No deeply nested code.
   Prefer clear code over clever code.
+- Imports: ruff's sorter writes a long `from x import (...)` one name per line. In `src/agents/`,
+  `src/app/`, and their tests, import the module instead (`from agents.llm import prompts`, then
+  `prompts.NAME`) when the names do not fit on one line (owner, 2026-12-11). `__init__.py`
+  re-export lists are the exception, and so are third-party packages (`llama_index`,
+  `opentelemetry`), whose module names are too generic. A test that fakes a name patches it in the
+  module that defines it (`monkeypatch.setattr(jobs, "insert_queued", ...)`), not in the importer;
+  `tests/route_patches.py` lists the route modules it searches.

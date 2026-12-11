@@ -3,14 +3,9 @@
 from dataclasses import dataclass
 from typing import Literal
 
-from agents.llm.client import AgentLlm, ModelOutputError
-from agents.llm.prompts import (
-    ARXIV_QUERY_PROMPT,
-    CLASSIFY_PROMPT,
-    DATA_NOTE,
-    GRADE_PROMPT,
-    REWRITE_PROMPT,
-)
+from agents.exceptions import ModelOutputError
+from agents.llm import prompts
+from agents.llm.client import AgentLlm
 from agents.llm.schemas import ArxivQuery, GradeResult, QueryRewrite, RouteChoice
 from agents.retrieval.models import Passage
 from app.config.settings import Settings
@@ -54,8 +49,8 @@ async def grade_passages(
     """
     if not passages:
         return Grading([], False, "", 0.0)
-    prompt = GRADE_PROMPT.format(
-        data_note=DATA_NOTE, question=question,
+    prompt = prompts.GRADE_PROMPT.format(
+        data_note=prompts.DATA_NOTE, question=question,
         passages=numbered_passages(passages, settings.agent_grade_passage_chars),
     )
     reply = await llm.reply(prompt, GradeResult, GRADE_STAGE)
@@ -80,8 +75,8 @@ async def rewrite_query(
     A reply over AGENT_REWRITE_MAX_CHARS is refused rather than cut, because a cut query can
     change its meaning.
     """
-    prompt = REWRITE_PROMPT.format(
-        data_note=DATA_NOTE, question=question, tried="\n".join(f"- {q}" for q in tried),
+    prompt = prompts.REWRITE_PROMPT.format(
+        data_note=prompts.DATA_NOTE, question=question, tried="\n".join(f"- {q}" for q in tried),
         missing=missing or "(not stated)", max_chars=settings.agent_rewrite_max_chars,
     )
     reply = await llm.reply(prompt, QueryRewrite, REWRITE_STAGE)
@@ -98,8 +93,8 @@ async def write_arxiv_query(
 
     A reply over AGENT_REWRITE_MAX_CHARS is refused rather than cut, as for a rewrite.
     """
-    prompt = ARXIV_QUERY_PROMPT.format(
-        data_note=DATA_NOTE, question=question, missing=missing or "(not stated)",
+    prompt = prompts.ARXIV_QUERY_PROMPT.format(
+        data_note=prompts.DATA_NOTE, question=question, missing=missing or "(not stated)",
         max_chars=settings.agent_rewrite_max_chars,
     )
     reply = await llm.reply(prompt, ArxivQuery, DISCOVER_STAGE)
@@ -113,6 +108,6 @@ async def classify_question(
     llm: AgentLlm, question: str
 ) -> tuple[Literal["lookup", "research"], float]:
     """Ask the small model whether the question is a simple lookup or needs the research loop."""
-    prompt = CLASSIFY_PROMPT.format(data_note=DATA_NOTE, question=question)
+    prompt = prompts.CLASSIFY_PROMPT.format(data_note=prompts.DATA_NOTE, question=question)
     reply = await llm.reply(prompt, RouteChoice, CLASSIFY_STAGE)
     return reply.value.route, reply.cost_usd

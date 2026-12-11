@@ -1,6 +1,7 @@
 ---
 name: fastmcp
 description: Use for any code that imports mcp (FastMCP servers or MCP clients) here - a worker's tools in src/agents/workers/, the RAG MCP server in src/app/mcp/, a new tool, the supervisor's call to a worker, or a test of either. Applies the pinned SDK and what was checked against it.
+disable-model-invocation: true
 ---
 
 # FastMCP in this repo

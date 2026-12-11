@@ -17,55 +17,10 @@ import psycopg
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
+from agents.llm import prompts
 from agents.papers.arxiv.models import ArxivPaper
-from agents.papers.ingestion import IngestOutcome
+from agents.papers.schemas import IngestOutcome, PaperRecord
 from app.config.settings import Settings
-
-# These statuses mean the paper is in the RAG: it is not fetched again.
-DONE_STATUSES = ("ingested", "duplicate")
-# These mean it is in the RAG or on its way there: it is not queued or listed for ingest again.
-HELD_STATUSES = (*DONE_STATUSES, "queued", "ingesting")
-
-SET_ROLE = "SET ROLE agents_rw"
-KNOWN = "SELECT arxiv_id, version FROM agents.papers WHERE status = ANY(%s)"
-UPSERT = """
-INSERT INTO agents.papers (arxiv_id, version, collection_id, rag_document_id, status, error)
-VALUES (%s, %s, %s, %s, %s, %s)
-ON CONFLICT (arxiv_id, version) DO UPDATE SET
-    collection_id = EXCLUDED.collection_id, rag_document_id = EXCLUDED.rag_document_id,
-    status = EXCLUDED.status, error = EXCLUDED.error, ingested_at = now()
-"""
-QUEUE = """
-INSERT INTO agents.papers (arxiv_id, version, collection_id, status, source, paper)
-VALUES (%s, %s, %s, 'queued', 'question', %s)
-ON CONFLICT (arxiv_id, version) DO UPDATE SET
-    collection_id = EXCLUDED.collection_id, status = 'queued', source = 'question',
-    paper = EXCLUDED.paper, error = NULL, ingested_at = now()
-WHERE agents.papers.status IN ('failed', 'timeout')
-RETURNING arxiv_id
-"""
-# Rows a question queued in the last day (the time of the last change, so a paper that finished
-# today counts today: a slight overcount, never an undercount).
-QUEUED_TODAY = """
-SELECT count(*) AS n FROM agents.papers
-WHERE source = 'question' AND ingested_at > now() - interval '1 day'
-"""
-CLAIM = """
-UPDATE agents.papers SET status = 'ingesting', ingested_at = now()
-WHERE (arxiv_id, version) IN (
-    SELECT arxiv_id, version FROM agents.papers
-    WHERE paper IS NOT NULL AND (
-        status = 'queued'
-        OR (status = 'ingesting' AND ingested_at < now() - make_interval(secs => %s))
-    )
-    ORDER BY ingested_at LIMIT %s FOR UPDATE SKIP LOCKED
-)
-RETURNING collection_id, paper
-"""
-SUPERSEDE = """
-UPDATE agents.papers SET status = 'superseded'
-WHERE arxiv_id = %s AND version < %s AND status = ANY(%s)
-"""
 
 
 class PaperRegistry:
@@ -82,7 +37,7 @@ class PaperRegistry:
             settings.database_url, autocommit=True, row_factory=dict_row,
             connect_timeout=settings.agent_db_connect_timeout_seconds,
         )
-        await conn.execute(SET_ROLE)
+        await conn.execute(prompts.SET_ROLE)
         return cls(conn)
 
     async def __aenter__(self) -> Self:
@@ -98,15 +53,15 @@ class PaperRegistry:
 
     async def ingested(self) -> set[tuple[str, int]]:
         """Return the (arxiv_id, version) pairs that are already in the RAG."""
-        return await self._pairs(DONE_STATUSES)
+        return await self._pairs(prompts.DONE_STATUSES)
 
     async def held(self) -> set[tuple[str, int]]:
         """Return the pairs in the RAG or queued or being ingested: none is listed again."""
-        return await self._pairs(HELD_STATUSES)
+        return await self._pairs(prompts.HELD_STATUSES)
 
     async def _pairs(self, statuses: tuple[str, ...]) -> set[tuple[str, int]]:
         """Return the (arxiv_id, version) pairs whose status is one of `statuses`."""
-        cursor = await self._conn.execute(KNOWN, (list(statuses),))
+        cursor = await self._conn.execute(prompts.KNOWN, (list(statuses),))
         return {(row["arxiv_id"], row["version"]) for row in await cursor.fetchall()}
 
     async def queue(self, papers: list[ArxivPaper], collection_id: UUID) -> list[ArxivPaper]:
@@ -116,14 +71,29 @@ class PaperRegistry:
             params = (
                 paper.arxiv_id, paper.version, collection_id, Jsonb(paper.model_dump(mode="json"))
             )
-            cursor = await self._conn.execute(QUEUE, params)
+            cursor = await self._conn.execute(prompts.QUEUE, params)
             if await cursor.fetchall():
                 queued.append(paper)
         return queued
 
+    async def status_of(
+        self, arxiv_id: str, collection_id: UUID, version: int | None
+    ) -> list[PaperRecord]:
+        """Return the paper's rows for this collection, newest version first (all or one)."""
+        cursor = await self._conn.execute(
+            prompts.STATUS_OF, (arxiv_id, collection_id, version, version)
+        )
+        return [
+            PaperRecord(
+                arxiv_id=row["arxiv_id"], version=row["version"], status=row["status"],
+                error=row["error"], document_id=row["rag_document_id"],
+            )
+            for row in await cursor.fetchall()
+        ]
+
     async def queued_today(self) -> int:
         """Return how many papers questions queued in the last day."""
-        cursor = await self._conn.execute(QUEUED_TODAY)
+        cursor = await self._conn.execute(prompts.QUEUED_TODAY)
         return int((await cursor.fetchall())[0]["n"])
 
     async def claim(
@@ -134,7 +104,7 @@ class PaperRegistry:
         Each comes back with its collection and is marked `ingesting`, so a second ingest task
         never takes the same paper.
         """
-        cursor = await self._conn.execute(CLAIM, (stale_seconds, limit))
+        cursor = await self._conn.execute(prompts.CLAIM, (stale_seconds, limit))
         return [
             (row["collection_id"], ArxivPaper.model_validate(row["paper"]))
             for row in await cursor.fetchall()
@@ -144,14 +114,15 @@ class PaperRegistry:
         """Save each outcome; a newer ingested version marks the older ones superseded."""
         for outcome in outcomes:
             await self._conn.execute(
-                UPSERT, (
+                prompts.UPSERT, (
                     outcome.arxiv_id, outcome.version, collection_id, outcome.document_id,
                     outcome.status, outcome.error,
                 ),
             )
-            if outcome.status in DONE_STATUSES:
+            if outcome.status in prompts.DONE_STATUSES:
                 await self._conn.execute(
-                    SUPERSEDE, (outcome.arxiv_id, outcome.version, list(DONE_STATUSES))
+                    prompts.SUPERSEDE,
+                    (outcome.arxiv_id, outcome.version, list(prompts.DONE_STATUSES)),
                 )
 
 

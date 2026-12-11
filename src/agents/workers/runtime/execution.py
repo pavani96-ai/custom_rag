@@ -4,15 +4,17 @@
 `serve_skill` is the same for a service, with a failure coming back as the report's `error`.
 """
 
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Protocol
 
 from opentelemetry import trace
 
-from agents.middleware.limits import BudgetExceededError
+from agents.exceptions import BudgetExceededError
 from agents.workers.contracts import Budget, Report, SkillSpec, Task
 from agents.workers.runtime.errors import failure_of
+from app.observability.metrics import record_agent_worker
 
 tracer = trace.get_tracer(__name__)
 
@@ -44,14 +46,28 @@ def ensure_budget(budget: Budget) -> None:
 
 
 async def run_skill(bound: BoundSkill, task: Task, transport: str) -> Report:
-    """Run the handler inside its span after the budget check; exceptions propagate."""
+    """Run the handler inside its span after the budget check; exceptions propagate.
+
+    The run is counted and timed by worker, skill, and outcome (`ok`, `budget`, or `error`).
+    """
     spec = bound.spec
-    with tracer.start_as_current_span(f"worker.{spec.worker}.{spec.name}") as span:
-        span.set_attribute("worker.name", spec.worker)
-        span.set_attribute("worker.skill", spec.name)
-        span.set_attribute("worker.transport", transport)
-        ensure_budget(task.budget)
-        return await bound.handler(task)
+    started = time.perf_counter()
+    outcome = "error"
+    try:
+        with tracer.start_as_current_span(f"worker.{spec.worker}.{spec.name}") as span:
+            span.set_attribute("worker.name", spec.worker)
+            span.set_attribute("worker.skill", spec.name)
+            span.set_attribute("worker.transport", transport)
+            ensure_budget(task.budget)
+            report = await bound.handler(task)
+        outcome = "ok"
+        return report
+    except BudgetExceededError:
+        outcome = "budget"
+        raise
+    finally:
+        duration_ms = (time.perf_counter() - started) * 1000
+        record_agent_worker(spec.worker, spec.name, transport, outcome, duration_ms)
 
 
 async def serve_skill(bound: BoundSkill, task: Task, transport: str) -> Report:

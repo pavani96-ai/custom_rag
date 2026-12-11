@@ -16,11 +16,7 @@ from google.genai import errors, types
 
 from app.config.settings import Settings, get_settings
 from app.exception_handling.exceptions import EmbeddingError
-from app.observability.metrics import (
-    record_provider_error,
-    record_provider_retry,
-    record_rate_limited,
-)
+from app.observability import metrics
 from app.utils.retry import awith_backoff, with_backoff
 
 VERTEX_EMBEDDING_PROVIDER = "vertex_embedding"
@@ -90,7 +86,7 @@ class VertexEmbedder:
                 on_retry=_count_retry,
             )
         except EMBED_ERRORS as error:
-            record_provider_error(VERTEX_EMBEDDING_PROVIDER, error)
+            metrics.record_provider_error(VERTEX_EMBEDDING_PROVIDER, error)
             raise EmbeddingError("Vertex embedding request failed.") from error
         return self._vectors(response, len(texts))
 
@@ -108,7 +104,7 @@ class VertexEmbedder:
                 on_retry=_count_retry,
             )
         except EMBED_ERRORS as error:
-            record_provider_error(VERTEX_EMBEDDING_PROVIDER, error)
+            metrics.record_provider_error(VERTEX_EMBEDDING_PROVIDER, error)
             raise EmbeddingError("Vertex embedding request failed.") from error
         return self._vectors(response, len(texts))
 
@@ -123,8 +119,8 @@ class VertexEmbedder:
 def _count_retry(error: Exception) -> None:
     """Count an embedding call that is about to be retried, and a rate limit among them."""
     if getattr(error, "code", None) == RATE_LIMITED:
-        record_rate_limited(VERTEX_EMBEDDING_PROVIDER)
-    record_provider_retry(VERTEX_EMBEDDING_PROVIDER)
+        metrics.record_rate_limited(VERTEX_EMBEDDING_PROVIDER)
+    metrics.record_provider_retry(VERTEX_EMBEDDING_PROVIDER)
 
 
 def get_embedder(settings: Settings = Depends(get_settings)) -> Embedder:

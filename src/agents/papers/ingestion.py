@@ -13,43 +13,28 @@ Celery beat task `arxiv_daily` calls it. The registry of ingested papers is not 
 import asyncio
 import math
 from collections.abc import Awaitable, Callable
-from typing import Literal
 from uuid import UUID
 
-import structlog
 from opentelemetry import trace
-from pydantic import BaseModel, ConfigDict
 
+from agents.exceptions import ArxivError, RagError
 from agents.papers.arxiv.client import ArxivClient
-from agents.papers.arxiv.feed import ArxivError
 from agents.papers.arxiv.models import ArxivPaper
-from agents.retrieval.client import RagClient, RagError
+from agents.papers.schemas import IngestOutcome, IngestStatus
+from agents.retrieval.client import RagClient
 from app.config.settings import Settings
+from app.observability.logs import get_logger
+from app.observability.metrics import record_agent_paper
 
-logger = structlog.get_logger(__name__)
+logger = get_logger(__name__)
 tracer = trace.get_tracer(__name__)
 
-# How one paper's ingestion ended: indexed, already indexed (same bytes), or why it did not.
-IngestStatus = Literal["ingested", "duplicate", "failed", "timeout"]
 _STATUSES: tuple[IngestStatus, ...] = ("ingested", "duplicate", "failed", "timeout")
 
 JOB_FAILED = "The ingest job failed."
 JOB_TIMED_OUT = "The ingest job did not finish within {seconds:g} s."
 
 Sleep = Callable[[float], Awaitable[None]]
-
-
-class IngestOutcome(BaseModel):
-    """The result of ingesting one paper. error is a safe message (RAG or arXiv text only)."""
-
-    model_config = ConfigDict(frozen=True)
-
-    arxiv_id: str
-    version: int
-    status: IngestStatus
-    document_id: UUID | None = None
-    job_id: UUID | None = None
-    error: str | None = None
 
 
 async def ingest_papers(
@@ -75,6 +60,7 @@ async def ingest_paper(
         span.set_attribute("arxiv.id", paper.versioned_id)
         outcome = await _ingest(rag, arxiv, collection_id, paper, settings, request_id, sleep)
         span.set_attribute("ingest.status", outcome.status)
+    record_agent_paper(outcome.status)
     logger.info("paper_ingested", arxiv_id=paper.versioned_id, status=outcome.status)
     return outcome
 

@@ -13,47 +13,35 @@ refused with 401 before any model call. A token is passed through to the RAG for
 
 import json
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
-import structlog
+import psycopg
 from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field
+from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 
-from agents.llm.client import ModelOutputError
-from agents.llm.prompts import ACCESS_DENIED, SIGN_IN_REJECTED, SIGN_IN_REQUIRED
+from agents.cache.answer_cache import AnswerCache, DocumentLister, build_answer_cache, stream_cached
+from agents.exceptions import ModelOutputError, RagError
+from agents.interfaces.schemas import QueryRequest
+from agents.llm import prompts
 from agents.retrieval.auth import bearer_token, user_token_scope
-from agents.retrieval.client import RagError
+from agents.retrieval.models import DocumentOut
+from agents.supervisor import checkpoints
 from agents.supervisor.graph import MeshGraph
-from agents.supervisor.research import (
-    ResearchDone,
-    ResearchStatus,
-    build_supervisor_graph,
-    stream_research,
-)
+from agents.supervisor.research import build_supervisor_graph
+from agents.supervisor.schemas import ResearchDone, ResearchStatus
+from agents.workers.contracts import LIST_PAPERS, Budget, ListTask
+from agents.workers.runtime import Caller
 from agents.workers.wiring import build_mesh
 from app.config.settings import Settings, get_settings
-from app.observability.logs import configure_logging
-from app.observability.tracing import configure_tracing
+from app.observability import tracing
+from app.observability.logs import get_logger
+from app.observability.metrics import install_usage_logging, record_agent_failure, setup_metrics
 
-logger = structlog.get_logger(__name__)
-
-RUN_FAILED = "The research run could not be completed."
-CORS_METHODS = ["POST"]
-CORS_HEADERS = ["content-type", "authorization"]
-REFUSED_STATUSES = {401: SIGN_IN_REJECTED, 403: ACCESS_DENIED}
-
-
-class QueryRequest(BaseModel):
-    """Body of POST /query/stream: one research question over one collection."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    query: str = Field(min_length=1, max_length=2000)
-    collection_id: UUID
+logger = get_logger(__name__)
 
 
 def sse_frame(event: str, data: dict[str, Any]) -> str:
@@ -100,47 +88,95 @@ def request_token(authorization: str | None, settings: Settings) -> str | None:
     """
     token = bearer_token(authorization)
     if token is None and sign_in_required(settings):
-        raise HTTPException(status_code=401, detail=SIGN_IN_REQUIRED)
+        raise HTTPException(status_code=401, detail=prompts.SIGN_IN_REQUIRED)
     return token
 
 
 def error_payload(exc: RagError | ModelOutputError) -> dict[str, Any]:
     """Return the `error` event's data; a RAG 401 or 403 gets a fixed text and its status."""
     status = exc.status_code if isinstance(exc, RagError) else None
-    if status in REFUSED_STATUSES:
-        return {"detail": REFUSED_STATUSES[status], "status": status}
+    if status in prompts.REFUSED_STATUSES:
+        return {"detail": prompts.REFUSED_STATUSES[status], "status": status}
     return {"detail": str(exc)}
 
 
 async def research_frames(
-    graph: MeshGraph, body: QueryRequest, settings: Settings
+    graph: MeshGraph, body: QueryRequest, settings: Settings, cache: AnswerCache | None = None
 ) -> AsyncIterator[str]:
-    """Run the question and yield its `status` frames, then its `done` frame."""
-    async for event in stream_research(graph, body.query, body.collection_id, settings):
-        if isinstance(event, ResearchStatus):
-            yield sse_frame("status", status_payload(event))
-        else:
-            yield sse_frame("done", done_payload(event))
+    """Run the question (or take its cached answer) and yield its `status` frames, then `done`.
+
+    The run is one Langfuse trace: the question in, the answer out, an error marking it ERROR.
+    The `done` frame carries the `conversation_id` to send with the next question.
+    """
+    conversation_id = body.conversation_id or uuid4()
+    metadata = {"collection_id": str(body.collection_id), "conversation_id": str(conversation_id)}
+    with tracing.job_trace("research", {"question": body.query}, metadata=metadata) as step:
+        events = stream_cached(
+            cache, graph, body.query, body.collection_id, settings, conversation_id
+        )
+        async for event in events:
+            if isinstance(event, ResearchStatus):
+                yield sse_frame("status", status_payload(event))
+            else:
+                step.finish({"answer": event.answer.text, "limited_by": event.answer.limited_by})
+                payload = {**done_payload(event), "conversation_id": str(conversation_id)}
+                yield sse_frame("done", payload)
 
 
 async def query_events(
-    graph: MeshGraph, body: QueryRequest, settings: Settings, token: str | None = None
+    graph: MeshGraph, body: QueryRequest, settings: Settings, token: str | None = None,
+    cache: AnswerCache | None = None,
 ) -> AsyncIterator[str]:
     """Run the question as the token's user and yield its events; a failure is one `error` event."""
     try:
         with user_token_scope(token):
-            async for frame in research_frames(graph, body, settings):
+            async for frame in research_frames(graph, body, settings, cache):
                 yield frame
     except (RagError, ModelOutputError) as exc:
         logger.error("research_failed", error=type(exc).__name__)
+        record_agent_failure()
         yield sse_frame("error", error_payload(exc))
     except Exception as exc:  # the boundary: never send internals to the browser
         logger.error("research_failed", error=type(exc).__name__)
-        yield sse_frame("error", {"detail": RUN_FAILED})
+        record_agent_failure()
+        yield sse_frame("error", {"detail": prompts.RUN_FAILED})
 
 
-def create_app(settings: Settings, graph: MeshGraph | None = None) -> FastAPI:
-    """Build the gateway. Without a graph it builds one over the configured RAG and Gemini."""
+def document_lister(mesh: Caller, settings: Settings) -> DocumentLister:
+    """Return the function that lists a collection's documents through the retrieval worker."""
+
+    async def list_documents(collection_id: UUID) -> list[DocumentOut]:
+        """List the documents as the signed-in caller (the RAG checks access)."""
+        budget = Budget(tool_calls_left=1, cost_left_usd=settings.agent_max_cost_usd)
+        report = await mesh.call(LIST_PAPERS, ListTask(budget=budget, collection_id=collection_id))
+        return report.documents
+
+    return list_documents
+
+
+async def open_saver(stack: AsyncExitStack, settings: Settings) -> AsyncPostgresSaver | None:
+    """Open the run-state checkpointer on `stack`; None when it is off or PostgreSQL is down.
+
+    A checkpoint is a record of a run, so a database that is down at start-up is logged and the
+    gateway runs without one (as it runs uncached when Redis is down).
+    """
+    if not settings.agent_checkpoints:
+        return None
+    try:
+        return await stack.enter_async_context(checkpoints.open_checkpointer(settings))
+    except psycopg.Error as exc:
+        logger.error("checkpointer_unavailable", error_type=type(exc).__name__)
+        return None
+
+
+def create_app(
+    settings: Settings, graph: MeshGraph | None = None, cache: AnswerCache | None = None
+) -> FastAPI:
+    """Build the gateway. Without a graph it builds one over the configured RAG and Gemini.
+
+    The answer cache is the one given, or (when the gateway builds its own graph) the Redis
+    cache unless AGENT_CACHE_TTL_SECONDS is 0.
+    """
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -149,18 +185,27 @@ def create_app(settings: Settings, graph: MeshGraph | None = None) -> FastAPI:
             yield
             return
         setup = build_mesh(settings)
+        app.state.cache = build_answer_cache(settings, document_lister(setup.mesh, settings))
         try:
-            app.state.graph = build_supervisor_graph(setup.mesh, settings, setup.can_discover)
-            yield
+            async with AsyncExitStack() as stack:
+                saver = await open_saver(stack, settings)
+                app.state.graph = build_supervisor_graph(
+                    setup.mesh, settings, setup.can_discover, checkpointer=saver
+                )
+                yield
         finally:
+            if app.state.cache is not None:
+                await app.state.cache.aclose()
             await setup.aclose()
+            tracing.shutdown_langfuse()
 
     app = FastAPI(title="QueryMesh gateway", lifespan=lifespan)
     app.state.graph = graph
+    app.state.cache = cache
     origins = [item.strip() for item in settings.web_origins.split(",") if item.strip()]
     app.add_middleware(
-        CORSMiddleware, allow_origins=origins, allow_methods=CORS_METHODS,
-        allow_headers=CORS_HEADERS,
+        CORSMiddleware, allow_origins=origins, allow_methods=prompts.CORS_METHODS,
+        allow_headers=prompts.CORS_HEADERS,
     )
 
     @app.get("/health")
@@ -177,7 +222,7 @@ def create_app(settings: Settings, graph: MeshGraph | None = None) -> FastAPI:
         body: QueryRequest, token: str | None = Depends(caller_token)
     ) -> StreamingResponse:
         """Stream one research run as server-sent events, calling the RAG as the caller."""
-        events = query_events(app.state.graph, body, settings, token)
+        events = query_events(app.state.graph, body, settings, token, app.state.cache)
         return StreamingResponse(
             events, media_type="text/event-stream", headers={"Cache-Control": "no-cache"}
         )
@@ -188,6 +233,8 @@ def create_app(settings: Settings, graph: MeshGraph | None = None) -> FastAPI:
 def create_default_app() -> FastAPI:
     """Build the gateway from the environment (uvicorn's app factory)."""
     settings = get_settings()
-    configure_logging(settings.log_level)
-    configure_tracing("agents-gateway")
+    tracing.configure_tracing("agents-gateway")
+    tracing.configure_langfuse(settings)
+    setup_metrics("agents-gateway")
+    install_usage_logging()
     return create_app(settings)

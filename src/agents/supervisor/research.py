@@ -22,31 +22,21 @@ took minutes): it answers from the passages it has and returns the titles in
 with the passages that passed grading and says so.
 """
 
+import time
 from collections.abc import AsyncIterator
-from dataclasses import dataclass
 from functools import partial
 from typing import Literal
 from uuid import UUID, uuid4
 
-import structlog
+from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.errors import GraphRecursionError
 from langgraph.graph import END, START, StateGraph
 from opentelemetry import trace
 
-from agents.llm.client import ModelOutputError
-from agents.llm.factory import ResearchModels
-from agents.llm.prompts import (
-    ANSWER_FAILED,
-    CATALOG_EMPTY,
-    CATALOG_HEADER,
-    CATALOG_MORE,
-    CATALOG_UNREADY,
-    CHAT_REPLIES,
-    CITATION_REJECTED,
-    INJECTION_BLOCKED,
-    LIMIT_WITH_PASSAGES,
-)
-from agents.middleware.limits import BudgetExceededError, Limits
+from agents.exceptions import BudgetExceededError, ModelOutputError, WorkerError
+from agents.llm import prompts
+from agents.llm.schemas import ResearchModels
+from agents.middleware.limits import Limits
 from agents.middleware.node import StateUpdate, guarded_node
 from agents.papers.discovery import Discovery
 from agents.retrieval.client import RagClient
@@ -54,70 +44,18 @@ from agents.retrieval.models import Answer, DocumentOut, Passage
 from agents.screening.chat_patterns import is_catalog_question
 from agents.screening.screen import screen_question
 from agents.supervisor.graph import LIMIT_REACHED, NO_PASSAGES, MeshGraph, cited_answer
-from agents.supervisor.state import Citation, CitedAnswer, MeshState
-from agents.workers.contracts import (
-    ASK,
-    CLASSIFY,
-    GRADE,
-    LIST_PAPERS,
-    REWRITE,
-    SEARCH,
-    WRITE,
-    AskTask,
-    Budget,
-    ClassifyTask,
-    GradeTask,
-    ListTask,
-    RewriteTask,
-    SearchTask,
-    WriteTask,
-)
+from agents.supervisor.schemas import ResearchDone, ResearchEvent, ResearchStatus
+from agents.supervisor.state import Citation, CitedAnswer, MeshState, Turn
+from agents.workers import contracts
 from agents.workers.runtime import Caller
 from agents.workers.wiring import build_local_mesh
 from app.config.settings import Settings
+from app.observability.logs import get_logger
+from app.observability.metrics import record_agent_question
 from app.observability.tracing import current_trace_id
 
 tracer = trace.get_tracer(__name__)
-logger = structlog.get_logger(__name__)
-
-CATALOG_LISTED = 50  # documents named in a catalog answer; the rest are counted
-Step = Literal[
-    "start", "classify", "lookup", "retrieve", "grade", "rewrite", "discover", "synthesize"
-]
-
-STARTED = "Starting the research run"
-CLASSIFIED = "Checked the question type"
-SEARCHED = "Searched: {found} passages"
-CHECKED = "Checked: kept {kept} of {found}"
-SEARCHED_AGAIN = "Searched again with a new question"
-DISCOVERED = "Queued {added} new {noun} from arXiv for ingestion"
-NOTHING_NEW = "No new papers found on arXiv"
-
-
-@dataclass(frozen=True)
-class ResearchStatus:
-    """A step that just finished, and the step that runs next (what a progress view shows)."""
-
-    step: Step
-    text: str  # safe to show: counts only, never question or passage text
-    next: Step
-    found: int | None = None  # passages found so far (set after a search or a grade)
-    kept: int | None = None  # passages the grader kept (set after a grade)
-
-
-@dataclass(frozen=True)
-class ResearchDone:
-    """The end of a run: its trace, its answer, the passages the grader kept, and its usage."""
-
-    trace_id: str
-    answer: CitedAnswer
-    relevant: list[Passage]
-    steps: int = 0
-    cost_usd: float = 0.0  # the agents' own model calls (grader, rewrite, query, writer)
-
-
-ResearchEvent = ResearchStatus | ResearchDone
-
+logger = get_logger(__name__)
 
 def current_query(state: MeshState) -> str:
     """Return the query to search now: the last rewrite, or the question itself."""
@@ -141,6 +79,36 @@ def route_at_start(
     return "classify" if lookup_route else "retrieve"
 
 
+def route_at_entry(
+    state: MeshState, lookup_route: bool
+) -> Literal["condense", "catalog", "classify", "retrieve"]:
+    """Make a follow-up stand on its own first when the conversation has a history."""
+    if state.get("history") or state.get("summary"):
+        return "condense"
+    return route_at_start(state, lookup_route)
+
+
+def fresh_input(question: str, collection_id: UUID, trace_id: str) -> MeshState:
+    """Return the input of one question: every per-question field starts over.
+
+    The conversation is one thread, so the saved state of the last question is still there when
+    the next one starts; only `history` and `summary` are meant to carry over.
+    """
+    return {
+        "question": question, "asked": question, "collection_id": collection_id,
+        "trace_id": trace_id, "passages": [], "relevant": [], "queries": [], "steps": 0,
+        "tool_calls": 0, "cost_usd": 0.0, "rewrites": 0, "discoveries": 0, "pending_papers": [],
+        "missing": "",
+    }
+
+
+def with_turn(state: MeshState, settings: Settings) -> list[Turn]:
+    """Return the history plus the question just answered, its answer cut for storage."""
+    answer = state["answer"].text[:settings.agent_history_answer_chars]
+    turn = Turn(question=state.get("asked", state["question"]), answer=answer)
+    return [*state.get("history", []), turn]
+
+
 def route_after_classify(state: MeshState) -> Literal["lookup", "retrieve"]:
     """Send a simple lookup to the RAG's own answer; anything else to the research loop."""
     return "lookup" if state.get("route") == "lookup" else "retrieve"
@@ -152,14 +120,16 @@ def catalog_text(documents: list[DocumentOut]) -> str:
     others = len({doc.filename for doc in documents} - set(ready))
     lines = []
     if ready:
-        lines.append(CATALOG_HEADER.format(count=len(ready), noun=plural("document", len(ready))))
-        lines += [f"- {name}" for name in ready[:CATALOG_LISTED]]
+        noun = plural("document", len(ready))
+        header = prompts.CATALOG_HEADER.format(count=len(ready), noun=noun)
+        lines.append(header)
+        lines += [f"- {name}" for name in ready[:prompts.CATALOG_LISTED]]
     else:
-        lines.append(CATALOG_EMPTY)
-    if len(ready) > CATALOG_LISTED:
-        lines.append(CATALOG_MORE.format(more=len(ready) - CATALOG_LISTED))
+        lines.append(prompts.CATALOG_EMPTY)
+    if len(ready) > prompts.CATALOG_LISTED:
+        lines.append(prompts.CATALOG_MORE.format(more=len(ready) - prompts.CATALOG_LISTED))
     if others:
-        lines.append(CATALOG_UNREADY.format(count=others, noun=plural("document", others)))
+        lines.append(prompts.CATALOG_UNREADY.format(count=others, noun=plural("document", others)))
     return "\n".join(lines)
 
 
@@ -181,9 +151,9 @@ def rewrite_or_answer(state: MeshState, max_rewrites: int) -> Literal["rewrite",
     return "rewrite" if wants_rewrite and state.get("rewrites", 0) < max_rewrites else "synthesize"
 
 
-def budget_of(state: MeshState, settings: Settings) -> Budget:
+def budget_of(state: MeshState, settings: Settings) -> contracts.Budget:
     """Return what the question has left of its tool-call and cost caps (passed to a worker)."""
-    return Budget(
+    return contracts.Budget(
         tool_calls_left=settings.agent_max_tool_calls - state.get("tool_calls", 0),
         cost_left_usd=settings.agent_max_cost_usd - state.get("cost_usd", 0.0),
     )
@@ -203,35 +173,44 @@ def lookup_answer(answer: Answer) -> CitedAnswer:
 
 
 def build_research_graph(
-    rag: RagClient, settings: Settings, models: ResearchModels, discovery: Discovery | None = None
+    rag: RagClient, settings: Settings, models: ResearchModels, discovery: Discovery | None = None,
+    checkpointer: BaseCheckpointSaver | None = None,
 ) -> MeshGraph:
     """Compile the supervisor over workers that run in this process (the CLI, evals, tests).
 
     Without discovery the grader is told it cannot delegate and the loop only rewrites.
     """
     mesh = build_local_mesh(rag, settings, models, discovery)
-    return build_supervisor_graph(mesh, settings, can_discover=discovery is not None)
+    return build_supervisor_graph(
+        mesh, settings, can_discover=discovery is not None, checkpointer=checkpointer
+    )
 
 
-def build_supervisor_graph(mesh: Caller, settings: Settings, can_discover: bool) -> MeshGraph:
-    """Compile the supervisor graph over a mesh of workers (local or remote)."""
+def build_supervisor_graph(
+    mesh: Caller, settings: Settings, can_discover: bool,
+    checkpointer: BaseCheckpointSaver | None = None,
+) -> MeshGraph:
+    """Compile the supervisor graph over a mesh of workers (local or remote).
+
+    With a checkpointer the graph saves its state after every step under the run's thread ID.
+    """
     limits = Limits.from_settings(settings)
 
     @guarded_node("classify", limits)
     async def classify(state: MeshState) -> StateUpdate:
         """Ask the grader whether the question is a simple lookup or needs the research loop."""
-        task = ClassifyTask(budget=budget_of(state, settings), question=state["question"])
-        report = await mesh.call(CLASSIFY, task)
+        task = contracts.ClassifyTask(budget=budget_of(state, settings), question=state["question"])
+        report = await mesh.call(contracts.CLASSIFY, task)
         return {"route": report.route, "cost_usd": state.get("cost_usd", 0.0) + report.cost_usd}
 
     @guarded_node("lookup", limits)
     async def lookup(state: MeshState) -> StateUpdate:
         """Answer a simple lookup with the RAG's own routed, cited answer."""
-        task = AskTask(
+        task = contracts.AskTask(
             budget=budget_of(state, settings), collection_id=state["collection_id"],
             question=state["question"],
         )
-        report = await mesh.call(ASK, task)
+        report = await mesh.call(contracts.ASK, task)
         assert report.answer is not None  # a report without an error always has its answer
         return {
             "answer": lookup_answer(report.answer),
@@ -241,11 +220,11 @@ def build_supervisor_graph(mesh: Caller, settings: Settings, can_discover: bool)
     @guarded_node("retrieve", limits)
     async def retrieve(state: MeshState) -> StateUpdate:
         """Search the RAG with the current query and add what is new to the passages."""
-        task = SearchTask(
+        task = contracts.SearchTask(
             budget=budget_of(state, settings), collection_id=state["collection_id"],
             query=current_query(state), top_k=settings.rag_search_top_k,
         )
-        report = await mesh.call(SEARCH, task)
+        report = await mesh.call(contracts.SEARCH, task)
         return {
             "passages": merge_passages(state.get("passages", []), report.passages),
             "tool_calls": state.get("tool_calls", 0) + 1,
@@ -262,13 +241,13 @@ def build_supervisor_graph(mesh: Caller, settings: Settings, can_discover: bool)
         stands, because nothing graded can be quoted.
         """
         discoveries = state.get("discoveries", 0)
-        task = GradeTask(
+        task = contracts.GradeTask(
             budget=budget_of(state, settings), collection_id=state["collection_id"],
             question=state["question"], passages=state.get("passages", []),
             can_discover=can_discover and discoveries < settings.agent_max_discoveries,
         )
         try:
-            report = await mesh.call(GRADE, task)
+            report = await mesh.call(contracts.GRADE, task)
         except ModelOutputError:
             if not state.get("relevant"):
                 raise
@@ -289,11 +268,11 @@ def build_supervisor_graph(mesh: Caller, settings: Settings, can_discover: bool)
     async def rewrite(state: MeshState) -> StateUpdate:
         """Write a new query for what the passages did not cover."""
         tried = state.get("queries") or [state["question"]]
-        task = RewriteTask(
+        task = contracts.RewriteTask(
             budget=budget_of(state, settings), question=state["question"], tried=tried,
             missing=state.get("missing", ""),
         )
-        report = await mesh.call(REWRITE, task)
+        report = await mesh.call(contracts.REWRITE, task)
         return {
             "queries": [*tried, report.query], "rewrites": state.get("rewrites", 0) + 1,
             "cost_usd": state.get("cost_usd", 0.0) + report.cost_usd,
@@ -306,16 +285,18 @@ def build_supervisor_graph(mesh: Caller, settings: Settings, can_discover: bool)
         if not relevant:
             return {"answer": CitedAnswer(text=NO_PASSAGES, citations=[])}
         missing = state.get("missing", "") if state.get("decision") == "rewrite" else ""
-        task = WriteTask(
+        task = contracts.WriteTask(
             budget=budget_of(state, settings), question=state["question"], passages=relevant,
             missing=missing,
         )
-        report = await mesh.call(WRITE, task)
+        report = await mesh.call(contracts.WRITE, task)
         if report.outcome == "citation_rejected":
-            rejected = CitedAnswer(text=CITATION_REJECTED, citations=[], limited_by="citations")
+            rejected = CitedAnswer(
+                text=prompts.CITATION_REJECTED, citations=[], limited_by="citations"
+            )
             return {"answer": rejected}
         if report.outcome == "unusable" or report.answer is None:
-            return {"answer": limited_answer("answer", state, settings, ANSWER_FAILED)}
+            return {"answer": limited_answer("answer", state, settings, prompts.ANSWER_FAILED)}
         limited_by = "papers" if state.get("pending_papers") else "rewrites" if missing else None
         answer = report.answer.model_copy(update={"limited_by": limited_by})
         return {"answer": answer, "cost_usd": state.get("cost_usd", 0.0) + report.cost_usd}
@@ -323,11 +304,58 @@ def build_supervisor_graph(mesh: Caller, settings: Settings, can_discover: bool)
     @guarded_node("catalog", limits)
     async def catalog(state: MeshState) -> StateUpdate:
         """Answer "which papers do you have" from the document list: no search, no model call."""
-        task = ListTask(budget=budget_of(state, settings), collection_id=state["collection_id"])
-        report = await mesh.call(LIST_PAPERS, task)
+        task = contracts.ListTask(
+            budget=budget_of(state, settings), collection_id=state["collection_id"]
+        )
+        report = await mesh.call(contracts.LIST_PAPERS, task)
         return {"answer": CitedAnswer(text=catalog_text(report.documents), citations=[])}
 
+    @guarded_node("condense", limits)
+    async def condense(state: MeshState) -> StateUpdate:
+        """Rewrite a follow-up as a standalone question; on a failed call keep it as typed."""
+        task = contracts.CondenseTask(
+            budget=budget_of(state, settings), question=state["question"],
+            summary=state.get("summary", ""), turns=state.get("history", []),
+        )
+        try:
+            report = await mesh.call(contracts.CONDENSE, task)
+        except (ModelOutputError, WorkerError) as exc:
+            logger.warning("condense_failed", error=type(exc).__name__)
+            return {}
+        return {
+            "question": report.question, "cost_usd": state.get("cost_usd", 0.0) + report.cost_usd,
+        }
+
+    @guarded_node("remember", limits, capped=False)
+    async def remember(state: MeshState) -> StateUpdate:
+        """Add the finished turn to the conversation; fold the oldest into the summary.
+
+        Only the last AGENT_HISTORY_TURNS turns stay word for word. If the summary call fails the
+        turns are all kept and the next question tries again.
+        """
+        keep = settings.agent_history_turns
+        if keep == 0 or "answer" not in state:
+            return {}
+        turns = with_turn(state, settings)
+        if len(turns) <= keep:
+            return {"history": turns}
+        task = contracts.SummarizeTask(
+            budget=budget_of(state, settings), summary=state.get("summary", ""),
+            turns=turns[:-keep],
+        )
+        try:
+            report = await mesh.call(contracts.SUMMARIZE, task)
+        except (BudgetExceededError, ModelOutputError, WorkerError) as exc:
+            logger.warning("history_summary_failed", error=type(exc).__name__)
+            return {"history": turns}
+        return {
+            "history": turns[-keep:], "summary": report.summary,
+            "cost_usd": state.get("cost_usd", 0.0) + report.cost_usd,
+        }
+
     graph = StateGraph(MeshState)
+    graph.add_node("condense", condense)
+    graph.add_node("remember", remember)
     graph.add_node("catalog", catalog)
     graph.add_node("retrieve", retrieve)
     graph.add_node("grade", grade)
@@ -339,46 +367,113 @@ def build_supervisor_graph(mesh: Caller, settings: Settings, can_discover: bool)
         graph.add_conditional_edges(
             "classify", route_after_classify, {"lookup": "lookup", "retrieve": "retrieve"}
         )
-        graph.add_edge("lookup", END)
-    graph.add_conditional_edges(
-        START, partial(route_at_start, lookup_route=settings.agent_lookup_route),
+        graph.add_edge("lookup", "remember")
+    entries = (
         {"catalog": "catalog", "classify": "classify", "retrieve": "retrieve"}
-        if settings.agent_lookup_route else {"catalog": "catalog", "retrieve": "retrieve"},
+        if settings.agent_lookup_route else {"catalog": "catalog", "retrieve": "retrieve"}
     )
-    graph.add_edge("catalog", END)
+    graph.add_conditional_edges(
+        START, partial(route_at_entry, lookup_route=settings.agent_lookup_route),
+        {"condense": "condense", **entries},
+    )
+    graph.add_conditional_edges(
+        "condense", partial(route_at_start, lookup_route=settings.agent_lookup_route), entries
+    )
+    graph.add_edge("catalog", "remember")
+    graph.add_edge("remember", END)
     graph.add_edge("retrieve", "grade")
     graph.add_conditional_edges(
         "grade", partial(route_after_grade, max_rewrites=settings.agent_max_rewrites),
         {"rewrite": "rewrite", "synthesize": "synthesize"},
     )
     graph.add_edge("rewrite", "retrieve")
-    graph.add_edge("synthesize", END)
-    return graph.compile()
+    graph.add_edge("synthesize", "remember")
+    return graph.compile(checkpointer=checkpointer)
+
+
+def thread_config(thread_id: str, settings: Settings | None = None) -> dict:
+    """Return the LangGraph config that names the thread (and the recursion backstop)."""
+    config: dict = {"configurable": {"thread_id": thread_id}}
+    if settings is not None:
+        config["recursion_limit"] = settings.agent_recursion_limit
+    return config
+
+
+async def saved_values(graph: MeshGraph, conversation_id: UUID | None) -> dict:
+    """Return the state a conversation's thread holds ({} with no checkpointer or no history)."""
+    if conversation_id is None or graph.checkpointer is None:
+        return {}
+    saved = await graph.aget_state(thread_config(str(conversation_id)))
+    return dict(saved.values or {})
+
+
+async def has_history(graph: MeshGraph, conversation_id: UUID | None) -> bool:
+    """True when the conversation already has turns or a summary to carry into the next question."""
+    values = await saved_values(graph, conversation_id)
+    return bool(values.get("history") or values.get("summary"))
+
+
+async def pick_thread(
+    graph: MeshGraph, conversation_id: UUID | None, collection_id: UUID, trace_id: str
+) -> str:
+    """Return the thread to run on: the conversation's, unless it belongs to another collection.
+
+    The conversation ID comes from the caller, so a thread that last answered over a different
+    collection is not reused: the question starts a thread of its own and sees none of it.
+    """
+    if conversation_id is None or graph.checkpointer is None:
+        return trace_id
+    previous = (await saved_values(graph, conversation_id)).get("collection_id")
+    return trace_id if previous not in (None, collection_id) else str(conversation_id)
+
+
+async def record_cached_turn(
+    graph: MeshGraph, conversation_id: UUID | None, collection_id: UUID, question: str,
+    answer: CitedAnswer, settings: Settings,
+) -> None:
+    """Add a turn the answer cache served to the conversation, as the `remember` node would.
+
+    The turn is added without a summary call; the next question that runs folds any overflow.
+    """
+    if conversation_id is None or graph.checkpointer is None or settings.agent_history_turns == 0:
+        return
+    values = await saved_values(graph, conversation_id)
+    state: MeshState = {
+        "question": question, "collection_id": collection_id, "trace_id": "", "answer": answer,
+        "history": values.get("history", []),
+    }
+    update = {"collection_id": collection_id, "history": with_turn(state, settings)}
+    await graph.aupdate_state(thread_config(str(conversation_id)), update, as_node="remember")
 
 
 async def stream_research(
-    graph: MeshGraph, question: str, collection_id: UUID, settings: Settings
+    graph: MeshGraph, question: str, collection_id: UUID, settings: Settings,
+    conversation_id: UUID | None = None,
 ) -> AsyncIterator[ResearchEvent]:
     """Run one question through the research graph in its own trace, yielding progress.
 
     One ResearchStatus per finished step, then one ResearchDone. A cap or the recursion limit
-    ends the run with what passed grading so far.
+    ends the run with what passed grading so far. With a conversation ID (and a checkpointer) the
+    run continues that conversation's thread, so earlier turns can make a follow-up stand alone.
     """
+    started = time.perf_counter()
     with tracer.start_as_current_span("question"):
         trace_id = current_trace_id() or uuid4().hex
         if settings.agent_injection_screen and (category := await screen_question(question)):
             logger.info("question_blocked", category=category)
-            reply = CHAT_REPLIES.get(category)
+            reply = prompts.CHAT_REPLIES.get(category)
             limit = "not_research" if reply else "blocked"
-            blocked = CitedAnswer(text=reply or INJECTION_BLOCKED, citations=[], limited_by=limit)
+            blocked = CitedAnswer(
+                text=reply or prompts.INJECTION_BLOCKED, citations=[], limited_by=limit
+            )
+            record_agent_question(limit, _elapsed_ms(started), 0)
             yield ResearchDone(trace_id, blocked, [])
             return
-        state: MeshState = {
-            "question": question, "collection_id": collection_id, "trace_id": trace_id,
-        }
-        first: Step = "classify" if settings.agent_lookup_route else "retrieve"
-        yield ResearchStatus("start", STARTED, first)
-        config = {"recursion_limit": settings.agent_recursion_limit}
+        state = fresh_input(question, collection_id, trace_id)
+        first: prompts.Step = "classify" if settings.agent_lookup_route else "retrieve"
+        yield ResearchStatus("start", prompts.STARTED, first)
+        thread = await pick_thread(graph, conversation_id, collection_id, trace_id)
+        config = thread_config(thread, settings)
         try:
             async for update in graph.astream(state, config, stream_mode="updates"):
                 for node, change in update.items():
@@ -391,10 +486,17 @@ async def stream_research(
         except GraphRecursionError:
             answer = limited_answer("recursion", state, settings)
     answer = answer.model_copy(update={"pending_papers": state.get("pending_papers", [])})
+    outcome = answer.limited_by or "answered"
+    record_agent_question(outcome, _elapsed_ms(started), state.get("steps", 0))
     yield ResearchDone(
         trace_id, answer, state.get("relevant", []), state.get("steps", 0),
         state.get("cost_usd", 0.0),
     )
+
+
+def _elapsed_ms(started: float) -> float:
+    """Return the milliseconds since `started` (a `time.perf_counter()` reading)."""
+    return (time.perf_counter() - started) * 1000
 
 
 def progress_after(
@@ -407,14 +509,16 @@ def progress_after(
     """
     found = len(state.get("passages", []))
     if node == "classify":
-        following: Step = "lookup" if route_after_classify(state) == "lookup" else "retrieve"
-        return [ResearchStatus("classify", CLASSIFIED, following)]
+        lookup = route_after_classify(state) == "lookup"
+        following: prompts.Step = "lookup" if lookup else "retrieve"
+        return [ResearchStatus("classify", prompts.CLASSIFIED, following)]
     if node == "retrieve":
-        return [ResearchStatus("retrieve", SEARCHED.format(found=found), "grade", found=found)]
+        text = prompts.SEARCHED.format(found=found)
+        return [ResearchStatus("retrieve", text, "grade", found=found)]
     if node == "grade":
         return grade_progress(state, change, settings, found)
     if node == "rewrite":
-        return [ResearchStatus("rewrite", SEARCHED_AGAIN, "retrieve")]
+        return [ResearchStatus("rewrite", prompts.SEARCHED_AGAIN, "retrieve")]
     return []
 
 
@@ -424,12 +528,12 @@ def grade_progress(
     """Return the grade step, and the discovery step when the grader delegated to Discovery."""
     kept = len(state.get("relevant", []))
     following = route_after_grade(state, settings.agent_max_rewrites)
-    text = CHECKED.format(kept=kept, found=found)
+    text = prompts.CHECKED.format(kept=kept, found=found)
     if "discoveries" not in change:
         return [ResearchStatus("grade", text, following, found=found, kept=kept)]
     added = len(state.get("pending_papers", []))
     noun = "paper" if added == 1 else "papers"
-    found_text = DISCOVERED.format(added=added, noun=noun) if added else NOTHING_NEW
+    found_text = prompts.DISCOVERED.format(added=added, noun=noun) if added else prompts.NOTHING_NEW
     return [
         ResearchStatus("grade", text, "discover", found=found, kept=kept),
         ResearchStatus("discover", found_text, following),
@@ -447,7 +551,7 @@ async def answer_research_question(
 
 
 def limited_answer(
-    cap: str, state: MeshState, settings: Settings, intro: str = LIMIT_WITH_PASSAGES
+    cap: str, state: MeshState, settings: Settings, intro: str = prompts.LIMIT_WITH_PASSAGES
 ) -> CitedAnswer:
     """Answer a run a cap stopped: quote the passages that passed grading, or name the cap.
 

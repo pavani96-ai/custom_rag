@@ -12,13 +12,15 @@ import time
 from datetime import datetime
 
 import httpx
-import structlog
 from opentelemetry import trace
 
+from agents.exceptions import ArxivError
 from agents.middleware.retry import RetryPolicy, Send, Sleep, send_with_retries
 from agents.middleware.throttle import Throttle
-from agents.papers.arxiv.feed import ArxivError, FeedPage, parse_feed
-from agents.papers.arxiv.models import ArxivPaper
+from agents.papers.arxiv.feed import parse_feed
+from agents.papers.arxiv.models import ArxivPaper, FeedPage
+from app.observability.logs import get_logger
+from app.observability.metrics import record_agent_http
 
 PDF_MAGIC = b"%PDF-"
 SEARCH_WORD = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]*")
@@ -26,7 +28,7 @@ MAX_SEARCH_WORDS = 6
 
 RECENT = ("lastUpdatedDate", "descending")
 
-logger = structlog.get_logger(__name__)
+logger = get_logger(__name__)
 tracer = trace.get_tracer(__name__)
 
 
@@ -79,17 +81,26 @@ class ArxivClient:
         return papers[:limit]
 
     async def search_papers(
-        self, keywords: str, categories: list[str], limit: int
+        self, keywords: str, categories: list[str], limit: int, since: datetime | None = None
     ) -> list[ArxivPaper]:
         """Return up to limit papers in the categories that match the keywords, best match first.
 
-        One request, no paging. An empty list when the keywords hold no usable word.
+        One request, no paging. An empty list when the keywords hold no usable word. With
+        `since`, papers last updated before it are dropped after the request (so fewer than
+        `limit` may come back).
         """
         query = arxiv_search_query(keywords, categories)
         if query is None:
             return []
         page = await self._page(query, ("relevance", "descending"), 0, limit)
-        return page.papers[:limit]
+        papers = page.papers[:limit]
+        return [p for p in papers if since is None or p.updated >= since]
+
+    async def get_paper(self, arxiv_id: str, version: int | None = None) -> ArxivPaper | None:
+        """Return the paper (its latest version unless `version` is given), or None if unknown."""
+        ref = arxiv_id if version is None else f"{arxiv_id}v{version}"
+        page = await self._fetch({"id_list": ref, "max_results": "1"})
+        return page.papers[0] if page.papers else None
 
     async def download_pdf(self, paper: ArxivPaper) -> bytes:
         """Return the paper's PDF bytes, or raise ArxivError (missing, too large, not a PDF)."""
@@ -113,13 +124,16 @@ class ArxivClient:
         self, search_query: str, order: tuple[str, str], start: int, size: int
     ) -> FeedPage:
         """Fetch and parse one page of the papers matching the query, in the given order."""
-        params = {
+        return await self._fetch({
             "search_query": search_query,
             "sortBy": order[0],
             "sortOrder": order[1],
             "start": str(start),
             "max_results": str(size),
-        }
+        })
+
+    async def _fetch(self, params: dict[str, str]) -> FeedPage:
+        """Send one API request with these parameters and parse the feed."""
         get = functools.partial(self._http.get, self._api_url, params=params)
         with tracer.start_as_current_span("arxiv.query") as span:
             started = time.perf_counter()
@@ -186,8 +200,9 @@ def _raise_for_status(operation: str, response: httpx.Response) -> None:
 
 
 def _log_call(operation: str, status: int, started: float) -> None:
-    """Log one finished call with its status and duration."""
+    """Log and count one finished call with its status and duration."""
     duration_ms = round((time.perf_counter() - started) * 1000, 1)
+    record_agent_http("arxiv", operation, status, duration_ms)
     logger.info("arxiv_call", operation=operation, status=status, duration_ms=duration_ms)
 
 

@@ -18,7 +18,7 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
-Row = dict[str, Any]
+from agents.llm.prompts import Row
 
 
 def load_api_costs(path: Path | None) -> dict[str, float]:

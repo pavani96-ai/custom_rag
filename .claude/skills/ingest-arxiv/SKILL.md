@@ -1,6 +1,7 @@
 ---
 name: ingest-arxiv
 description: Use when building or changing arXiv ingestion (arXiv API fetch, the discovery or ingestion agent, the papers registry, the Celery beat schedule) or the make ingest command.
+disable-model-invocation: true
 ---
 
 # Ingest arXiv

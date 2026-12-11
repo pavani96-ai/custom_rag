@@ -16,7 +16,6 @@ like any other chunk (the section filter was removed, owner 2026-12-08).
 import io
 import re
 
-import structlog
 from llama_index.core.extractors import TitleExtractor
 from llama_index.core.schema import TextNode
 from pypdf import PdfReader
@@ -24,12 +23,13 @@ from pypdf import PdfReader
 from app.config.settings import Settings
 from app.db.database import Db
 from app.db.document_titles import store_title, stored_title
+from app.observability.logs import get_logger
 from app.observability.metrics import llm_stage
 from app.rag.prompts.prompts import TITLE_COMBINE_PROMPT, TITLE_NODE_PROMPT
 from app.rag.providers.llm import build_llm
 from app.utils.fingerprint import fingerprint_parts
 
-logger = structlog.get_logger(__name__)
+logger = get_logger(__name__)
 
 # Bump when the title prompts or inputs change, so stored titles are read again.
 # 2: chunks are read with their headings (the layout reader keeps a paper's title line there).

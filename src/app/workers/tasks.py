@@ -3,10 +3,9 @@
 from collections.abc import Iterator
 from contextlib import contextmanager
 
-import structlog
-
 from app.config.settings import Settings, get_settings
 from app.db.database import Db, connect_db
+from app.observability.logs import get_logger
 from app.observability.metrics import record_job_outcome
 from app.observability.tracing import job_trace
 from app.rag.ingestion.graph_build import build_document_graph
@@ -17,7 +16,7 @@ from app.rag.storage.document_storage import build_storage
 from app.rag.structured.table_ingest import is_table_file
 from app.workers.celery_app import celery_app
 
-logger = structlog.get_logger(__name__)
+logger = get_logger(__name__)
 INDEX_TASK_NAME = "ingestion.index_document"
 GRAPH_TASK_NAME = "ingestion.build_graph"
 

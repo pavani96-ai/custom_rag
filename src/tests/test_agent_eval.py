@@ -4,6 +4,9 @@ import asyncio
 import json
 from pathlib import Path
 
+import pytest
+
+from agents.evaluation import eval_cli
 from agents.evaluation.eval_cli import markers_valid, paper_recall, run_item
 from agents.evaluation.eval_report import load_api_costs, summarize, worse_than_base
 
@@ -57,3 +60,19 @@ def test_worse_than_base_lists_lower_grades() -> None:
     base = {"a": "pass", "b": "partial", "c": "fail"}
     other = {"a": "partial", "b": "partial", "c": "pass"}
     assert worse_than_base(base, other) == ["a"]
+
+
+def test_mesh_mode_runs_the_gateways_graph_on_the_workers_without_discovery(
+    agent_settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`mesh` calls the worker services (RemoteMesh), builds no models here, and cannot discover."""
+    seen: dict = {}
+    monkeypatch.setattr(eval_cli, "RemoteMesh", lambda settings: ("remote", settings))
+    monkeypatch.setattr(
+        eval_cli, "build_supervisor_graph",
+        lambda mesh, settings, can_discover: seen.update(mesh=mesh, can_discover=can_discover),
+    )
+    monkeypatch.setattr(eval_cli, "build_models", lambda settings: pytest.fail("no local models"))
+    eval_cli.build_eval_graph("mesh", None, agent_settings, None)
+    assert seen == {"mesh": ("remote", agent_settings), "can_discover": False}
+    assert "mesh" in eval_cli.MODES

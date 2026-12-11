@@ -9,13 +9,13 @@ layout tree from the blocks.
 from typing import Any
 
 import httpx
-import structlog
 from llmsherpa.readers import Document
 
 from app.config.settings import Settings
+from app.observability.logs import get_logger
 from app.utils.retry import RETRY_STATUS, with_backoff
 
-logger = structlog.get_logger(__name__)
+logger = get_logger(__name__)
 
 PARSE_PATH = "/api/parseDocument"
 

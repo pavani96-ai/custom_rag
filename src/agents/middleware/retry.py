@@ -10,14 +10,15 @@ from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 
 import httpx
-import structlog
+
+from app.observability.logs import get_logger
 
 RETRYABLE_STATUS = frozenset({429, 503})
 
 Sleep = Callable[[float], Awaitable[None]]
 Send = Callable[[], Awaitable[httpx.Response]]
 
-logger = structlog.get_logger(__name__)
+logger = get_logger(__name__)
 
 
 @dataclass(frozen=True)

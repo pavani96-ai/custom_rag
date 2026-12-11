@@ -27,7 +27,6 @@ import aiohttp
 import httpx
 import psycopg
 import redis
-import structlog
 from google.api_core import exceptions
 from llama_index.core.instrumentation import get_dispatcher
 from llama_index.core.instrumentation.event_handlers import BaseEventHandler
@@ -48,6 +47,7 @@ from opentelemetry.sdk.resources import Resource
 
 from app.config.settings import Settings, get_settings
 from app.db.database import connect_db
+from app.observability.logs import get_logger
 
 # OpenTelemetry instruments and recorders.
 
@@ -58,7 +58,7 @@ MS_PER_SECOND = 1000
 TIMEOUT_CODES = frozenset({408, 504})
 TOKENS_PER_MILLION = 1_000_000
 
-logger = structlog.get_logger(__name__)
+logger = get_logger(__name__)
 _started = False
 
 
@@ -66,6 +66,13 @@ _started = False
 REQUEST_BUCKETS = (0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60)
 STAGE_BUCKETS = (0.001, 0.005, 0.01, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 300)
 FIRST_TOKEN_BUCKETS = (0.1, 0.25, 0.5, 1, 1.5, 2, 3, 5, 10, 30)
+STEP_BUCKETS = (1, 2, 3, 4, 5, 6, 8, 10, 15, 20, 30)
+# Duration histograms of the agents: seconds, as above (long ones like stages, short like requests).
+AGENT_BUCKETS = {
+    "agent_question_duration": STAGE_BUCKETS, "agent_node_duration": STAGE_BUCKETS,
+    "agent_worker_duration": STAGE_BUCKETS, "agent_http_duration": REQUEST_BUCKETS,
+    "agent_question_steps": STEP_BUCKETS,
+}
 
 
 class RagMetrics:
@@ -119,6 +126,40 @@ class RagMetrics:
         self.table_query_failures: Counter = meter.create_counter(
             "rag_table_query_failures", description="Failed table SQL attempts by reason."
         )
+        self._create_agent_instruments(meter)
+
+    def _create_agent_instruments(self, meter: Meter) -> None:
+        """Create the QueryMesh agents' instruments (names start with `agent_`)."""
+        self.agent_questions: Counter = meter.create_counter(
+            "agent_questions", description="Research questions by how they ended."
+        )
+        self.agent_question_duration: Histogram = meter.create_histogram(
+            "agent_question_duration", unit="s", description="Research question duration."
+        )
+        self.agent_question_steps: Histogram = meter.create_histogram(
+            "agent_question_steps", description="Graph steps one research question used."
+        )
+        self.agent_node_duration: Histogram = meter.create_histogram(
+            "agent_node_duration", unit="s", description="Duration of one graph node by outcome."
+        )
+        self.agent_worker_calls: Counter = meter.create_counter(
+            "agent_worker_calls", description="Worker skill runs by worker, skill, and outcome."
+        )
+        self.agent_worker_duration: Histogram = meter.create_histogram(
+            "agent_worker_duration", unit="s", description="Duration of one worker skill run."
+        )
+        self.agent_http_calls: Counter = meter.create_counter(
+            "agent_http_calls", description="Agent calls to the RAG API and arXiv by status class."
+        )
+        self.agent_http_duration: Histogram = meter.create_histogram(
+            "agent_http_duration", unit="s", description="Duration of one agent HTTP call."
+        )
+        self.agent_papers: Counter = meter.create_counter(
+            "agent_papers", description="arXiv papers the agents ingested, by outcome."
+        )
+        self.agent_cache: Counter = meter.create_counter(
+            "agent_cache", description="Agent answer cache lookups and stores by result."
+        )
 
 
 _instruments = RagMetrics(otel_metrics.get_meter(METER_NAME))
@@ -158,6 +199,10 @@ def bucket_views() -> list[View]:
             instrument_name="rag_chat_first_token",
             aggregation=ExplicitBucketHistogramAggregation(FIRST_TOKEN_BUCKETS),
         ),
+        *[
+            View(instrument_name=name, aggregation=ExplicitBucketHistogramAggregation(buckets))
+            for name, buckets in AGENT_BUCKETS.items()
+        ],
     ]
 
 
@@ -308,6 +353,59 @@ def record_summary_cache(hit: bool) -> None:
 def record_table_query_failure(reason: str) -> None:
     """Count one failed table SQL attempt: guard, timeout, sql_error, not_found, or no_rows."""
     _instruments.table_query_failures.add(1, {"reason": reason})
+
+
+# The QueryMesh agents. Labels are bounded sets: outcomes, node and worker names, status classes.
+
+
+def record_agent_question(outcome: str, duration_ms: float, steps: int) -> None:
+    """Count one research question and time it.
+
+    The outcome is `answered`, the cap that ended it (`limited_by`), `blocked`, `not_research`,
+    or `error` (the gateway's failure).
+    """
+    _instruments.agent_questions.add(1, {"outcome": outcome})
+    _instruments.agent_question_duration.record(_seconds(duration_ms), {"outcome": outcome})
+    _instruments.agent_question_steps.record(steps)
+
+
+def record_agent_failure() -> None:
+    """Count one research question that ended in an error, with no duration or steps."""
+    _instruments.agent_questions.add(1, {"outcome": "error"})
+
+
+def record_agent_node(node: str, outcome: str, duration_ms: float) -> None:
+    """Time one graph node run; the outcome is `ok` or `error`."""
+    attributes = {"node": node, "outcome": outcome}
+    _instruments.agent_node_duration.record(_seconds(duration_ms), attributes)
+
+
+def record_agent_worker(
+    worker: str, skill: str, transport: str, outcome: str, duration_ms: float
+) -> None:
+    """Count and time one skill run on a worker; the outcome is `ok`, `budget`, or `error`."""
+    attributes = {"worker": worker, "skill": skill, "transport": transport, "outcome": outcome}
+    _instruments.agent_worker_calls.add(1, attributes)
+    timing = {"worker": worker, "skill": skill}
+    _instruments.agent_worker_duration.record(_seconds(duration_ms), timing)
+
+
+def record_agent_http(service: str, operation: str, status: int | None, duration_ms: float) -> None:
+    """Count and time one agent call to `rag` or `arxiv`; no status means a transport failure."""
+    status_class = "transport" if status is None else f"{status // 100}xx"
+    attributes = {"service": service, "operation": operation}
+    _instruments.agent_http_calls.add(1, {**attributes, "status_class": status_class})
+    _instruments.agent_http_duration.record(_seconds(duration_ms), attributes)
+
+
+def record_agent_paper(status: str) -> None:
+    """Count one paper's ingest outcome: ingested, skipped, failed, or timeout."""
+    _instruments.agent_papers.add(1, {"status": status})
+
+
+def record_agent_cache(result: str) -> None:
+    """Count one answer cache event: hit, miss, stored, or not_stored."""
+    _instruments.agent_cache.add(1, {"result": result})
 
 
 # Scrape-time gauges: ingestion queue depth and corpus state.

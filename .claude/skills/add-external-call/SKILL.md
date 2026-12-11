@@ -1,6 +1,7 @@
 ---
 name: add-external-call
 description: Use when writing code that calls an external service (Vertex AI, Jina, Neo4j, Redis, arXiv, an MCP server, an A2A agent, or any HTTP API), or when handling 429 responses, retries, or timeouts.
+disable-model-invocation: true
 ---
 
 # Add an external call

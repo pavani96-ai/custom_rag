@@ -4,7 +4,6 @@ import asyncio
 from itertools import zip_longest
 from typing import Any
 
-import structlog
 from google.api_core.exceptions import GoogleAPICallError
 from google.auth.exceptions import GoogleAuthError
 from llama_index.core.postprocessor.types import BaseNodePostprocessor
@@ -13,6 +12,7 @@ from pydantic import ConfigDict
 
 from app.config.settings import Settings
 from app.exception_handling.exceptions import RerankError
+from app.observability.logs import get_logger
 from app.observability.metrics import record_provider_retry, record_rate_limited
 from app.observability.tracing import record_step, timed_stage
 from app.rag.providers.embedder import Embedder
@@ -23,7 +23,7 @@ from app.schema.models import CitedPassage, Passage
 from app.utils.concurrency import gather_all
 from app.utils.retry import awith_backoff
 
-logger = structlog.get_logger(__name__)
+logger = get_logger(__name__)
 
 RERANK_ERRORS = (GoogleAPICallError, GoogleAuthError, ValueError, KeyError, TimeoutError)
 RATE_LIMITED = 429

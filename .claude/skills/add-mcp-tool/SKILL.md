@@ -1,6 +1,7 @@
 ---
 name: add-mcp-tool
 description: Use when adding or changing a tool that agents call (search, ask, arXiv lookup, ingestion status), or when code is about to put tool logic inside an agent node.
+disable-model-invocation: true
 ---
 
 # Add an MCP tool

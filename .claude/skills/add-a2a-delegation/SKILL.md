@@ -1,6 +1,7 @@
 ---
 name: add-a2a-delegation
 description: Use when one research-assistant agent needs work done by another agent, when adding a worker to the supervisor, or when defining an A2A endpoint, agent card, or agent name.
+disable-model-invocation: true
 ---
 
 # Add A2A delegation

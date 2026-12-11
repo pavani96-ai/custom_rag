@@ -12,10 +12,9 @@ from route_patches import patch_routes
 
 from app.api import auth
 from app.api import routes as answers
-from app.api.routes import Passage
 from app.config.settings import Settings
 from app.rag.retrieval import retrieval
-from app.schema.models import AskIn, GeneratedAnswer
+from app.schema.models import AskIn, GeneratedAnswer, Passage
 
 pytestmark = pytest.mark.anyio
 

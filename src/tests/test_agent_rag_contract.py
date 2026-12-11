@@ -9,33 +9,25 @@ from typing import Any
 
 from pydantic import BaseModel
 
-from agents.retrieval.models import (
-    Answer,
-    AskRequest,
-    CitedPassage,
-    DocumentOut,
-    IngestItem,
-    IngestOut,
-    IngestRequest,
-    JobOut,
-    Passage,
-    SearchRequest,
-    UploadResult,
-)
+from agents.retrieval import models
 from app.api.main import app
 
 IGNORED_KEYS = {"title", "description", "default"}
 
-RESPONSES = [(Passage, "Passage"), (CitedPassage, "CitedPassage"), (Answer, "Answer"),
-             (DocumentOut, "DocumentOut"), (UploadResult, "UploadResult"),
-             (IngestOut, "IngestOut"), (JobOut, "JobOut")]  # fmt: skip
+RESPONSES = [
+    (models.Passage, "Passage"), (models.CitedPassage, "CitedPassage"), (models.Answer, "Answer"),
+    (models.DocumentOut, "DocumentOut"), (models.UploadResult, "UploadResult"),
+    (models.IngestOut, "IngestOut"), (models.JobOut, "JobOut"),
+]
 
 
 OPENAPI: dict[str, Any] = app.openapi()
 RAG_SCHEMAS: dict[str, Any] = OPENAPI["components"]["schemas"]
 
-REQUESTS = [(SearchRequest, "SearchIn"), (AskRequest, "AskIn"), (IngestRequest, "IngestIn"),
-            (IngestItem, "IngestItem")]  # fmt: skip
+REQUESTS = [
+    (models.SearchRequest, "SearchIn"), (models.AskRequest, "AskIn"),
+    (models.IngestRequest, "IngestIn"), (models.IngestItem, "IngestItem"),
+]
 
 
 def shape(schema: object) -> object:

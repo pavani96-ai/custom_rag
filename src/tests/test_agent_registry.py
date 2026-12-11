@@ -5,10 +5,11 @@ from uuid import UUID
 
 import pytest
 
+from agents.llm.prompts import HELD_STATUSES, QUEUE_TASK_NAME, SET_ROLE, TASK_NAME
 from agents.papers.arxiv.models import ArxivPaper
-from agents.papers.ingestion import IngestOutcome
-from agents.papers.registry import HELD_STATUSES, SET_ROLE, PaperRegistry, not_ingested
-from agents.papers.scheduler import QUEUE_TASK_NAME, TASK_NAME, count_by_status, create_scheduler
+from agents.papers.registry import PaperRegistry, not_ingested
+from agents.papers.scheduler import count_by_status, create_scheduler
+from agents.papers.schemas import IngestOutcome
 from app.config.settings import Settings
 
 pytestmark = pytest.mark.anyio

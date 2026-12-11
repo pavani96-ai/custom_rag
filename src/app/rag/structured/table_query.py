@@ -20,7 +20,6 @@ from typing import Any
 from uuid import UUID
 
 import psycopg
-import structlog
 from llama_index.core import PromptTemplate
 from psycopg import sql
 
@@ -29,15 +28,10 @@ from app.db.database import AsyncDb, TableRows, connect_async_db
 from app.db.dataset_access import collection_session
 from app.exception_handling.exceptions import UnsafeQueryError
 from app.guardrails.untrusted import user_question
+from app.observability.logs import get_logger
 from app.observability.metrics import llm_stage, record_table_query_failure
 from app.observability.tracing import json_value, record_query, record_step, timed_stage
-from app.rag.prompts.prompts import (
-    NO_ROWS_NOTE,
-    NOT_FOUND_MARKER,
-    PARAMS_RULE,
-    RETRY_NOTE,
-    SQL_PROMPT,
-)
+from app.rag.prompts import prompts
 from app.rag.structured.sql_guard import guard
 from app.rag.structured.table_ingest import MAIN_TABLE, ROW_KEY, child_name, safe_name
 
@@ -228,7 +222,7 @@ def short_cell(cell: Any) -> Any:
 
 # Model-written SQL: prompt, guard, run, and format.
 
-logger = structlog.get_logger(__name__)
+logger = get_logger(__name__)
 
 # Table answers are the computed value under this lead. No second model call writes a sentence.
 TABLE_ANSWER_LEAD = "Computed from the table:"
@@ -286,7 +280,7 @@ def params_text(params: dict[str, Any]) -> str:
     if not params:
         return ""
     names = ", ".join(_param_line(name, value) for name, value in params.items())
-    return PARAMS_RULE.format(names=names)
+    return prompts.PARAMS_RULE.format(names=names)
 
 
 def _param_line(name: str, value: Any) -> str:
@@ -396,7 +390,7 @@ async def ask_dataset_sql(
             code = await _write_sql(
                 llm, schema, question, params, note, tables.row_count, attempt
             )
-            if code.startswith(NOT_FOUND_MARKER):
+            if code.startswith(prompts.NOT_FOUND_MARKER):
                 logger.info("structured_query_not_found", question=question, rows=tables.row_count)
                 record_table_query_failure("not_found")
                 return None
@@ -411,13 +405,13 @@ async def ask_dataset_sql(
                     rows=tables.row_count,
                 )
                 record_table_query_failure(failure_reason(error))
-                note = RETRY_NOTE.format(code=code, error=_error_text(error))
+                note = prompts.RETRY_NOTE.format(code=code, error=_error_text(error))
                 continue
             record_query(code, result.columns, result.rows)
             answer = _finished(result, code, question, tables.row_count)
             if answer is not None:
                 return answer
-            note = NO_ROWS_NOTE.format(code=code)
+            note = prompts.NO_ROWS_NOTE.format(code=code)
             if empty_retried:
                 return None
             empty_retried = True
@@ -459,7 +453,7 @@ async def _write_sql(
     attempt: int,
 ) -> str:
     """Ask the model for the SQL once, log it, and return it without code fences."""
-    prompt = PromptTemplate(SQL_PROMPT).format(
+    prompt = PromptTemplate(prompts.SQL_PROMPT).format(
         params=params_text(params), tables=schema, question=user_question(question) + note
     )
     started = time.perf_counter()
@@ -499,8 +493,8 @@ def _finished(
 # Answering a table question.
 
 __all__ = [
-    "NOT_FOUND_MARKER", "TABLE_ANSWER_LEAD", "DatasetAnswer", "answer_from_dataset",
-    "answer_from_datasets", "nested_column_notes", "readonly_db", "table_answer",
+    "TABLE_ANSWER_LEAD", "DatasetAnswer", "answer_from_dataset", "answer_from_datasets",
+    "nested_column_notes", "readonly_db", "table_answer",
 ]
 
 

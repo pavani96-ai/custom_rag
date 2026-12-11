@@ -11,16 +11,15 @@ but never fail it.
 
 import json
 
-import structlog
-
 from app.config.settings import Settings
+from app.observability.logs import get_logger
 from app.observability.metrics import llm_stage
 from app.observability.tracing import timed_stage
 from app.rag.prompts.prompts import REWRITE_PROMPT
 from app.rag.providers.llm import build_llm, make_messages
 from app.schema.models import DatasetSummary, DocumentSummary
 
-logger = structlog.get_logger(__name__)
+logger = get_logger(__name__)
 
 async def rewrite_question(
     settings: Settings, question: str, history: list[dict[str, str]], summary: str = "",

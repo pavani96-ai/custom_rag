@@ -1,5 +1,6 @@
 """Tests for discovery in the research loop: the arXiv search, the discover step, its routing."""
 
+from datetime import datetime
 from uuid import UUID
 
 import httpx
@@ -11,20 +12,14 @@ from test_agent_ingestion import FakeArxiv, FakeRegistry, paper
 from test_agent_rag_client import Recorder
 from test_agent_research import ScriptedLlm, models
 
+from agents.exceptions import ArxivError, BudgetExceededError
 from agents.llm.schemas import ArxivQuery, DraftAnswer, GradeResult, PassageGrade, QueryRewrite
-from agents.middleware.limits import BudgetExceededError
 from agents.papers.arxiv.client import arxiv_search_query
-from agents.papers.arxiv.feed import ArxivError
 from agents.papers.arxiv.models import ArxivPaper
 from agents.papers.discovery import Discovery
 from agents.retrieval.factory import build_rag_client
-from agents.supervisor.research import (
-    ResearchDone,
-    ResearchStatus,
-    build_research_graph,
-    route_after_grade,
-    stream_research,
-)
+from agents.supervisor.research import build_research_graph, route_after_grade, stream_research
+from agents.supervisor.schemas import ResearchDone, ResearchStatus
 from agents.workers.contracts import FIND_PAPERS, Budget, FindReport, FindTask
 from agents.workers.runtime import LocalMesh
 from agents.workers.services.discovery import DiscoveryWorker
@@ -44,15 +39,25 @@ class SearchArxiv(FakeArxiv):
         self.found = found
         self.fails = fails
         self.searches: list[tuple[str, list[str], int]] = []
+        self.since: list[datetime | None] = []
+        self.lookups: list[tuple[str, int | None]] = []
 
     async def search_papers(
-        self, keywords: str, categories: list[str], limit: int
+        self, keywords: str, categories: list[str], limit: int, since: datetime | None = None
     ) -> list[ArxivPaper]:
         """Record the search; return the papers, cut to the limit."""
         self.searches.append((keywords, categories, limit))
+        self.since.append(since)
         if self.fails:
             raise ArxivError("arXiv is down")
         return self.found[:limit]
+
+    async def get_paper(self, arxiv_id: str, version: int | None = None) -> ArxivPaper | None:
+        """Record the lookup; return the first paper with that ID, or None."""
+        self.lookups.append((arxiv_id, version))
+        if self.fails:
+            raise ArxivError("arXiv is down")
+        return next((p for p in self.found if p.arxiv_id == arxiv_id), None)
 
     async def aclose(self) -> None:
         """Close nothing."""
@@ -99,7 +104,7 @@ async def find_papers(
     mesh, discovery = LocalMesh(), Discovery(arxiv, open_in(registry))
     llm = ScriptedLlm(ArxivQuery(query=keywords))
     mesh.register(DiscoveryWorker(discovery, llm, settings, mesh).skills())
-    mesh.register(IngestionWorker(discovery.open_registry, settings).skills())
+    mesh.register(IngestionWorker(discovery, settings).skills())
     task = FindTask(
         budget=BUDGET, collection_id=COLLECTION, question="What is CRAG?", missing="CRAG"
     )

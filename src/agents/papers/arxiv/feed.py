@@ -4,8 +4,6 @@ The feed is untrusted XML, so it is parsed with defusedxml (no entities, no exte
 references). An entry that doesn't parse is skipped and counted, never guessed at.
 """
 
-import re
-from dataclasses import dataclass
 from datetime import datetime
 from xml.etree.ElementTree import Element, ParseError
 
@@ -13,28 +11,9 @@ from defusedxml import DefusedXmlException
 from defusedxml.ElementTree import fromstring
 from pydantic import ValidationError
 
-from agents.papers.arxiv.models import ArxivPaper
-
-ATOM = "{http://www.w3.org/2005/Atom}"
-ARXIV = "{http://arxiv.org/schemas/atom}"
-OPENSEARCH = "{http://a9.com/-/spec/opensearch/1.1/}"
-ERROR_ID_PREFIX = "http://arxiv.org/api/errors"
-# The entry ID is the abstract URL with the version: .../abs/2411.01234v2
-ENTRY_ID = re.compile(r"/abs/(?P<arxiv_id>.+)v(?P<version>\d+)$")
-
-
-class ArxivError(Exception):
-    """The arXiv API refused a request, failed, or sent something unusable."""
-
-
-@dataclass(frozen=True)
-class FeedPage:
-    """One page of results: the parsed papers, the raw entry count, and the query's total."""
-
-    papers: list[ArxivPaper]
-    entries: int
-    skipped: int
-    total_results: int
+from agents.exceptions import ArxivError
+from agents.llm.prompts import ARXIV, ATOM, ENTRY_ID, ERROR_ID_PREFIX, OPENSEARCH
+from agents.papers.arxiv.models import ArxivPaper, FeedPage
 
 
 def parse_feed(xml: bytes) -> FeedPage:

@@ -14,19 +14,20 @@ import sys
 from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
-import structlog
 from opentelemetry import trace
 
+from agents.exceptions import ArxivError
 from agents.papers.arxiv.factory import build_arxiv_client
-from agents.papers.arxiv.feed import ArxivError
-from agents.papers.ingestion import IngestOutcome, ingest_papers
+from agents.papers.ingestion import ingest_papers
 from agents.papers.registry import PaperRegistry, not_ingested
+from agents.papers.schemas import IngestOutcome
 from agents.retrieval.factory import build_rag_client
 from app.config.settings import Settings, get_settings
-from app.observability.logs import configure_logging
-from app.observability.tracing import configure_tracing, current_trace_id
+from app.observability import tracing
+from app.observability.logs import get_logger
+from app.observability.tracing import current_trace_id
 
-logger = structlog.get_logger(__name__)
+logger = get_logger(__name__)
 tracer = trace.get_tracer(__name__)
 
 OK_STATUSES = {"ingested", "duplicate"}
@@ -51,7 +52,11 @@ async def run(
     rag = build_rag_client(settings)
     arxiv = build_arxiv_client(settings)
     try:
-        with tracer.start_as_current_span("ingest_run"):
+        metadata = {"collection_id": str(collection_id)}
+        with (
+            tracing.job_trace("ingest-run", {"category": category}, metadata=metadata) as step,
+            tracer.start_as_current_span("ingest_run"),
+        ):
             request_id = current_trace_id() or uuid4().hex
             listed = await arxiv.recent_papers(category, since, limit)
             async with await PaperRegistry.connect(settings) as registry:
@@ -61,6 +66,7 @@ async def run(
                     rag, arxiv, collection_id, papers, settings, request_id
                 )
                 await registry.record(outcomes, collection_id)
+            step.finish({"papers": len(outcomes)})
             return outcomes
     finally:
         await rag.aclose()
@@ -71,8 +77,8 @@ def main(argv: list[str] | None = None) -> int:
     """Run the command and return its exit code."""
     args = parse_args(sys.argv[1:] if argv is None else argv)
     settings = get_settings()
-    configure_logging(settings.log_level, stream=sys.stderr)
-    configure_tracing("agents-ingest")
+    tracing.configure_tracing("agents-ingest")
+    tracing.configure_langfuse(settings)
     collection_id = args.collection_id or settings.rag_collection_id
     if collection_id is None:
         sys.stderr.write("Give --collection-id or set RAG_COLLECTION_ID.\n")
@@ -87,6 +93,8 @@ def main(argv: list[str] | None = None) -> int:
         logger.error("ingest_run_failed", error=str(exc))
         sys.stderr.write(f"{exc}\n")
         return 1
+    finally:
+        tracing.shutdown_langfuse()
     result = {"category": category, "outcomes": [o.model_dump(mode="json") for o in outcomes]}
     sys.stdout.write(json.dumps(result, indent=2, ensure_ascii=False) + "\n")
     return 0 if all(o.status in OK_STATUSES for o in outcomes) else 1

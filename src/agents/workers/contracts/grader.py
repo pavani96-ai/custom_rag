@@ -1,9 +1,11 @@
-"""Grader skills: grade passages (and ask Discovery for papers), rewrite, classify."""
+"""Grader skills: grade passages (and ask Discovery for papers), rewrite, classify, and the
+conversation memory calls (condense a follow-up, summarize older turns)."""
 
 from typing import Literal
 from uuid import UUID
 
 from agents.retrieval.models import Passage
+from agents.supervisor.state import Turn
 from agents.workers.contracts.base import Report, SkillSpec, Task
 
 
@@ -76,4 +78,45 @@ CLASSIFY = SkillSpec(
     "grader", "classify_question",
     "Say whether a question is a simple lookup or needs the research loop.",
     ClassifyTask, ClassifyReport,
+)
+
+
+class CondenseTask(Task):
+    """Rewrite a follow-up question so it stands on its own, given the conversation so far."""
+
+    question: str
+    summary: str = ""
+    turns: list[Turn] = []
+
+
+class CondenseReport(Report):
+    """The standalone question."""
+
+    question: str = ""
+
+
+class SummarizeTask(Task):
+    """Fold turns into a conversation's rolling summary."""
+
+    summary: str = ""
+    turns: list[Turn]
+
+
+class SummarizeReport(Report):
+    """The new summary."""
+
+    summary: str = ""
+
+
+CONDENSE = SkillSpec(
+    "grader", "condense_question",
+    "Rewrite a follow-up question as a standalone one, using the conversation's summary and "
+    "recent turns.",
+    CondenseTask, CondenseReport,
+)
+
+SUMMARIZE = SkillSpec(
+    "grader", "summarize_history",
+    "Fold older conversation turns into the rolling summary of the conversation.",
+    SummarizeTask, SummarizeReport,
 )

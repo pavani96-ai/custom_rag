@@ -26,7 +26,6 @@ from contextvars import ContextVar
 from decimal import Decimal
 from typing import Any
 
-import structlog
 from opentelemetry import context as otel_context
 from opentelemetry import trace
 from opentelemetry.sdk.resources import Resource
@@ -34,12 +33,13 @@ from opentelemetry.sdk.trace import ReadableSpan, Span, SpanProcessor, TracerPro
 from opentelemetry.trace import Tracer
 
 from app.config.settings import Settings
+from app.observability.logs import get_logger
 from app.observability.metrics import record_stage
 from app.schema.models import ExecutedQuery
 
 # OpenTelemetry tracer and stage spans.
 
-logger = structlog.get_logger(__name__)
+logger = get_logger(__name__)
 
 
 def configure_tracing(service_name: str) -> None:
@@ -100,6 +100,16 @@ LLM_METHODS = (
     "acomplete", "achat", "astream_complete", "astream_chat",
 )
 INSTRUMENTOR_SCOPE = "openinference"
+# The agents' tracers are named after their modules (`agents.supervisor.research`). Langfuse
+# exports only LLM-instrumentor spans by default, so these scopes are added.
+AGENT_SCOPE = "agents."
+OBSERVATION_TYPE = "langfuse.observation.type"
+# Observation type by span-name prefix: a worker run is an agent, a graph node a chain, and the
+# calls out to other services are tools.
+AGENT_SPAN_TYPES = {
+    "worker.": "agent", "node.": "chain", "question": "chain", "ingest": "chain",
+    "mesh.call.": "tool", "a2a.send.": "tool", "rag.": "tool", "arxiv.": "tool",
+}
 DEFAULT_STAGE = "other"
 PROMPT_TOKENS = "llm.token_count.prompt"
 OUTPUT_TOKENS = "llm.token_count.completion"
@@ -128,6 +138,35 @@ class StageNameProcessor(SpanProcessor):
         model_call = scope.startswith(INSTRUMENTOR_SCOPE) and method in LLM_METHODS
         if model_call and stage != DEFAULT_STAGE:
             span.update_name(stage)
+
+    def on_end(self, span: ReadableSpan) -> None:
+        """Nothing to do when a span ends."""
+
+
+def is_agent_span(span: ReadableSpan) -> bool:
+    """True for a span made by a tracer in the `agents` package."""
+    scope = span.instrumentation_scope.name if span.instrumentation_scope else ""
+    return scope.startswith(AGENT_SCOPE)
+
+
+def export_span(span: ReadableSpan) -> bool:
+    """Langfuse's default filter plus the agents' own spans."""
+    from langfuse import is_default_export_span
+
+    return is_agent_span(span) or is_default_export_span(span)
+
+
+class AgentObservationProcessor(SpanProcessor):
+    """Gives each agent span a Langfuse observation type from its name (see AGENT_SPAN_TYPES)."""
+
+    def on_start(self, span: Span, parent_context: otel_context.Context | None = None) -> None:
+        """Set the type of an agent span; spans with an unlisted name stay plain spans."""
+        if not is_agent_span(span):
+            return
+        for prefix, kind in AGENT_SPAN_TYPES.items():
+            if span.name.startswith(prefix):
+                span.set_attribute(OBSERVATION_TYPE, kind)
+                return
 
     def on_end(self, span: ReadableSpan) -> None:
         """Nothing to do when a span ends."""
@@ -179,11 +218,13 @@ def configure_langfuse(settings: Settings) -> bool:
 
     _add_processor(StageNameProcessor(current_stage))
     _add_processor(ThinkingTokenProcessor())
+    _add_processor(AgentObservationProcessor())
     _environment = settings.langfuse_environment
     _client = Langfuse(
         public_key=settings.langfuse_public_key,
         secret_key=settings.langfuse_secret_key.get_secret_value(),
         base_url=settings.langfuse_base_url, environment=settings.langfuse_environment,
+        should_export_span=export_span,
     )
     # Vectors are noise in a trace; chunk text would copy every indexed document to Langfuse.
     config = TraceConfig(hide_embedding_vectors=True, hide_embeddings_text=True)

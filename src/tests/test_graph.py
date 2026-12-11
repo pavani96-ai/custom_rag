@@ -78,13 +78,16 @@ class FakeClient:
 def test_unchanged_document_is_not_rebuilt(monkeypatch: pytest.MonkeyPatch) -> None:
     """A stored graph with the same identity returns early: no model call, no writes."""
     from app.rag.ingestion import graph_build as build
+    from app.rag.storage import graph_store
 
     chunks = [("c1", "a")]
     settings = Settings()
     identity = build.graph_identity(chunks, build.graph_model(settings), 10)
-    monkeypatch.setattr(build, "get_graph_store", lambda s: object())
-    monkeypatch.setattr(build, "stored_identity", lambda store, document_id: identity)
-    monkeypatch.setattr(build, "delete_document_graph", lambda *a: pytest.fail("graph was rebuilt"))
+    monkeypatch.setattr(graph_store, "get_graph_store", lambda s: object())
+    monkeypatch.setattr(graph_store, "stored_identity", lambda store, document_id: identity)
+    monkeypatch.setattr(
+        graph_store, "delete_document_graph", lambda *a: pytest.fail("graph was rebuilt")
+    )
     store = FakeChunkStore(existing=chunks)
     assert build.build_document_graph(store, settings, "d", "c") == "unchanged"  # type: ignore[arg-type]
 

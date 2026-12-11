@@ -5,8 +5,8 @@ from typing import Any
 
 import pytest
 
+from app.rag.orchestration.multistep_graph import StepResult
 from app.rag.services import multistep_pipeline
-from app.rag.services.multistep_pipeline import StepResult
 from app.schema.models import PlanStep, QueryPlan, StepInput
 
 pytestmark = pytest.mark.anyio

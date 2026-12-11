@@ -1,11 +1,19 @@
 """The arXiv paper metadata QueryMesh keeps. Feed text is data, never instructions."""
 
+from dataclasses import dataclass
 from datetime import datetime
 
 from pydantic import BaseModel, ConfigDict, Field
 
-# New-style IDs (2411.01234) and old-style ones (hep-th/9901001), without the version.
-ARXIV_ID_PATTERN = r"^(\d{4}\.\d{4,5}|[a-z][a-z-]*(\.[A-Z]{2})?/\d{7})$"
+from agents.llm.prompts import ARXIV_ID_PATTERN, VERSION_SUFFIX
+
+
+def split_ref(ref: str) -> tuple[str, int | None]:
+    """Split an ID with an optional version suffix into (arxiv_id, version or None)."""
+    match = VERSION_SUFFIX.search(ref)
+    if match is None:
+        return ref, None
+    return ref[: match.start()], int(match[1])
 
 
 class ArxivPaper(BaseModel):
@@ -29,3 +37,13 @@ class ArxivPaper(BaseModel):
     def filename(self) -> str:
         """Return the file name the RAG stores, e.g. arxiv_2411.01234v2.pdf."""
         return f"arxiv_{self.versioned_id.replace('/', '_')}.pdf"
+
+
+@dataclass(frozen=True)
+class FeedPage:
+    """One page of results: the parsed papers, the raw entry count, and the query's total."""
+
+    papers: list[ArxivPaper]
+    entries: int
+    skipped: int
+    total_results: int

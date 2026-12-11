@@ -14,40 +14,37 @@ from app.db.database import AsyncDb
 from app.db.jobs import RetryCandidate, find_retry_candidate
 from app.exception_handling.exceptions import OriginalNotStoredError
 from app.rag.providers.web_fetch import LinkError, fetch_link
+from app.rag.storage import document_storage
 from app.rag.storage.chunk_store import get_async_chunk_store
-from app.rag.storage.document_storage import (
-    ObjectStorage,
-    store_original,
-    validate_upload,
-)
 from app.schema.models import IngestItem, IngestOut, UploadResult
 from app.workers.ingest import QueueResult, queue_document, requeue_document
 
 
 async def process_upload(
-    storage: ObjectStorage, collection_id: UUID, upload: UploadFile, settings: Settings
+    storage: document_storage.ObjectStorage, collection_id: UUID, upload: UploadFile,
+    settings: Settings
 ) -> UploadResult:
     """Read one upload, reject it if invalid, otherwise store it."""
     filename = upload.filename or ""
     data = await upload.read(settings.max_upload_bytes + 1)
-    problem = validate_upload(filename, data, settings)
+    problem = document_storage.validate_upload(filename, data, settings)
     if problem:
         return UploadResult(filename=filename, status="failed", error=problem)
-    return await store_original(storage, collection_id, filename, data)
+    return await document_storage.store_original(storage, collection_id, filename, data)
 
 
 async def process_link(
-    storage: ObjectStorage, collection_id: UUID, link: str, settings: Settings
+    storage: document_storage.ObjectStorage, collection_id: UUID, link: str, settings: Settings
 ) -> UploadResult:
     """Download a web link, reject it if invalid, otherwise store it like an upload."""
     try:
         filename, data = await fetch_link(link, settings)
     except LinkError as error:
         return UploadResult(filename="link", status="failed", error=str(error))
-    problem = validate_upload(filename, data, settings)
+    problem = document_storage.validate_upload(filename, data, settings)
     if problem:
         return UploadResult(filename=filename, status="failed", error=problem)
-    return await store_original(storage, collection_id, filename, data)
+    return await document_storage.store_original(storage, collection_id, filename, data)
 
 
 def check_batch_size(files: list[UploadFile], settings: Settings) -> None:
@@ -67,7 +64,7 @@ def accepted_response(document_id: str, job_id: str, filename: str, status: str)
 
 
 async def queue_one(
-    db: AsyncDb, storage: ObjectStorage, collection_id: UUID, workspace_id: str,
+    db: AsyncDb, storage: document_storage.ObjectStorage, collection_id: UUID, workspace_id: str,
     item: IngestItem,
 ) -> IngestOut:
     """Queue indexing for one stored original and return its job IDs. 409 if not stored."""

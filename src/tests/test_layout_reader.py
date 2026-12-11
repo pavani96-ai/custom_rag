@@ -127,7 +127,7 @@ def test_no_blocks_means_no_chunks_so_a_scan_goes_to_document_ai(
 ) -> None:
     """A scan has no text layer: no chunks, one page, and indexing keeps it for OCR."""
     assert chunks_for([], monkeypatch) == (1, [])
-    monkeypatch.setattr(indexing, "build_layout_chunks", lambda *args: (1, []))
+    monkeypatch.setattr(ingest_pipeline, "build_layout_chunks", lambda *args: (1, []))
     assert indexing._parsed(b"%PDF-1", ".pdf", "doc-1", get_settings()) == (1, [], "layout")
 
 
@@ -141,7 +141,7 @@ def test_reader_choice_layout_plain_and_fallback(monkeypatch: pytest.MonkeyPatch
     def down(*args: Any) -> None:
         raise LayoutIngestorError("down")
 
-    monkeypatch.setattr(indexing, "build_layout_chunks", down)
+    monkeypatch.setattr(ingest_pipeline, "build_layout_chunks", down)
     monkeypatch.setattr(indexing, "_plain_chunks", lambda *args: (1, []))
     assert indexing._parsed(b"<p>x</p>", ".html", "doc-1", settings) == (1, [], "layout_fallback")
     assert not ingest_pipeline.uses_layout_reader(".md")

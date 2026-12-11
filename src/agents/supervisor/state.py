@@ -35,6 +35,15 @@ class CitedAnswer(BaseModel):
     pending_papers: list[str] = []
 
 
+class Turn(BaseModel):
+    """One finished question and its answer, kept word for word in a conversation's history."""
+
+    model_config = ConfigDict(frozen=True)
+
+    question: str  # user text: never logged
+    answer: str  # model text, cut at AGENT_HISTORY_ANSWER_CHARS: never logged
+
+
 Decision = Literal["enough", "rewrite"]
 Route = Literal["lookup", "research"]
 
@@ -42,7 +51,7 @@ Route = Literal["lookup", "research"]
 class MeshState(TypedDict):
     """State of one question as it moves through the graph."""
 
-    question: str  # user text: never logged
+    question: str  # user text, never logged; the standalone form once history has rewritten it
     collection_id: UUID
     trace_id: str  # also sent to the RAG as X-Request-ID
     passages: NotRequired[list[Passage]]  # every passage retrieved so far, without repeats
@@ -62,3 +71,8 @@ class MeshState(TypedDict):
     # is done).
     discoveries: NotRequired[int]
     pending_papers: NotRequired[list[str]]
+    # Conversation memory (2026-12-11). The thread is the conversation, so these three outlive
+    # one question (every other field above is reset when a question starts).
+    asked: NotRequired[str]  # the question as the user typed it (user text: never logged)
+    history: NotRequired[list[Turn]]  # the last AGENT_HISTORY_TURNS turns, word for word
+    summary: NotRequired[str]  # rolling summary of the older turns (model text: never logged)

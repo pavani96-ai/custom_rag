@@ -31,3 +31,24 @@ WRITE = SkillSpec(
     "Write an answer that cites only the given passages by number; reject a bad citation.",
     WriteTask, WriteReport,
 )
+
+
+class CheckTask(Task):
+    """Check an answer's citations against the passages it was written from."""
+
+    answer: CitedAnswer
+    passages: list[Passage]
+
+
+class CheckReport(Report):
+    """valid is true when every marker has a citation naming one of the given passages."""
+
+    valid: bool = False
+    problems: list[str] = []
+
+
+CHECK_CITATIONS = SkillSpec(
+    "synthesizer", "check_citations",
+    "Check that every [n] in an answer has a citation that names one of the given passages.",
+    CheckTask, CheckReport,
+)

@@ -15,7 +15,7 @@ from app.api import routes as retrieval
 from app.api.main import app
 from app.config.settings import get_settings
 from app.rag.services import hybrid_pipeline
-from app.schema.models import CitedPassage, Passage
+from app.schema.models import CitedPassage, Passage, SearchIn
 
 pytestmark = pytest.mark.anyio
 
@@ -79,7 +79,7 @@ async def test_search_returns_ranked_passages(monkeypatch) -> None:
     settings = get_settings().model_copy(update={"retrieval_graph_weight": 0.0})
 
     response = await retrieval.search_collection(
-        UUID(collection_id), retrieval.SearchIn(query=" A question? ", top_k=3), Mock(), embedder,
+        UUID(collection_id), SearchIn(query=" A question? ", top_k=3), Mock(), embedder,
         settings,
     )
 
@@ -100,7 +100,7 @@ async def test_empty_collection_skips_embedding(monkeypatch) -> None:
     embedder = Mock()
     patch_routes(monkeypatch, "ready_document_ids", aresult(lambda conn, cid: []))
     response = await retrieval.search_collection(
-        uuid4(), retrieval.SearchIn(query="question"), Mock(), embedder, get_settings()
+        uuid4(), SearchIn(query="question"), Mock(), embedder, get_settings()
     )
     assert response == []
     embedder.aembed.assert_not_called()
@@ -139,7 +139,7 @@ async def test_search_reranks_forty_candidates_to_top_k(monkeypatch: pytest.Monk
     patch_routes(monkeypatch, "search_passages", fake_search)
     patch_routes(monkeypatch, "rerank_sources", reversing_rerank)
     result = await hybrid_pipeline.search_reranked(
-        Mock(), uuid4(), retrieval.SearchIn(query="question", top_k=3), Mock(), get_settings()
+        Mock(), uuid4(), SearchIn(query="question", top_k=3), Mock(), get_settings()
     )
     assert fetched == [40]
     assert reranked == [3]

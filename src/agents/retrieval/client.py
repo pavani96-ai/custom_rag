@@ -13,47 +13,29 @@ from typing import Any
 from uuid import UUID
 
 import httpx
-import structlog
 from opentelemetry import propagate, trace
 from pydantic import TypeAdapter, ValidationError
 
+from agents.exceptions import RagError
 from agents.middleware.retry import RetryPolicy, Sleep, send_with_retries
+from agents.retrieval import models
 from agents.retrieval.auth import TokenProvider
-from agents.retrieval.models import (
-    Answer,
-    AskRequest,
-    DocumentOut,
-    IngestItem,
-    IngestOut,
-    IngestRequest,
-    JobOut,
-    Passage,
-    SearchRequest,
-    UploadResult,
-)
+from app.observability.logs import get_logger
+from app.observability.metrics import record_agent_http
 
 # httpx multipart files: (form field, (filename, bytes, content type)).
 UploadFiles = list[tuple[str, tuple[str, bytes, str]]]
 
-logger = structlog.get_logger(__name__)
+logger = get_logger(__name__)
 tracer = trace.get_tracer(__name__)
 
-PASSAGES = TypeAdapter(list[Passage])
-DOCUMENTS = TypeAdapter(list[DocumentOut])
-ANSWER = TypeAdapter(Answer)
-UPLOADS = TypeAdapter(list[UploadResult])
-INGESTED = TypeAdapter(list[IngestOut])
-INGEST_ONE = TypeAdapter(IngestOut)
-JOB = TypeAdapter(JobOut)
-
-
-class RagError(Exception):
-    """The RAG refused a request or could not be reached. The message is safe to show."""
-
-    def __init__(self, message: str, status_code: int | None = None) -> None:
-        """Keep the message and the HTTP status, when there was a response."""
-        super().__init__(message)
-        self.status_code = status_code
+PASSAGES = TypeAdapter(list[models.Passage])
+DOCUMENTS = TypeAdapter(list[models.DocumentOut])
+ANSWER = TypeAdapter(models.Answer)
+UPLOADS = TypeAdapter(list[models.UploadResult])
+INGESTED = TypeAdapter(list[models.IngestOut])
+INGEST_ONE = TypeAdapter(models.IngestOut)
+JOB = TypeAdapter(models.JobOut)
 
 
 class RagClient:
@@ -71,21 +53,23 @@ class RagClient:
 
     async def search(
         self, collection_id: UUID, query: str, top_k: int, request_id: str
-    ) -> list[Passage]:
+    ) -> list[models.Passage]:
         """Return reranked passages for the query (read-only, so timeouts are retried)."""
-        body = SearchRequest(query=query, top_k=top_k).model_dump()
+        body = models.SearchRequest(query=query, top_k=top_k).model_dump()
         path = f"/collections/{collection_id}/search"
         data = await self._call("search", "POST", path, request_id, idempotent=True, json=body)
         return _validate(PASSAGES, data, "search")
 
-    async def ask(self, collection_id: UUID, question: str, request_id: str) -> Answer:
+    async def ask(self, collection_id: UUID, question: str, request_id: str) -> models.Answer:
         """Return the RAG's routed, cited answer. A timeout is not retried: the RAG may answer."""
-        body = AskRequest(query=question).model_dump()
+        body = models.AskRequest(query=question).model_dump()
         path = f"/collections/{collection_id}/ask"
         data = await self._call("ask", "POST", path, request_id, idempotent=False, json=body)
         return _validate(ANSWER, data, "ask")
 
-    async def list_documents(self, collection_id: UUID, request_id: str) -> list[DocumentOut]:
+    async def list_documents(
+        self, collection_id: UUID, request_id: str
+    ) -> list[models.DocumentOut]:
         """Return the collection's documents with their indexing status."""
         path = f"/collections/{collection_id}/documents"
         data = await self._call("documents", "GET", path, request_id, idempotent=True)
@@ -105,25 +89,27 @@ class RagClient:
 
     async def ingest(
         self, collection_id: UUID, upload_id: str, filename: str, request_id: str
-    ) -> IngestOut:
+    ) -> models.IngestOut:
         """Queue indexing of a stored upload and return the document and job IDs.
 
         The RAG answers a repeat of the same bytes with "duplicate" and the existing IDs,
         so a retried ingest queues nothing twice.
         """
-        item = IngestItem(upload_id=upload_id, filename=filename)
-        body = IngestRequest(documents=[item]).model_dump()
+        item = models.IngestItem(upload_id=upload_id, filename=filename)
+        body = models.IngestRequest(documents=[item]).model_dump()
         path = f"/collections/{collection_id}/documents/ingest"
         data = await self._call("ingest", "POST", path, request_id, idempotent=True, json=body)
         return _single(_validate(INGESTED, data, "ingest"), "ingest")
 
-    async def get_job(self, collection_id: UUID, job_id: UUID, request_id: str) -> JobOut:
+    async def get_job(self, collection_id: UUID, job_id: UUID, request_id: str) -> models.JobOut:
         """Return the progress of one ingest job."""
         path = f"/collections/{collection_id}/jobs/{job_id}"
         data = await self._call("job", "GET", path, request_id, idempotent=True)
         return _validate(JOB, data, "job")
 
-    async def reingest(self, collection_id: UUID, document_id: UUID, request_id: str) -> IngestOut:
+    async def reingest(
+        self, collection_id: UUID, document_id: UUID, request_id: str
+    ) -> models.IngestOut:
         """Index a stored document again from its original, with the RAG's current models.
 
         Not retried on timeout: a second request for a running document gets 409.
@@ -145,11 +131,16 @@ class RagClient:
         with tracer.start_as_current_span(f"rag.{operation}") as span:
             span.set_attribute("rag.operation", operation)
             span.set_attribute("rag.request_id", request_id)
-            response = await self._send_with_retries(
-                operation, method, path, request_id, idempotent, json, files
-            )
+            try:
+                response = await self._send_with_retries(
+                    operation, method, path, request_id, idempotent, json, files
+                )
+            except RagError:
+                record_agent_http("rag", operation, None, (time.perf_counter() - started) * 1000)
+                raise
             span.set_attribute("http.response.status_code", response.status_code)
         duration_ms = round((time.perf_counter() - started) * 1000, 1)
+        record_agent_http("rag", operation, response.status_code, duration_ms)
         logger.info(
             "rag_call", operation=operation, status=response.status_code, duration_ms=duration_ms
         )
@@ -203,7 +194,7 @@ def _validate[T](adapter: TypeAdapter[T], data: object, operation: str) -> T:
         raise RagError(f"RAG {operation} returned an unexpected response shape") from exc
 
 
-def _stored_upload_id(results: list[UploadResult]) -> str:
+def _stored_upload_id(results: list[models.UploadResult]) -> str:
     """Return the upload ID of the one stored file, or raise RagError with the RAG's reason."""
     result = _single(results, "upload")
     if result.status != "stored" or not result.upload_id:

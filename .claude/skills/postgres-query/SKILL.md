@@ -1,6 +1,7 @@
 ---
 name: postgres-query
 description: Use when writing SQL for the research assistant (papers registry, agent memory, migrations, reads and writes from agents), or when code builds a query string from input. Triggers on SELECT, INSERT, migration, or psycopg.
+disable-model-invocation: true
 ---
 
 # Postgres query

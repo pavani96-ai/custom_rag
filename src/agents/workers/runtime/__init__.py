@@ -1,6 +1,7 @@
 """What every worker transport shares: running a skill, and turning its failures into data."""
 
-from agents.workers.runtime.errors import WORKER_FAILED, WorkerError, failure_of, raise_failure
+from agents.exceptions import WorkerError
+from agents.workers.runtime.errors import WORKER_FAILED, failure_of, raise_failure
 from agents.workers.runtime.execution import (
     BoundSkill,
     Caller,

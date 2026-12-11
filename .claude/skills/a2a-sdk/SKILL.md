@@ -1,6 +1,7 @@
 ---
 name: a2a-sdk
 description: Use for any code that imports a2a (QueryMesh workers in src/agents/workers/) - an A2A agent card, an AgentExecutor, a peer call from one worker to another, trace and budget propagation, or a test of a delegation. Applies the pinned SDK version and what was checked against it.
+disable-model-invocation: true
 ---
 
 # A2A in this repo
