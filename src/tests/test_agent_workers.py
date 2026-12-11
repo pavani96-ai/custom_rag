@@ -76,7 +76,7 @@ async def worker_services(
         "grader": GraderWorker(grader, settings, peers).skills(),
         "synthesizer": SynthesizerWorker(writer, settings).skills(),
         "discovery": DiscoveryWorker(discovery, grader, settings, peers).skills(),
-        "ingestion": IngestionWorker(discovery, settings).skills(),
+        "ingestion": IngestionWorker(discovery, settings, peers).skills(),
     }
     async with AsyncExitStack() as stack:
         for name in WORKER_NAMES:

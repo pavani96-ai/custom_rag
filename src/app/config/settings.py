@@ -123,6 +123,12 @@ class Settings(BaseSettings):
     # An empty processor ID turns it off.
     document_ai_location: str = Field("us", validation_alias="DOCUMENT_AI_LOCATION")
     document_ai_processor_id: str = Field("", validation_alias="DOCUMENT_AI_PROCESSOR_ID")
+    # A PDF whose share of pages with no readable text is above this is refused as scanned
+    # (owner, 2026-12-11: scanned pages are not supported yet, and a mixed PDF must not be indexed
+    # from its text pages alone). Blank or figure-only pages stay under it.
+    scanned_pages_max_share: float = Field(
+        0.2, ge=0, le=1, validation_alias="SCANNED_PAGES_MAX_SHARE"
+    )
 
     # ---------------------------------------------------------------------------------------
     # Upload rules: size limit and the comma-separated file extensions accepted for indexing

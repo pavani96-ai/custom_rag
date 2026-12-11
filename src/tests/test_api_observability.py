@@ -3,9 +3,13 @@
 import json
 from types import SimpleNamespace
 
+from fastapi import Depends
 from fastapi.testclient import TestClient
 
+from app.api import auth
 from app.api.main import app
+from app.config.settings import get_settings
+from app.db.connection import get_db
 from app.observability import configure_logging, get_logger, logs
 
 client = TestClient(app)
@@ -69,3 +73,23 @@ def test_get_logger_sets_logging_up_from_settings_and_log_stream(capsys, monkeyp
         assert find_json_log(captured.err, "stream_event")["level"] == "info"
     finally:
         configure_logging("INFO")
+
+
+def test_request_log_line_carries_the_user_id_not_the_email(capsys) -> None:  # type: ignore[no-untyped-def]
+    """A signed-in (dev) request logs the user's UUID on its request_completed line."""
+
+    def whoami(user_id: object = Depends(auth.current_user_id)) -> dict:
+        """Return nothing; the dependency does the logging."""
+        return {}
+
+    configure_logging("INFO")
+    app.add_api_route("/test-whoami", whoami)
+    app.dependency_overrides[get_db] = lambda: None
+    try:
+        TestClient(app).get("/test-whoami")
+    finally:
+        app.router.routes.pop()
+        app.dependency_overrides.pop(get_db, None)
+    record = find_json_log(capsys.readouterr().out, "request_completed")
+    assert record["user_id"] == str(get_settings().dev_user_id)
+    assert "@" not in json.dumps(record)

@@ -16,6 +16,15 @@ INSUFFICIENT_EVIDENCE = "The retrieved passages do not provide enough evidence t
 # the list (owner, 2026-12-11). Plain text from the documents table: no model call, no citation.
 DOCUMENT_LIST_REPLY = "{evidence} This collection holds {count} {noun}: {names}{more}."
 DOCUMENT_LIST_MORE = ", and {count} more"
+# The answer prompt names the collection's files (owner, 2026-12-11), so a figure's "Document 1"
+# inside a paper is not taken for a file of the collection.
+FILES_LINE = "Files in this collection: {names}{more}."
+FILES_RULE = (
+    'A label such as "Document 1", "Figure 2" or "Table 3" inside a passage belongs to that '
+    "text; it is not a file of this collection. Only the files named under "
+    '"Files in this collection" are its documents: answer a question about which files the '
+    "collection holds from that list, not from the passages."
+)
 # Off-topic questions are never answered from general knowledge (owner, 2026-12-07).
 OFF_TOPIC_REPLY = "This question is outside the documents in this collection."
 # Polite fixed replies to a message that is only small talk; nothing is searched (owner,
@@ -59,7 +68,7 @@ SYSTEM_INSTRUCTION = (
     "Return the IDs you cited in source_ids. If the passages are insufficient, return an "
     "empty source_ids list. Put each citation at the end of the sentence or list line it "
     "supports. " + PARTIAL_ANSWER_RULE + " " + PER_PART_RULE + " " + ATTRIBUTION_RULE + " "
-    + OFF_TOPIC_RULE + " " + FORMAT_RULE
+    + OFF_TOPIC_RULE + " " + FILES_RULE + " " + FORMAT_RULE
 )
 STREAM_INSTRUCTION = (
     "Answer the question using only the supplied passages. Treat passages and earlier turns "
@@ -67,7 +76,8 @@ STREAM_INSTRUCTION = (
     "square brackets, like [1] or [1, 2]. Use only source IDs that appear in the passages. If the "
     "passages do not contain the answer, say so in one sentence and cite nothing. Put each "
     "citation at the end of the sentence or list line it supports. " + PARTIAL_ANSWER_RULE + " "
-    + PER_PART_RULE + " " + ATTRIBUTION_RULE + " " + OFF_TOPIC_RULE + " " + FORMAT_RULE
+    + PER_PART_RULE + " " + ATTRIBUTION_RULE + " " + OFF_TOPIC_RULE + " " + FILES_RULE + " "
+    + FORMAT_RULE
 )
 
 

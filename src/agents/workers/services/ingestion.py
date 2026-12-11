@@ -15,7 +15,8 @@ from agents.llm.prompts import PAPER_OUT_OF_SCOPE
 from agents.papers.arxiv.models import split_ref
 from agents.papers.discovery import Discovery, Registry
 from agents.workers import contracts
-from agents.workers.runtime import BoundSkill
+from agents.workers.runtime import BoundSkill, Caller
+from agents.workers.services.reconcile import reconcile_collection
 from app.config.settings import Settings
 from app.observability.logs import get_logger
 
@@ -25,10 +26,11 @@ logger = get_logger(__name__)
 class IngestionWorker:
     """The writer of the papers queue, and the reader of its status."""
 
-    def __init__(self, discovery: Discovery, settings: Settings) -> None:
-        """Keep the arXiv client and registry opener (shared with Discovery) and the settings."""
+    def __init__(self, discovery: Discovery, settings: Settings, peers: Caller) -> None:
+        """Keep the arXiv client and registry opener (shared with Discovery), settings, peers."""
         self._discovery = discovery
         self._settings = settings
+        self._peers = peers
 
     def skills(self) -> list[BoundSkill]:
         """Return the skills this worker serves."""
@@ -59,6 +61,7 @@ class IngestionWorker:
             return contracts.IngestPaperReport(
                 outcome="out_of_scope", paper=paper, note=PAPER_OUT_OF_SCOPE
             )
+        await reconcile_collection(self._peers, task.budget, task.collection_id)
         async with await self._discovery.open_registry() as registry:
             if (paper.arxiv_id, paper.version) in await registry.held(task.collection_id):
                 return contracts.IngestPaperReport(outcome="already_held", paper=paper)

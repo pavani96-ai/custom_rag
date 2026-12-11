@@ -53,7 +53,7 @@ def build_local_mesh(
     mesh.register(SynthesizerWorker(models.writer, settings).skills())
     if discovery is not None:
         mesh.register(DiscoveryWorker(discovery, models.grader, settings, mesh).skills())
-        mesh.register(IngestionWorker(discovery, settings).skills())
+        mesh.register(IngestionWorker(discovery, settings, mesh).skills())
     return mesh
 
 
@@ -88,5 +88,8 @@ def build_worker(name: str, settings: Settings) -> tuple[list[BoundSkill], list[
         return worker.skills(), [discovery.aclose]
     if name == INGESTION:
         discovery = open_discovery(settings)
-        return IngestionWorker(discovery, settings).skills(), [discovery.aclose]
+        return (
+            IngestionWorker(discovery, settings, A2aPeers(settings)).skills(),
+            [discovery.aclose],
+        )
     raise ValueError(f"Unknown worker {name!r}.")

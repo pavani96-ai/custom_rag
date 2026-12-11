@@ -20,6 +20,7 @@ def test_migrations_are_ordered_and_named() -> None:
         "0017_agents_papers_per_collection.sql", "0018_collection_research.sql",
         "0019_agents_papers_deleted.sql",
         "0020_research_backfill.sql",
+        "0021_agents_papers_follow_collection.sql",
     ]
 
 

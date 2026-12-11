@@ -10,7 +10,7 @@ collections both return 404, so the API does not reveal which collection IDs exi
 
 from uuid import UUID
 
-from fastapi import Depends, Header, HTTPException
+from fastapi import Depends, Header, HTTPException, Request
 
 from app.api.google_identity import verify_google_token
 from app.config.settings import Settings, get_settings
@@ -18,6 +18,7 @@ from app.db.collections import collection_membership, workspace_role
 from app.db.connection import get_db
 from app.db.database import AsyncDb
 from app.db.users import upsert_user
+from app.observability import bind_log_context
 from app.rag.prompts.patterns import BEARER_PREFIX, WRITE_ROLES
 
 
@@ -30,17 +31,28 @@ def bearer_token(authorization: str | None) -> str | None:
 
 
 async def current_user_id(
-    authorization: str | None = Header(default=None), settings: Settings = Depends(get_settings),
-    db: AsyncDb = Depends(get_db),
+    request: Request, authorization: str | None = Header(default=None),
+    settings: Settings = Depends(get_settings), db: AsyncDb = Depends(get_db),
 ) -> UUID:
-    """Return the signed-in user's ID from a verified Google token, or the dev user locally."""
+    """Return the signed-in user's ID from a verified Google token, or the dev user locally.
+
+    The ID (never the email or name) is bound to the request's log lines and kept on
+    request.state for the request-completed line.
+    """
     token = bearer_token(authorization)
     if token is None:
         if settings.allow_dev_user and not settings.is_cloud:
-            return settings.dev_user_id
+            return _logged(request, settings.dev_user_id)
         raise HTTPException(status_code=401, detail="Sign in to continue.")
     claims = await verify_google_token(token, settings)
-    return await upsert_user(db, claims["email"], claims["name"])
+    return _logged(request, await upsert_user(db, claims["email"], claims["name"]))
+
+
+def _logged(request: Request, user_id: UUID) -> UUID:
+    """Bind the user ID to the log context and the request, then return it."""
+    bind_log_context(user_id=str(user_id))
+    request.state.user_id = str(user_id)
+    return user_id
 
 
 async def authorize_collection(

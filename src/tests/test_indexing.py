@@ -241,3 +241,35 @@ def test_write_chunks_embeds_in_batches_and_writes_rows(monkeypatch: pytest.Monk
     assert first["metadata"]["collection_id"] == "col-1"
     assert first["metadata"]["source_document_id"] == "doc-1"
     assert first["metadata"]["document_title"] == "A Title"
+
+
+def _paged_chunks(pages_with_text: list[int]) -> list:
+    """One chunk on each of the given pages."""
+    return [indexing.ingest_pipeline.Chunk(f"c{n}", n, f"text {n}") for n in pages_with_text]
+
+
+def test_a_pdf_with_scanned_pages_is_refused(
+    tmp_path: Path, recorded: dict[str, list], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Half the pages have no text: the document fails with the scanned message, nothing written."""
+    chunks = _paged_chunks([1, 2, 3, 4, 5])
+    read = (10, chunks, "layout")
+    monkeypatch.setattr(indexing, "_readable_chunks", lambda data, job, settings: read)
+    storage, embedder, store = LocalStorage(tmp_path), FakeEmbedder(), FakeChunkStore()
+    storage.save("collections/col-1/originals/abc.pdf", text_pdf())
+    assert run(storage, embedder, store) == 0
+    assert recorded["failure"] == [("doc-1", indexing.SCANNED_MESSAGE.format(empty=5, pages=10))]
+    assert embedder.batches == [] and store.written == []
+
+
+def test_a_pdf_with_one_blank_page_is_still_indexed(
+    tmp_path: Path, recorded: dict[str, list], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One empty page of ten is under the share limit, so the text pages are indexed."""
+    chunks = _paged_chunks([1, 2, 3, 4, 5, 6, 7, 8, 9])
+    read = (10, chunks, "layout")
+    monkeypatch.setattr(indexing, "_readable_chunks", lambda data, job, settings: read)
+    storage, embedder, store = LocalStorage(tmp_path), FakeEmbedder(), FakeChunkStore()
+    storage.save("collections/col-1/originals/abc.pdf", text_pdf())
+    assert run(storage, embedder, store) == 9
+    assert recorded["failure"] == [] and recorded["success"] == [10]

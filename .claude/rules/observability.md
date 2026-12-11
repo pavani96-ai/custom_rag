@@ -5,5 +5,6 @@
 - New agent nodes, tool calls, and Celery tasks get an OpenTelemetry span; time pipeline stages with `record_stage`.
 - Every model call runs inside `llm_stage(...)` so it logs `llm_usage` (stage, tokens, cost); per-request totals come from those events (`observability/metrics.py`).
 - Cached responses are marked on the span (for example `cache.hit=true`). Cache hits still get traced.
+- API request log lines carry `user_id` (the opaque UUID, never the email or name; owner, 2026-12-11).
 - Never log secrets or full auth headers. Logs carry IDs, counts, durations, statuses, and error types, never prompts, user text, or passages. Langfuse tracing is the one exception: it is opt-in and carries raw text (owner's decision, see CHANGELOG.md).
 - Services expose `/health`. A new service adds a readiness check when it has dependencies to wait for.

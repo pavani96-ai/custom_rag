@@ -29,7 +29,7 @@ from app.rag.providers.embedder import Embedder
 from app.rag.providers.llm import GENERATION_ERRORS, ajson_chat, build_llm, make_messages
 from app.rag.providers.reranker import VERTEX_RANK_PROVIDER
 from app.rag.retrieval import retrieval
-from app.rag.routing.catalog import no_evidence_text
+from app.rag.routing.catalog import files_line, no_evidence_text
 from app.rag.storage.chunk_store import get_async_chunk_store
 from app.schema import models
 from app.utils.chat_stream import stream_answer, strip_citation_markers
@@ -174,7 +174,10 @@ async def generate_answer(
 ) -> models.GeneratedAnswer:
     """Ask Gemini for a structured, cited answer. 502 when the reply does not parse."""
     preferences = await collection_prompt_settings(db, collection_id)
-    response = await _call_structured_llm(settings, preferences, question, sources)
+    instruction = await answer_instruction(
+        db, collection_id, settings, prompts.SYSTEM_INSTRUCTION, preferences
+    )
+    response = await _call_structured_llm(settings, instruction, question, sources)
     try:
         return models.GeneratedAnswer.model_validate_json(response.message.content or "")
     except ValidationError:
@@ -187,16 +190,13 @@ def _answer_llm(settings: Settings) -> LLM:
 
 
 async def _call_structured_llm(
-    settings: Settings, preferences: dict, question: str, sources: list[models.CitedPassage],
+    settings: Settings, instruction: str, question: str, sources: list[models.CitedPassage],
 ) -> ChatResponse:
     """Send the question and passages to Gemini with a JSON response schema."""
     try:
         with llm_stage("answer"):
             response = await _answer_llm(settings).achat(
-                make_messages(
-                    prompts.with_style(prompts.SYSTEM_INSTRUCTION, preferences),
-                    _question_payload(question, sources),
-                ),
+                make_messages(instruction, _question_payload(question, sources)),
                 generation_config={
                     "response_mime_type": "application/json",
                     "response_schema": models.GeneratedAnswer,
@@ -328,6 +328,15 @@ async def answer_documents(
     if answer.answer == prompts.INSUFFICIENT_EVIDENCE:
         answer.answer = await no_evidence_reply(db, collection_id, settings)
     return answer
+
+
+async def answer_instruction(
+    db: AsyncDb, collection_id: UUID, settings: Settings, base: str, preferences: dict
+) -> str:
+    """Return the answer instruction: the style, then the collection's file names."""
+    documents = await ready_documents(db, collection_id)
+    line = files_line(documents, settings.no_evidence_documents)
+    return prompts.with_style(base, preferences) + (f"\n\n{line}" if line else "")
 
 
 async def no_evidence_reply(db: AsyncDb, collection_id: UUID, settings: Settings) -> str:

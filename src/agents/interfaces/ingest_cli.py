@@ -60,6 +60,8 @@ async def run(
             request_id = current_trace_id() or uuid4().hex
             listed = await arxiv.recent_papers(category, since, limit)
             async with await PaperRegistry.connect(settings) as registry:
+                documents = await rag.list_documents(collection_id, request_id)
+                await registry.reconcile(collection_id, [d.document_id for d in documents])
                 papers = not_ingested(listed, await registry.held(collection_id))
                 logger.info("ingest_run_listed", listed=len(listed), new=len(papers))
                 outcomes = await ingest_papers(

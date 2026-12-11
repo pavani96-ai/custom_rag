@@ -132,7 +132,7 @@ async def find_papers(
     mesh, discovery = LocalMesh(), Discovery(arxiv, open_in(registry))
     llm = ScriptedLlm(ArxivQuery(query=keywords))
     mesh.register(DiscoveryWorker(discovery, llm, settings, mesh).skills())
-    mesh.register(IngestionWorker(discovery, settings).skills())
+    mesh.register(IngestionWorker(discovery, settings, mesh).skills())
     mesh.register(listing(document_ids or []))
     task = FindTask(
         budget=BUDGET, collection_id=COLLECTION, question="What is CRAG?", missing="CRAG"

@@ -96,6 +96,11 @@ def start_log_context(**fields: Any) -> None:
     structlog.contextvars.bind_contextvars(**fields)
 
 
+def bind_log_context(**fields: Any) -> None:
+    """Add fields to the current log context without dropping the ones already bound."""
+    structlog.contextvars.bind_contextvars(**fields)
+
+
 def log_context_value(name: str) -> str:
     """Return one field of the current log context as text, or '' when it is not set."""
     value = structlog.contextvars.get_contextvars().get(name)

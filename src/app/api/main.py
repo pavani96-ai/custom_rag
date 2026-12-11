@@ -104,6 +104,7 @@ def _finish_request(request: Request, status_code: int, started: float) -> None:
     logger.info(
         "request_completed", method=request.method, path=request.url.path,
         status_code=status_code, duration_ms=duration_ms,
+        user_id=getattr(request.state, "user_id", None),
     )
     metrics.record_request(request.method, route_template(request), status_code, duration_ms)
 

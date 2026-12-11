@@ -1,5 +1,6 @@
 """Tests for collection and workspace authorization. Database access is replaced by fakes."""
 
+from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
@@ -57,7 +58,7 @@ async def test_no_token_in_cloud_is_401() -> None:
     """Cloud mode never falls back to the dev user."""
     settings = Settings(app_mode="cloud", allow_dev_user=True)
     with pytest.raises(HTTPException) as caught:
-        await auth.current_user_id(None, settings, None)  # type: ignore[arg-type]
+        await auth.current_user_id(Mock(), None, settings, None)  # type: ignore[arg-type]
     assert caught.value.status_code == 401
 
 
@@ -70,7 +71,7 @@ async def test_valid_token_maps_to_user(monkeypatch) -> None:  # type: ignore[no
     )
     monkeypatch.setattr(auth, "upsert_user", aresult(lambda conn, email, name: user))
     settings = Settings(app_mode="cloud", google_oauth_client_id="client")
-    assert await auth.current_user_id("Bearer abc", settings, None) == user  # type: ignore[arg-type]
+    assert await auth.current_user_id(Mock(), "Bearer abc", settings, None) == user  # type: ignore[arg-type]
 
 
 async def test_invalid_token_is_401(monkeypatch) -> None:  # type: ignore[no-untyped-def]

@@ -68,6 +68,9 @@ def _run_steps(
             record_ingest_path("no_text")
             _record_no_text(db, job, pages)
             return 0
+        if reader != "ocr" and _is_scanned(job.storage_key, pages, chunks, settings):
+            _record_scanned(db, job, pages, chunks)
+            return 0
         title = _title(db, job, chunks, data, settings)
         _replace_chunks(embedder, store, chunks, job, settings, title)
     except Exception:
@@ -131,6 +134,34 @@ NO_TEXT_MESSAGE = (
     "No text could be read from this file. Handwritten or image-only pages need OCR "
     "that is not set up yet."
 )
+SCANNED_MESSAGE = (
+    "This file has scanned pages ({empty} of {pages} have no readable text). Scanned documents "
+    "are not supported yet; upload a version with selectable text."
+)
+
+
+def _empty_pages(pages: int, chunks: list[ingest_pipeline.Chunk]) -> int:
+    """Return how many of the document's pages have no chunk, so no readable text."""
+    return max(0, pages - len({chunk.page for chunk in chunks}))
+
+
+def _is_scanned(
+    storage_key: str, pages: int, chunks: list[ingest_pipeline.Chunk], settings: Settings
+) -> bool:
+    """Return True when a PDF read by a text reader has too many pages with no text."""
+    if _suffix(storage_key) != ".pdf" or pages < 1:
+        return False
+    return _empty_pages(pages, chunks) / pages > settings.scanned_pages_max_share
+
+
+def _record_scanned(
+    db: Db, job: IndexJob, pages: int, chunks: list[ingest_pipeline.Chunk]
+) -> None:
+    """Mark a PDF with scanned pages failed, so no answer covers only part of it."""
+    empty = _empty_pages(pages, chunks)
+    logger.warning("index_scanned", job_id=job.job_id, document_id=job.document_id, pages=pages)
+    message = SCANNED_MESSAGE.format(empty=empty, pages=pages)
+    record_failure(db, job.job_id, job.document_id, message)
 
 
 def _record_no_text(db: Db, job: IndexJob, pages: int) -> None:

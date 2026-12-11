@@ -63,6 +63,8 @@ class FakeRag:
         self.paths.append(request.url.path)
         if request.url.path.endswith("/uploads"):
             body = [{"filename": "x.pdf", "status": "stored", "upload_id": UPLOAD_ID}]
+        elif request.url.path.endswith("/documents"):
+            body = []
         elif request.url.path.endswith("/documents/ingest"):
             body = [{
                 "document_id": DOCUMENT, "job_id": JOB, "filename": "x.pdf",
@@ -278,6 +280,7 @@ async def test_the_ingest_command_skips_known_papers_and_records_the_rest(
     )
     assert [o.arxiv_id for o in outcomes] == ["2411.00002"]
     assert registry.recorded == outcomes
+    assert registry.reconciled == [[]]
 
 
 async def test_the_ingest_command_ingests_what_arxiv_lists(

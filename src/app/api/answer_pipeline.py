@@ -303,9 +303,9 @@ async def chat_events(
         empty_reply = await hybrid_pipeline.no_evidence_reply(db, collection_id, settings)
     return turn_events(
         llm=_answer_llm(settings) if sources else None,
-        instruction=prompts.with_style(
-            prompts.STREAM_INSTRUCTION,
-            await conversations.collection_prompt_settings(db, collection_id)
+        instruction=await hybrid_pipeline.answer_instruction(
+            db, collection_id, settings, prompts.STREAM_INSTRUCTION,
+            await conversations.collection_prompt_settings(db, collection_id),
         ),
         settings=settings, conversation_id=turn.conversation_id, question=body.query,
         contents=chat_stream.build_contents(

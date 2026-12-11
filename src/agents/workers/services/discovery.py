@@ -9,7 +9,7 @@ prompt, so a hostile abstract cannot steer the loop.
 
 from opentelemetry import trace
 
-from agents.exceptions import ArxivError, RagError, WorkerError
+from agents.exceptions import ArxivError
 from agents.llm.client import AgentLlm
 from agents.llm.grading import write_arxiv_query
 from agents.llm.prompts import CATEGORY_OUT_OF_SCOPE, PAPER_LABEL
@@ -18,6 +18,7 @@ from agents.papers.discovery import Discovery
 from agents.papers.registry import not_ingested
 from agents.workers import contracts
 from agents.workers.runtime import BoundSkill, Caller
+from agents.workers.services.reconcile import reconcile_collection
 from app.config.settings import Settings
 from app.observability.logs import get_logger
 
@@ -85,7 +86,7 @@ class DiscoveryWorker:
         except ArxivError as exc:
             logger.warning("discovery_search_failed", error=str(exc))
             return contracts.FindReport(cost_usd=cost)
-        checks = await self._reconcile(task)
+        checks = await reconcile_collection(self._peers, task.budget, task.collection_id)
         async with await self._discovery.open_registry() as registry:
             new = not_ingested(found, await registry.held(task.collection_id))
         new = new[: self._settings.agent_max_new_papers]
@@ -102,29 +103,3 @@ class DiscoveryWorker:
             cost_usd=cost + queued.cost_usd,
             tool_calls_used=1 + checks + queued.tool_calls_used,
         )
-
-    async def _reconcile(self, task: contracts.FindTask) -> int:
-        """Mark registry papers whose RAG document was deleted. Return the tool calls spent.
-
-        The registry is checked against the collection's real document list before it decides
-        what is held (owner, 2026-12-11). If the list cannot be read the registry is left as it
-        is: a paper deleted in the RAG then still counts as held until the next question.
-        """
-        budget = task.budget.after(1, 0.0)
-        try:
-            listed = await self._peers.call(
-                contracts.LIST_PAPERS,
-                contracts.ListTask(budget=budget, collection_id=task.collection_id),
-            )
-            ids = [document.document_id for document in listed.documents]
-            await self._peers.call(
-                contracts.RECONCILE_PAPERS,
-                contracts.ReconcileTask(
-                    budget=budget.after(1, 0.0), collection_id=task.collection_id,
-                    document_ids=ids,
-                ),
-            )
-        except (RagError, WorkerError) as exc:
-            logger.warning("reconcile_failed", error=type(exc).__name__)
-            return 0
-        return 2

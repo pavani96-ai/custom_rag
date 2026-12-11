@@ -10,7 +10,7 @@ import pytest
 from agent_arxiv_fixtures import entry, feed
 from agent_fixtures import COLLECTION_ID
 from test_agent_arxiv_client import FakeClock, client_for
-from test_agent_discovery import SearchArxiv, open_in
+from test_agent_discovery import SearchArxiv, listing, open_in
 from test_agent_ingestion import FakeRegistry, paper
 from test_agent_rag_client import Recorder
 from test_agent_research import ScriptedLlm
@@ -39,7 +39,8 @@ def mesh_over(settings: Settings, arxiv: SearchArxiv, registry: FakeRegistry) ->
     discovery = Discovery(arxiv, open_in(registry))
     mesh = LocalMesh()
     mesh.register(DiscoveryWorker(discovery, ScriptedLlm(), settings, mesh).skills())
-    mesh.register(IngestionWorker(discovery, settings).skills())
+    mesh.register(IngestionWorker(discovery, settings, mesh).skills())
+    mesh.register(listing([]))
     mesh.register(SynthesizerWorker(ScriptedLlm(), settings).skills())
     return mesh
 
@@ -125,6 +126,26 @@ async def test_ingest_paper_queues_once_and_says_why_it_did_not(
         assert len(registry.queued) == (1 if outcome == "queued" else 0), outcome
         if outcome == "out_of_scope":
             assert report.note == PAPER_OUT_OF_SCOPE
+
+
+async def test_ingest_paper_queues_again_a_paper_whose_document_was_deleted(
+    agent_settings: Settings,
+) -> None:
+    """ingest_paper reconciles first, so a deleted paper is no longer 'already held'."""
+    registry = FakeRegistry({("2411.00001", 1)})
+
+    async def forget(collection_id: object, document_ids: list[UUID]) -> int:
+        """Behave like the real registry: the paper's document is not listed, so it is dropped."""
+        registry.known = set()
+        return 1
+
+    registry.reconcile = forget  # type: ignore[method-assign]
+    mesh = mesh_over(agent_settings, SearchArxiv([paper("2411.00001")]), registry)
+    task = contracts.IngestPaperTask(
+        budget=BUDGET, collection_id=COLLECTION, arxiv_id="2411.00001"
+    )
+    report = await mesh.call(contracts.INGEST_PAPER, task)
+    assert report.outcome == "queued" and len(registry.queued) == 1
 
 
 async def test_ingest_status_lists_the_versions_the_registry_holds(
