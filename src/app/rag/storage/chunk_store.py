@@ -23,6 +23,7 @@ from neo4j.exceptions import ClientError
 from app.config.settings import Settings
 
 VECTOR_INDEX = "chunk_embedding"
+DEFAULT_PROPERTY = "embedding"
 # Neo4j raises this even for IF NOT EXISTS when two workers create the same schema at once.
 SCHEMA_EXISTS = "EquivalentSchemaRuleAlreadyExists"
 FULLTEXT_INDEX = "chunk_text"
@@ -59,7 +60,7 @@ SCHEMA_STATEMENTS = (
 )
 HAS_VECTOR_INDEX = "SHOW INDEXES YIELD name WHERE name = $name RETURN count(*) AS found"
 CREATE_VECTOR_INDEX = (
-    f"CALL db.index.vector.createNodeIndex($name, '{CHUNK_LABEL}', 'embedding', $dimension, "
+    f"CALL db.index.vector.createNodeIndex($name, '{CHUNK_LABEL}', $property, $dimension, "
     "'cosine')"
 )
 WRITE_CHUNKS = f"""
@@ -68,7 +69,21 @@ MERGE (n:`{NODE_LABEL}` {{id: row.id}})
 SET n:{CHUNK_LABEL}, n.text = row.text
 SET n += row.metadata
 WITH n, row
-CALL db.create.setNodeVectorProperty(n, 'embedding', row.embedding)
+CALL db.create.setNodeVectorProperty(n, $property, row.embedding)
+RETURN count(*) AS written
+"""
+# Embedding-profile migration: the chunks of a collection that have no vector under a property yet,
+# and the write that gives them one. The property name comes from app.rag.providers.profiles.
+COUNT_COLLECTION = f"MATCH (n:{CHUNK_LABEL} {{collection_id: $collection_id}}) RETURN count(n) AS n"
+CHUNKS_WITHOUT = f"""
+MATCH (n:{CHUNK_LABEL} {{collection_id: $collection_id}})
+WHERE n[$property] IS NULL
+RETURN n.id AS id, n.text AS text LIMIT $limit
+"""
+SET_VECTORS = f"""
+UNWIND $rows AS row
+MATCH (n:{CHUNK_LABEL} {{id: row.id}})
+CALL db.create.setNodeVectorProperty(n, $property, row.embedding)
 RETURN count(*) AS written
 """
 COUNT_CHUNKS = f"MATCH (n:{CHUNK_LABEL} {{source_document_id: $document_id}}) RETURN count(n) AS n"
@@ -201,6 +216,24 @@ class ChunkStore:
         records, _, _ = self.driver.execute_query(_query(text, self.timeout_s), params)
         return [record.data() for record in records]
 
+    def ensure_vector_index(self, name: str, prop: str, dimension: int) -> None:
+        """Create a vector index on a chunk property if missing (a migration target's)."""
+        if not self.run(HAS_VECTOR_INDEX, name=name)[0]["found"]:
+            self._create(CREATE_VECTOR_INDEX, name=name, property=prop, dimension=dimension)
+
+    def count_collection(self, collection_id: str) -> int:
+        """Return how many chunks the collection has."""
+        return self.run(COUNT_COLLECTION, collection_id=collection_id)[0]["n"]
+
+    def chunks_without(self, collection_id: str, prop: str, limit: int) -> list[tuple[str, str]]:
+        """Return up to `limit` (chunk_id, text) of the collection chunks with no `prop` vector."""
+        rows = self.run(CHUNKS_WITHOUT, collection_id=collection_id, property=prop, limit=limit)
+        return [(row["id"], row["text"] or "") for row in rows]
+
+    def set_vectors(self, prop: str, rows: list[dict]) -> int:
+        """Write a vector under `prop` on each chunk in rows ({"id", "embedding"}). Return count."""
+        return self.run(SET_VECTORS, rows=rows, property=prop)[0]["written"]
+
     def ensure_indexes(self) -> None:
         """Create the constraint, property indexes, full-text index, and vector index if missing.
 
@@ -212,7 +245,10 @@ class ChunkStore:
         found = self.run(HAS_VECTOR_INDEX, name=VECTOR_INDEX)[0]["found"]
         if not found:
             dimension = self.settings.embedding_dimension
-            self._create(CREATE_VECTOR_INDEX, name=VECTOR_INDEX, dimension=dimension)
+            self._create(
+                CREATE_VECTOR_INDEX, name=VECTOR_INDEX, property=DEFAULT_PROPERTY,
+                dimension=dimension,
+            )
 
     def _create(self, statement: str, **params: Any) -> None:
         """Run a schema statement; a peer worker that created the same schema first is fine."""
@@ -222,11 +258,14 @@ class ChunkStore:
             if SCHEMA_EXISTS not in str(error):
                 raise
 
-    def write_chunks(self, rows: list[dict]) -> int:
-        """Write chunk rows (see chunk_row) in batches. An existing chunk is updated in place."""
+    def write_chunks(self, rows: list[dict], prop: str = DEFAULT_PROPERTY) -> int:
+        """Write chunk rows (see chunk_row) in batches. An existing chunk is updated in place.
+
+        The vector goes under `prop`: the collection's embedding profile property.
+        """
         written = 0
         for batch in _batches(rows, self.settings.chunk_write_batch):
-            written += self.run(WRITE_CHUNKS, rows=batch)[0]["written"]
+            written += self.run(WRITE_CHUNKS, rows=batch, property=prop)[0]["written"]
         return written
 
     def count(self, document_id: str) -> int:
@@ -337,11 +376,14 @@ class AsyncChunkStore:
 
     async def vector_search(
         self, embedding: Sequence[float], collection_id: str, document_ids: list[str],
-        top_k: int,
+        top_k: int, index: str = VECTOR_INDEX,
     ) -> list[NodeWithScore]:
-        """Return the top_k chunks nearest to the embedding inside the scope, best first."""
+        """Return the top_k chunks nearest to the embedding inside the scope, best first.
+
+        `index` is the collection's profile index (the default one unless it was migrated).
+        """
         params = {
-            "index": VECTOR_INDEX, "embedding": list(embedding), "collection_id": collection_id,
+            "index": index, "embedding": list(embedding), "collection_id": collection_id,
             "document_ids": document_ids, "top_k": top_k,
         }
         return await self._scoped(VECTOR_SEARCH, params, top_k)

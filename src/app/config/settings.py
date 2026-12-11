@@ -123,6 +123,9 @@ class Settings(BaseSettings):
     # An empty processor ID turns it off.
     document_ai_location: str = Field("us", validation_alias="DOCUMENT_AI_LOCATION")
     document_ai_processor_id: str = Field("", validation_alias="DOCUMENT_AI_PROCESSOR_ID")
+    # OCR is off until it is fully built (owner, 2026-12-11): a PDF or image with no text layer
+    # fails with a clear message. Turn on with OCR_ENABLED=true (and a processor ID).
+    ocr_enabled: bool = Field(False, validation_alias="OCR_ENABLED")
     # A PDF whose share of pages with no readable text is above this is refused as scanned
     # (owner, 2026-12-11: scanned pages are not supported yet, and a mixed PDF must not be indexed
     # from its text pages alone). Blank or figure-only pages stay under it.
@@ -190,6 +193,12 @@ class Settings(BaseSettings):
     embedding_location: str = Field("us-central1", validation_alias="EMBEDDING_LOCATION")
     # Vector size of the chunk index. Changing it needs a new index name and a re-embed.
     embedding_dimension: int = Field(512, validation_alias="EMBEDDING_DIMENSION")
+    # Other embedding models a collection may be moved to (owner, 2026-12-11), as model:dimension.
+    # Moving rebuilds that collection's vectors in the background; the old ones serve until then.
+    embedding_profile_options: list[str] = Field(
+        ["gemini-embedding-001:768", "gemini-embedding-001:1536", "gemini-embedding-001:3072"],
+        validation_alias="EMBEDDING_PROFILE_OPTIONS",
+    )
     # One embedding request: its timeout, and the attempts and base wait (seconds, doubled each
     # time, with jitter) for a rate limit (429), server error, or timeout.
     embedding_timeout_ms: int = Field(30000, gt=0, validation_alias="EMBEDDING_TIMEOUT_MS")
@@ -574,6 +583,11 @@ class Settings(BaseSettings):
     agent_max_output_tokens: int = Field(
         2048, ge=256, validation_alias="AGENT_MAX_OUTPUT_TOKENS"
     )
+    # The grader keeps at most this many passages, best retrieval rank first (owner, 2026-12-11:
+    # it kept 46 of 46 on a broad question, so grading filtered nothing and the prompt grew).
+    agent_max_kept_passages: int = Field(
+        12, ge=1, validation_alias="AGENT_MAX_KEPT_PASSAGES"
+    )
     agent_grade_passage_chars: int = Field(
         1500, ge=200, validation_alias="AGENT_GRADE_PASSAGE_CHARS"
     )
@@ -626,6 +640,18 @@ class Settings(BaseSettings):
         600, ge=100, validation_alias="AGENT_HISTORY_ANSWER_CHARS"
     )
     agent_summary_max_words: int = Field(120, ge=20, validation_alias="AGENT_SUMMARY_MAX_WORDS")
+    # Per-user request limits per minute (owner, 2026-12-11; 0 = no limit): routes that answer a
+    # question (search, ask, chat) and routes that upload or index documents. Counted in Redis;
+    # Redis trouble lets the request through. The prefix and the Redis timeout (seconds).
+    rate_limit_questions_per_minute: int = Field(
+        30, ge=0, validation_alias="RATE_LIMIT_QUESTIONS_PER_MINUTE"
+    )
+    rate_limit_uploads_per_minute: int = Field(
+        30, ge=0, validation_alias="RATE_LIMIT_UPLOADS_PER_MINUTE"
+    )
+    rate_limit_prefix: str = Field("rl", validation_alias="RATE_LIMIT_PREFIX")
+    rate_limit_timeout_s: float = Field(0.5, gt=0, validation_alias="RATE_LIMIT_TIMEOUT_S")
+
     # Collection retention (owner, 2026-12-11): a collection is kept this many days from its
     # creation, then the worker's daily task deletes it with all its data. 0 keeps them forever.
     collection_retention_days: int = Field(60, ge=0, validation_alias="COLLECTION_RETENTION_DAYS")

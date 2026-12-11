@@ -114,7 +114,9 @@ def test_ensure_indexes_creates_the_vector_index_once() -> None:
     store = ChunkStore(driver, make_settings(embedding_dimension=512))  # type: ignore[arg-type]
     store.ensure_indexes()
     assert driver.calls[-1][0] == chunk_store.CREATE_VECTOR_INDEX
-    assert driver.calls[-1][1] == {"name": "chunk_embedding", "dimension": 512}
+    assert driver.calls[-1][1] == {
+        "name": "chunk_embedding", "property": "embedding", "dimension": 512,
+    }
     again = FakeDriver([[], [], [], [], [{"found": 1}]])
     ChunkStore(again, make_settings()).ensure_indexes()  # type: ignore[arg-type]
     assert len(again.calls) == 5

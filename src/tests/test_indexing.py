@@ -273,3 +273,14 @@ def test_a_pdf_with_one_blank_page_is_still_indexed(
     storage.save("collections/col-1/originals/abc.pdf", text_pdf())
     assert run(storage, embedder, store) == 9
     assert recorded["failure"] == [] and recorded["success"] == [10]
+
+
+def test_ocr_runs_only_when_it_is_switched_on_and_has_a_processor() -> None:
+    """A text-less PDF goes to Document AI only with OCR_ENABLED and a processor ID."""
+    settings = get_settings()
+    key = "collections/c/originals/a.pdf"
+    off = settings.model_copy(update={"ocr_enabled": False, "document_ai_processor_id": "p"})
+    no_processor = settings.model_copy(update={"ocr_enabled": True, "document_ai_processor_id": ""})
+    on = settings.model_copy(update={"ocr_enabled": True, "document_ai_processor_id": "p"})
+    assert [indexing._ocr_enabled(key, s) for s in (off, no_processor, on)] == [False, False, True]
+    assert indexing._ocr_enabled("collections/c/originals/a.txt", on) is False

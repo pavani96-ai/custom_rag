@@ -17,7 +17,9 @@ from app.api import (
     auth,
     collection_delete,
     document_delete,
+    embedding_change,
     question_router,
+    rate_limit,
     upload_pipeline,
 )
 from app.config.settings import Settings, get_settings
@@ -108,6 +110,33 @@ async def remove_collection(
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
+@router.get(
+    "/collections/{collection_id}/embedding-profile", response_model=models.EmbeddingProfileOut
+)
+async def get_embedding_profile(
+    collection_id: UUID, db: AsyncDb = Depends(get_db), settings: Settings = Depends(get_settings),
+    user_id: UUID = Depends(auth.current_user_id),
+) -> models.EmbeddingProfileOut:
+    """Return the collection's embedding model and the progress of a change to another."""
+    await auth.authorize_collection(db, collection_id, user_id)
+    return await embedding_change.embedding_state(db, settings, collection_id)
+
+
+@router.post(
+    "/collections/{collection_id}/embedding-profile", status_code=status.HTTP_202_ACCEPTED,
+    response_model=models.EmbeddingProfileOut,
+)
+async def change_embedding_profile(
+    collection_id: UUID, body: models.EmbeddingProfileIn, db: AsyncDb = Depends(get_db),
+    settings: Settings = Depends(get_settings), user_id: UUID = Depends(auth.current_user_id),
+) -> models.EmbeddingProfileOut:
+    """Rebuild the collection's vectors with another embedding model in the background."""
+    await auth.authorize_collection(db, collection_id, user_id, write=True)
+    return await embedding_change.change_embedding_profile(
+        db, settings, collection_id, body.profile
+    )
+
+
 @router.put("/collections/{collection_id}/research", response_model=models.CollectionOut)
 async def set_research(
     collection_id: UUID, body: models.CollectionResearchIn, db: AsyncDb = Depends(get_db),
@@ -118,7 +147,10 @@ async def set_research(
     return _found(await collection_db.set_collection_research(db, collection_id, body.research))
 
 
-@router.post("/collections/{collection_id}/uploads", response_model=list[models.UploadResult])
+@router.post(
+    "/collections/{collection_id}/uploads", response_model=list[models.UploadResult],
+    dependencies=[Depends(rate_limit.limit_uploads)],
+)
 async def upload_files(
     collection_id: UUID, files: list[UploadFile], db: AsyncDb = Depends(get_db),
     storage: ObjectStorage = Depends(get_storage), settings: Settings = Depends(get_settings),
@@ -133,7 +165,10 @@ async def upload_files(
     ]
 
 
-@router.post("/collections/{collection_id}/uploads/link", response_model=models.UploadResult)
+@router.post(
+    "/collections/{collection_id}/uploads/link", response_model=models.UploadResult,
+    dependencies=[Depends(rate_limit.limit_uploads)],
+)
 async def upload_link(
     collection_id: UUID, body: models.LinkUpload, db: AsyncDb = Depends(get_db),
     storage: ObjectStorage = Depends(get_storage), settings: Settings = Depends(get_settings),
@@ -146,7 +181,7 @@ async def upload_link(
 
 @router.post(
     "/collections/{collection_id}/documents/ingest", status_code=status.HTTP_202_ACCEPTED,
-    response_model=list[models.IngestOut],
+    response_model=list[models.IngestOut], dependencies=[Depends(rate_limit.limit_uploads)],
 )
 async def ingest_documents(
     collection_id: UUID, body: models.IngestIn, db: AsyncDb = Depends(get_db),
@@ -156,6 +191,7 @@ async def ingest_documents(
     """Queue indexing for stored originals. Each file must already be in storage."""
     _check_batch_size(body, settings)
     workspace_id = await auth.authorize_collection(db, collection_id, user_id, write=True)
+    await embedding_change.refuse_while_migrating(db, collection_id)
     return [
         await upload_pipeline.queue_one(db, storage, collection_id, workspace_id, item)
         for item in body.documents
@@ -165,6 +201,7 @@ async def ingest_documents(
 @router.post(
     "/collections/{collection_id}/documents/{document_id}/retry",
     status_code=status.HTTP_202_ACCEPTED, response_model=models.IngestOut,
+    dependencies=[Depends(rate_limit.limit_uploads)],
 )
 async def retry_document(
     collection_id: UUID, document_id: UUID, db: AsyncDb = Depends(get_db),
@@ -172,12 +209,14 @@ async def retry_document(
 ) -> models.IngestOut:
     """Queue a failed document, or one with no searchable text, for indexing again."""
     await auth.authorize_collection(db, collection_id, user_id, write=True)
+    await embedding_change.refuse_while_migrating(db, collection_id)
     return await upload_pipeline.retry_one(db, settings, collection_id, document_id)
 
 
 @router.post(
     "/collections/{collection_id}/documents/{document_id}/reingest",
     status_code=status.HTTP_202_ACCEPTED, response_model=models.IngestOut,
+    dependencies=[Depends(rate_limit.limit_uploads)],
 )
 async def reingest_document(
     collection_id: UUID, document_id: UUID, db: AsyncDb = Depends(get_db),
@@ -185,6 +224,7 @@ async def reingest_document(
 ) -> models.IngestOut:
     """Index a stored document again from its original, replacing its chunks and tables."""
     await auth.authorize_collection(db, collection_id, user_id, write=True)
+    await embedding_change.refuse_while_migrating(db, collection_id)
     return await upload_pipeline.retry_one(db, settings, collection_id, document_id, reingest=True)
 
 
@@ -221,7 +261,10 @@ def _check_batch_size(body: models.IngestIn, settings: Settings) -> None:
         )
 
 
-@router.post("/collections/{collection_id}/search", response_model=list[models.Passage])
+@router.post(
+    "/collections/{collection_id}/search", response_model=list[models.Passage],
+    dependencies=[Depends(rate_limit.limit_questions)],
+)
 async def search_collection(
     collection_id: UUID, body: models.SearchIn, db: AsyncDb = Depends(get_db),
     embedder: Embedder = Depends(get_embedder), settings: Settings = Depends(get_settings),
@@ -241,7 +284,7 @@ async def search_collection(
 
 @router.post(
     "/collections/{collection_id}/ask", response_model=models.Answer,
-    response_model_exclude_none=True
+    response_model_exclude_none=True, dependencies=[Depends(rate_limit.limit_questions)],
 )
 async def ask_collection(
     collection_id: UUID, body: models.AskIn, db: AsyncDb = Depends(get_db),
@@ -307,7 +350,10 @@ async def _checked_answer(
     return answer
 
 
-@router.post("/collections/{collection_id}/chat/stream")
+@router.post(
+    "/collections/{collection_id}/chat/stream",
+    dependencies=[Depends(rate_limit.limit_questions)],
+)
 async def chat_stream(
     collection_id: UUID, body: models.ChatIn, db: AsyncDb = Depends(get_db),
     embedder: Embedder = Depends(get_embedder), settings: Settings = Depends(get_settings),

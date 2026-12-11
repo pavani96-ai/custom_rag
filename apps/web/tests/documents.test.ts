@@ -7,6 +7,7 @@ import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 
 import {
+  changeEmbeddingProfile,
   deleteCollection,
   deleteDocument,
   listDocuments,
@@ -19,6 +20,7 @@ import {
   canDelete,
   canReingest,
   collectionDeleteConfirmation,
+  embeddingStatusLine,
   deleteConfirmation,
   statusLabel,
 } from "../lib/documents";
@@ -138,4 +140,18 @@ test("deleting a collection calls DELETE on the collection route", async () => {
   assert.equal(requested, "http://api.test/collections/c1");
   assert.equal(method, "DELETE");
   assert.match(collectionDeleteConfirmation(), /whole collection/);
+});
+
+test("changing the embedding model posts the profile and its progress reads as a line", async () => {
+  let body = "";
+  globalThis.fetch = async (_url, init) => {
+    body = String(init?.body);
+    const view = { profile: "default", options: [], target: "m:768", status: "running", done: 3, total: 9 };
+    return new Response(JSON.stringify(view), { status: 202 });
+  };
+  const view = await changeEmbeddingProfile("http://api.test", "c1", "m:768");
+  assert.equal(body, JSON.stringify({ profile: "m:768" }));
+  assert.match(embeddingStatusLine(view), /3 of 9 passages/);
+  assert.match(embeddingStatusLine({ ...view, status: "failed" }), /failed/);
+  assert.equal(embeddingStatusLine({ ...view, status: null }), "");
 });

@@ -341,6 +341,45 @@ export async function deleteCollection(base: string, collectionId: string): Prom
   }
 }
 
+/** A collection's embedding model, the models on offer, and the progress of a change. */
+export interface EmbeddingProfileView {
+  profile: string;
+  options: string[];
+  target: string | null;
+  status: string | null;
+  done: number;
+  total: number;
+}
+
+/** Read the collection's embedding model and the progress of a change to another. */
+export async function getEmbeddingProfile(
+  base: string,
+  collectionId: string,
+): Promise<EmbeddingProfileView> {
+  const response = await authedFetch(`${base}/collections/${collectionId}/embedding-profile`);
+  if (!response.ok) {
+    throw new Error(await errorMessage(response));
+  }
+  return (await response.json()) as EmbeddingProfileView;
+}
+
+/** Rebuild the collection's vectors with another embedding model (202; runs in the background). */
+export async function changeEmbeddingProfile(
+  base: string,
+  collectionId: string,
+  profile: string,
+): Promise<EmbeddingProfileView> {
+  const response = await authedFetch(`${base}/collections/${collectionId}/embedding-profile`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ profile }),
+  });
+  if (!response.ok) {
+    throw new Error(await errorMessage(response));
+  }
+  return (await response.json()) as EmbeddingProfileView;
+}
+
 /** Delete one of the user's conversations. The API answers 204 with no body. */
 export async function deleteConversation(
   base: string,

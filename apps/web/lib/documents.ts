@@ -86,3 +86,24 @@ export async function addFilesToCollection(
   }
   return problems;
 }
+
+/** One line for the embedding-model change: what runs, its progress, or that it failed. */
+export function embeddingStatusLine(view: {
+  target: string | null;
+  status: string | null;
+  done: number;
+  total: number;
+}): string {
+  if (view.status === "running") {
+    return `Rebuilding vectors for ${view.target}: ${view.done} of ${view.total} passages.`;
+  }
+  if (view.status === "failed") {
+    return `The change to ${view.target} failed. The collection still uses its earlier model.`;
+  }
+  return "";
+}
+
+/** The text asked before a change of embedding model starts (it calls the model for every passage). */
+export function embeddingChangeConfirmation(profile: string): string {
+  return `Rebuild this collection's vectors with ${profile}? It embeds every passage again, which uses model credits. Documents cannot be indexed until it finishes.`;
+}

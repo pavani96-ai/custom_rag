@@ -54,8 +54,16 @@ def _client(project: str, location: str, timeout_ms: int) -> genai.Client:
 class VertexEmbedder:
     """Embed passages ("document") or questions ("query") with a Gemini embedding model."""
 
-    def __init__(self, settings: Settings, task: Literal["document", "query"]) -> None:
-        """Keep the model, vector size, retry limits, and the task type for this embedder."""
+    def __init__(
+        self, settings: Settings, task: Literal["document", "query"],
+        vector_property: str = "embedding",
+    ) -> None:
+        """Keep the model, vector size, retry limits, and the task type for this embedder.
+
+        vector_property is the chunk property the vectors are stored under (the collection's
+        embedding profile; see providers/profiles.py).
+        """
+        self.vector_property = vector_property
         self.dimension = settings.embedding_dimension
         self._settings = settings
         self._config = types.EmbedContentConfig(

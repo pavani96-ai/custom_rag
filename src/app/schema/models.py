@@ -47,6 +47,23 @@ class CollectionOut(BaseModel):
     research: bool
 
 
+class EmbeddingProfileIn(BaseModel):
+    """Move a collection to this embedding profile (model:dimension, from the offered list)."""
+
+    profile: str = Field(min_length=1, max_length=120)
+
+
+class EmbeddingProfileOut(BaseModel):
+    """The collection's embedding profile, the profiles on offer, and a rebuild's progress."""
+
+    profile: str
+    options: list[str]
+    target: str | None = None
+    status: str | None = None
+    done: int = 0
+    total: int = 0
+
+
 class CollectionResearchIn(BaseModel):
     """Turn a collection's research flag on or off."""
 

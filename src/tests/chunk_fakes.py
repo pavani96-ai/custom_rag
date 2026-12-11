@@ -27,7 +27,7 @@ class FakeChunkStore:
         """Return the earlier run's chunks."""
         return list(self.existing)
 
-    def write_chunks(self, rows: list[dict[str, Any]]) -> int:
+    def write_chunks(self, rows: list[dict[str, Any]], prop: str = "embedding") -> int:
         """Record the rows."""
         self.written.extend(rows)
         return len(rows)

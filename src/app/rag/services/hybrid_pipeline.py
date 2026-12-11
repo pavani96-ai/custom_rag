@@ -16,6 +16,7 @@ from neo4j.exceptions import DriverError, Neo4jError
 from pydantic import ValidationError
 
 from app.config.settings import Settings
+from app.db import embedding_profile
 from app.db.collections import ready_document_ids, ready_documents
 from app.db.conversations import collection_prompt_settings
 from app.db.database import AsyncDb
@@ -25,6 +26,7 @@ from app.observability.logs import get_logger
 from app.observability.metrics import llm_stage, record_provider_error
 from app.observability.tracing import timed_stage
 from app.rag.prompts import prompts
+from app.rag.providers import profiles
 from app.rag.providers.embedder import Embedder
 from app.rag.providers.llm import GENERATION_ERRORS, ajson_chat, build_llm, make_messages
 from app.rag.providers.reranker import VERTEX_RANK_PROVIDER
@@ -49,8 +51,11 @@ async def search_passages(
     document_ids = await _scoped_documents(db, collection_id, body)
     if not document_ids:
         return []
+    profile = await _search_profile(db, collection_id, settings)
     try:
-        return await _run_search(str(collection_id), document_ids, body, embedder, settings)
+        return await _run_search(
+            str(collection_id), document_ids, body, embedder, settings, profile
+        )
     except EmbeddingError as exc:
         cause = exc.__cause__ or exc
         logger.error(
@@ -96,15 +101,26 @@ async def _scoped_documents(db: AsyncDb, collection_id: UUID, body: models.Searc
     return document_ids
 
 
+async def _search_profile(
+    db: AsyncDb, collection_id: UUID, settings: Settings
+) -> profiles.EmbeddingProfile | None:
+    """Return the collection's embedding profile, or None while it uses the default one."""
+    stored = await embedding_profile.collection_profile_id(db, collection_id)
+    if stored == profiles.DEFAULT_PROFILE:
+        return None
+    profile = profiles.profile_for(settings, stored, True)
+    return None if profile.profile_id == profiles.DEFAULT_PROFILE else profile
+
+
 async def _run_search(
     collection_id: str, document_ids: list[str], body: models.SearchIn, embedder: Embedder,
-    settings: Settings,
+    settings: Settings, profile: profiles.EmbeddingProfile | None = None,
 ) -> list[models.Passage]:
     """Run the vector, keyword and graph branches and return the fused passages."""
     store = get_async_chunk_store(settings)
     matches = await retrieval.fused_search(
         store, embedder, collection_id, document_ids, body.top_k, body.query, settings,
-        multihop=body.multihop,
+        multihop=body.multihop, profile=profile,
     )
     try:
         passages = [retrieval.to_passage(match) for match in matches]

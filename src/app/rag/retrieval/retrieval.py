@@ -1,6 +1,7 @@
 """Retrieval steps: scoped vector, keyword and graph branches on Neo4j, fusion, reranking."""
 
 import asyncio
+from collections.abc import Awaitable
 from itertools import zip_longest
 from typing import Any
 
@@ -15,10 +16,17 @@ from app.exception_handling.exceptions import RerankError, StaleIndexError
 from app.observability.logs import get_logger
 from app.observability.metrics import record_provider_retry, record_rate_limited
 from app.observability.tracing import record_step, timed_stage
-from app.rag.providers.embedder import Embedder
+from app.rag.providers import profiles
+from app.rag.providers.embedder import Embedder, VertexEmbedder
+from app.rag.providers.profiles import EmbeddingProfile
 from app.rag.providers.reranker import VERTEX_RANK_PROVIDER, AsyncVertexRerank
 from app.rag.retrieval.graph_retrieval import graph_search
-from app.rag.storage.chunk_store import AsyncChunkStore, get_async_chunk_store, node_from_map
+from app.rag.storage.chunk_store import (
+    VECTOR_INDEX,
+    AsyncChunkStore,
+    get_async_chunk_store,
+    node_from_map,
+)
 from app.schema.models import CitedPassage, Passage
 from app.utils.concurrency import gather_all
 from app.utils.retry import awith_backoff
@@ -32,9 +40,13 @@ RATE_LIMITED = 429
 async def fused_search(
     store: AsyncChunkStore, embedder: Embedder, collection_id: str, document_ids: list[str],
     top_k: int, query: str, settings: Settings, multihop: bool = False,
-    query_embedding: list[float] | None = None,
+    query_embedding: list[float] | None = None, profile: EmbeddingProfile | None = None,
 ) -> list[NodeWithScore]:
     """Run the vector, keyword and (when its weight is above 0) graph branches at the same time.
+
+    A collection moved to another embedding profile (owner, 2026-12-11) has its question
+    embedded with that profile's model for the vector branch and searched in its index; the
+    graph branch keeps the default embedding, since entity vectors stay on the default profile.
 
     The branches are independent asyncio tasks that share one query embedding (the caller may
     pass it). An error in the vector or keyword
@@ -46,8 +58,9 @@ async def fused_search(
     with timed_stage("hybrid_search"):
         record_step(input=query)
         embedding = asyncio.ensure_future(_query_embedding(embedder, query, query_embedding))
+        vector = embedding if profile is None else _profile_embedding(profile, query, settings)
         branches = [
-            _vector_branch(store, embedding, collection_id, document_ids, top_k),
+            _vector_branch(store, vector, collection_id, document_ids, top_k, profile),
             _keyword_branch(store, query, collection_id, document_ids, top_k),
         ]
         weights = [settings.retrieval_vector_weight, settings.retrieval_keyword_weight]
@@ -60,6 +73,19 @@ async def fused_search(
         fused = weighted_fusion(results, weights, top_k, settings.retrieval_rrf_k)
         record_step(output=_hits_view(fused))
     return fused
+
+
+def _profile_embedding(
+    profile: EmbeddingProfile, query: str, settings: Settings
+) -> "asyncio.Future[list[float]]":
+    """Start embedding the question with the profile's model; the future holds the vector."""
+    embedder = VertexEmbedder(profiles.settings_for(settings, profile), "query")
+    return asyncio.ensure_future(_first(embedder.aembed([query])))
+
+
+async def _first(vectors: "Awaitable[list[list[float]]]") -> list[float]:
+    """Return the first vector of an embedding call."""
+    return (await vectors)[0]
 
 
 async def _query_embedding(
@@ -98,11 +124,14 @@ async def _graph_branch(
 
 async def _vector_branch(
     store: AsyncChunkStore, embedding: "asyncio.Future[list[float]]", collection_id: str,
-    document_ids: list[str], top_k: int,
+    document_ids: list[str], top_k: int, profile: EmbeddingProfile | None = None,
 ) -> list[NodeWithScore]:
     """Run the scoped nearest-chunk search with the question's embedding."""
+    index = VECTOR_INDEX if profile is None else profile.index
     with timed_stage("vector_search"):
-        matches = await store.vector_search(await embedding, collection_id, document_ids, top_k)
+        matches = await store.vector_search(
+            await embedding, collection_id, document_ids, top_k, index
+        )
         record_step(output=_hits_view(matches))
         return matches
 

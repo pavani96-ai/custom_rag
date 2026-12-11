@@ -6,12 +6,15 @@ from contextlib import contextmanager
 
 from app.api import collection_delete
 from app.config.settings import Settings, get_settings
+from app.db import embedding_profile
 from app.db.database import Db, connect_db
 from app.observability.logs import get_logger
 from app.observability.metrics import record_job_outcome
 from app.observability.tracing import job_trace
+from app.rag.ingestion import embedding_migration
 from app.rag.ingestion.graph_build import build_document_graph
 from app.rag.ingestion.indexing import IndexJob, index_document
+from app.rag.providers import profiles
 from app.rag.providers.embedder import VertexEmbedder
 from app.rag.storage.chunk_store import ChunkStore
 from app.rag.storage.document_storage import build_storage
@@ -22,6 +25,7 @@ logger = get_logger(__name__)
 INDEX_TASK_NAME = "ingestion.index_document"
 GRAPH_TASK_NAME = "ingestion.build_graph"
 EXPIRE_TASK_NAME = "ingestion.expire_collections"
+MIGRATE_TASK_NAME = "ingestion.migrate_embeddings"
 
 
 @celery_app.task(name="ingestion.heartbeat")
@@ -35,6 +39,20 @@ def heartbeat(message: str = "ok") -> dict[str, str]:
 def expire_collections() -> int:
     """Delete collections older than the retention (daily, from the worker's beat)."""
     return asyncio.run(collection_delete.purge_expired(get_settings()))
+
+
+@celery_app.task(name=MIGRATE_TASK_NAME)
+def migrate_embeddings_task(collection_id: str) -> int:
+    """Rebuild the collection's vectors under its migration target, then switch it over."""
+    settings = get_settings()
+    metadata = {"collection_id": collection_id}
+    with (
+        job_trace("migrate-embeddings", {}, metadata=metadata) as trace,
+        _task_clients(settings) as (db, store),
+    ):
+        written = embedding_migration.migrate_collection(db, store, settings, collection_id)
+        trace.finish({"chunks": written})
+    return written
 
 
 @celery_app.task(name="ingestion.index_document")
@@ -53,10 +71,15 @@ def index_document_task(
         ):
             _lock_document(db, document_id)
             store.ensure_indexes()
+            profile = profiles.profile_for(
+                settings, embedding_profile.collection_profile_id_sync(db, collection_id), True
+            )
             chunk_count = index_document(
                 db=db, storage=build_storage(settings),
-                embedder=VertexEmbedder(settings, "document"), store=store, job=job,
-                settings=settings,
+                embedder=VertexEmbedder(
+                    profiles.settings_for(settings, profile), "document", profile.property
+                ),
+                store=store, job=job, settings=settings,
             )
             trace.finish({"chunks": chunk_count})
     except Exception:

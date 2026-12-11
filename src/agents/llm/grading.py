@@ -9,6 +9,9 @@ from agents.llm.schemas import ArxivQuery, GradeResult, QueryRewrite, RouteChoic
 from agents.retrieval.models import Passage
 from agents.supervisor.state import Route
 from app.config.settings import Settings
+from app.observability.logs import get_logger
+
+logger = get_logger(__name__)
 
 GRADE_STAGE = "agent_grade"
 REWRITE_STAGE = "agent_rewrite"
@@ -45,7 +48,8 @@ async def grade_passages(
     """Ask the small model which passages help and whether they are enough.
 
     With no passages there is nothing to grade and no model call. A verdict for a number that
-    was not shown is ignored, and a passage with no verdict is not kept.
+    was not shown is ignored, and a passage with no verdict is not kept. At most
+    AGENT_MAX_KEPT_PASSAGES are kept, in the order they were given (best first).
     """
     if not passages:
         return Grading([], False, "", 0.0)
@@ -55,7 +59,11 @@ async def grade_passages(
     )
     reply = await llm.reply(prompt, GradeResult, GRADE_STAGE)
     kept = _kept_numbers(reply.value, len(passages))
-    relevant = [p for n, p in enumerate(passages, start=1) if n in kept]
+    marked = [p for n, p in enumerate(passages, start=1) if n in kept]
+    relevant = marked[: settings.agent_max_kept_passages]
+    logger.info(
+        "passages_graded", found=len(passages), marked_relevant=len(marked), kept=len(relevant),
+    )
     sufficient = reply.value.sufficient and bool(relevant)
     missing = "" if sufficient else reply.value.missing.strip()
     needs_papers = reply.value.new_papers and not sufficient

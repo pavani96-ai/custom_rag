@@ -243,6 +243,15 @@ async def test_grader_ignores_numbers_it_was_not_shown(agent_settings: Settings)
 
 
 @pytest.mark.anyio
+async def test_grader_keeps_no_more_than_the_cap_in_rank_order(agent_settings: Settings) -> None:
+    """Of 5 passages all marked relevant, only the first 2 are kept when the cap is 2."""
+    settings = agent_settings.model_copy(update={"agent_max_kept_passages": 2})
+    grading = await grade_passages(ScriptedLlm(grade(1, 2, 3, 4, 5, total=5)), "q", passages(
+        1, 2, 3, 4, 5), settings)
+    assert [p.page for p in grading.relevant] == [1, 2]
+
+
+@pytest.mark.anyio
 async def test_prompts_ask_for_every_paper_when_the_question_spans_several(
     agent_settings: Settings,
 ) -> None:

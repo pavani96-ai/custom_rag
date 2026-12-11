@@ -468,6 +468,15 @@ ROUTER_UNAVAILABLE = (
     "The question router is busy or unavailable right now. Please try again in a minute."
 )
 ROUTER_INVALID = "The question router gave an answer that could not be used. Please try again."
+EMBEDDING_PROFILE_UNKNOWN = "That embedding model is not offered."
+EMBEDDING_PROFILE_SAME = "The collection already uses that embedding model."
+EMBEDDING_MIGRATION_BUSY = (
+    "Wait until the documents finish indexing and no other model change is running."
+)
+EMBEDDING_MIGRATING = (
+    "This collection is changing its embedding model. Add or re-index documents once it is done."
+)
+RATE_LIMITED = "Too many requests. Try again in {seconds} seconds."
 SAVE_FAILED = "The answer could not be saved."
 STALE_INDEX = (
     "This collection was indexed with an older layout and cannot be searched. "

@@ -7,7 +7,10 @@ import { type ChangeEvent, useEffect, useState } from "react";
 import {
   type DocumentView,
   deleteCollection,
+  changeEmbeddingProfile,
   deleteDocument,
+  type EmbeddingProfileView,
+  getEmbeddingProfile,
   ingestUpload,
   listDocuments,
   reingestDocument,
@@ -20,6 +23,8 @@ import {
   canReingest,
   collectionDeleteConfirmation,
   deleteConfirmation,
+  embeddingChangeConfirmation,
+  embeddingStatusLine,
   statusLabel,
 } from "../../lib/documents";
 
@@ -64,6 +69,38 @@ export function DocumentsPanel({
     return () => clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [documents]);
+
+  const [embedding, setEmbedding] = useState<EmbeddingProfileView | null>(null);
+
+  /** Read the embedding model; while a change runs, read it again every few seconds. */
+  useEffect(() => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    async function load(): Promise<void> {
+      try {
+        const view = await getEmbeddingProfile(base, collectionId);
+        setEmbedding(view);
+        if (view.status === "running") {
+          timer = setTimeout(() => void load(), 3000);
+        }
+      } catch {
+        setEmbedding(null);
+      }
+    }
+    void load();
+    return () => clearTimeout(timer);
+  }, [base, collectionId]);
+
+  /** Ask, then start the rebuild with the chosen model. */
+  async function changeModel(profile: string): Promise<void> {
+    if (!profile || profile === embedding?.profile || !window.confirm(embeddingChangeConfirmation(profile))) {
+      return;
+    }
+    try {
+      setEmbedding(await changeEmbeddingProfile(base, collectionId, profile));
+    } catch (caught) {
+      setMessage(caught instanceof Error ? caught.message : "The model could not be changed.");
+    }
+  }
 
   const [adding, setAdding] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
@@ -185,6 +222,28 @@ export function DocumentsPanel({
           </li>
         ))}
       </ul>
+      {embedding ? (
+        <p className="note">
+          <label>
+            Embedding model{" "}
+            <select
+              value={embedding.target ?? embedding.profile}
+              disabled={embedding.status === "running"}
+              onChange={(event) => void changeModel(event.target.value)}
+            >
+              {embedding.options.map((option) => (
+                <option key={option} value={option}>
+                  {option}
+                </option>
+              ))}
+              {embedding.options.includes(embedding.profile) ? null : (
+                <option value={embedding.profile}>{embedding.profile}</option>
+              )}
+            </select>
+          </label>{" "}
+          {embeddingStatusLine(embedding)}
+        </p>
+      ) : null}
       <button type="button" className="button-quiet" onClick={() => void removeCollection()}>
         Delete collection
       </button>

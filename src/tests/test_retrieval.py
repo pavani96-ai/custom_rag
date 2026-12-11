@@ -51,7 +51,8 @@ class FakeSearchStore:
         return NodeWithScore(node=node, score=1.5)
 
     async def vector_search(
-        self, embedding: list[float], collection_id: str, document_ids: list[str], top_k: int
+        self, embedding: list[float], collection_id: str, document_ids: list[str], top_k: int,
+        index: str = "chunk_embedding",
     ) -> list[NodeWithScore]:
         """Record the scoped search and return the vector hit."""
         self.calls.append(("vector", collection_id, document_ids))

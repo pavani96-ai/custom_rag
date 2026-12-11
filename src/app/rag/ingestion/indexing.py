@@ -258,8 +258,9 @@ def _readable_chunks(
 
 
 def _ocr_enabled(storage_key: str, settings: Settings) -> bool:
-    """Return True when a PDF or image can go to Document AI, which needs a configured processor."""
-    return _suffix(storage_key) in OCR_MIME_TYPES and bool(settings.document_ai_processor_id)
+    """Return True when a PDF or image can go to Document AI: OCR_ENABLED and a processor ID."""
+    configured = settings.ocr_enabled and bool(settings.document_ai_processor_id)
+    return configured and _suffix(storage_key) in OCR_MIME_TYPES
 
 
 def _suffix(storage_key: str) -> str:
@@ -348,7 +349,11 @@ def _write_chunks(
         for node, embedding in zip(nodes, embeddings, strict=True)
     ]
     with timed_stage("write_chunks"):
-        store.write_chunks(rows)
+        prop = getattr(embedder, "vector_property", "embedding")
+        if prop == "embedding":
+            store.write_chunks(rows)
+        else:
+            store.write_chunks(rows, prop)
 
 
 def _embed_texts(embedder: Embedder, texts: list[str], settings: Settings) -> list[list[float]]:
