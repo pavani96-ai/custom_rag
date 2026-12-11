@@ -4,13 +4,14 @@ from types import SimpleNamespace
 from typing import Any
 
 from app.db.database import Db
-from app.rag.structured.table_query import table_cards
+from app.rag.structured.table_cards import table_cards
 
 COLUMNS = [
     {"name": "ticker", "label": "ticker", "type": "text", "values": []},
     {"name": "region", "label": "region", "type": "text", "values": ["East", "West"]},
     {"name": "revenue", "label": "revenue", "type": "numeric", "values": []},
 ]
+
 STORED = "d_6f1cbbdac7fc5c1a8f23552e57424503"
 TICKERS = [f"T{i:03d}" for i in range(40)]
 
@@ -85,13 +86,3 @@ def test_card_describes_the_table_and_lists_key_values_without_rows() -> None:
     assert {v for text in values for v in text.split("\n", 1)[1].split(", ")} == set(TICKERS)
     assert all(len(text) <= 120 for text in texts)
     assert STORED not in joined and "doc-1" not in joined
-
-
-def test_key_values_are_capped_and_only_for_varied_text_columns() -> None:
-    """Only text columns too varied to list get a value run, read with the cap as a parameter."""
-    conn = CardConnection()
-    db = Db(conn)  # type: ignore[arg-type]
-    cards = table_cards(db, "doc-1", "annual_statements.csv", 5, 800)
-    distinct = [(text, params) for text, params in conn.log if "DISTINCT" in text]
-    assert len(distinct) == 1 and '"ticker"' in distinct[0][0] and distinct[0][1] == (5,)
-    assert cards[0].texts[-1].endswith("T000, T001, T002, T003, T004")

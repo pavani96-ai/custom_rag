@@ -2,12 +2,12 @@
 
 from uuid import UUID
 
-from app.db.database import Db
+from app.db.database import AsyncDb
 
 
-def upsert_user(db: Db, email: str, display_name: str) -> UUID:
+async def upsert_user(db: AsyncDb, email: str, display_name: str) -> UUID:
     """Create the user for this email, or refresh the display name, and return the user ID."""
-    user_id = db.query_value(
+    user_id = await db.query_value(
         """
         INSERT INTO users (id, email, display_name)
         VALUES (gen_random_uuid(), %s, %s)

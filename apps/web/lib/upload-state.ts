@@ -42,6 +42,11 @@ function fileKey(file: File): string {
   return `${file.name}:${file.size}:${file.lastModified}`;
 }
 
+/** A new collection needs a file, unless it is a research collection that papers will fill. */
+export function canCreateWithoutFiles(fileCount: number, research: boolean): boolean {
+  return fileCount > 0 || research;
+}
+
 /** Add newly picked files to the list, skipping any that are already in it. Never mutates input. */
 export function mergeFiles(current: File[], incoming: File[]): File[] {
   const seen = new Set(current.map(fileKey));

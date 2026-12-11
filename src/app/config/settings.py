@@ -5,13 +5,16 @@ as before. Attribute names stay lowercase; populate_by_name lets code and tests 
 """
 
 from functools import lru_cache
-from typing import Literal
+from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import Field, SecretStr
+from pydantic import Field, HttpUrl, SecretStr, StringConstraints
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 ThinkingLevel = Literal["minimal", "low", "medium", "high"]
+# An arXiv category such as cs.CL, math.AG, or hep-th. It goes into the arXiv search query, so
+# anything else is refused at startup.
+ArxivCategory = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z-]*(\.[A-Za-z-]+)?$")]
 
 
 class Settings(BaseSettings):
@@ -30,21 +33,31 @@ class Settings(BaseSettings):
     # Local Prometheus port. Each worker child serves this port plus its pool index.
     metrics_port: int = Field(9464, validation_alias="METRICS_PORT")
     log_level: str = Field("INFO", validation_alias="LOG_LEVEL")
+    # stderr for the command-line tools, which keep stdout for their JSON result.
+    log_stream: Literal["stdout", "stderr"] = Field("stdout", validation_alias="LOG_STREAM")
     redis_url: str = Field("redis://localhost:6379/0", validation_alias="REDIS_URL")
     database_url: str = Field("", validation_alias="DATABASE_URL")
     # Read-only role used to run dataset queries. Migration 0007 creates rag_readonly (NOLOGIN).
     readonly_database_url: str = Field("", validation_alias="READONLY_DATABASE_URL")
-    opensearch_url: str = Field("http://localhost:9200", validation_alias="OPENSEARCH_URL")
-    # Seconds one OpenSearch request may take: API requests, and the worker's bulk writes.
-    opensearch_timeout_s: int = Field(30, ge=1, validation_alias="OPENSEARCH_TIMEOUT_S")
-    opensearch_worker_timeout_s: int = Field(
-        60, ge=1, validation_alias="OPENSEARCH_WORKER_TIMEOUT_S"
-    )
-    # Neo4j holds the knowledge graph only (entities and which chunks mention them). Chunks,
-    # vectors, BM25 and tables stay in OpenSearch and PostgreSQL.
+    # Neo4j holds the chunks (text, vectors, keyword index) and the knowledge graph (entities and
+    # which chunks mention them); tables stay in PostgreSQL (owner, 2026-12-09).
     neo4j_uri: str = Field("bolt://localhost:7687", validation_alias="NEO4J_URI")
     neo4j_user: str = Field("neo4j", validation_alias="NEO4J_USER")
     neo4j_password: SecretStr = Field(SecretStr(""), validation_alias="NEO4J_PASSWORD")
+    # Seconds one Neo4j query may take: API requests, and the worker's bulk writes.
+    neo4j_timeout_s: float = Field(30.0, gt=0, validation_alias="NEO4J_TIMEOUT_S")
+    neo4j_worker_timeout_s: float = Field(60.0, gt=0, validation_alias="NEO4J_WORKER_TIMEOUT_S")
+    # Neo4j filters a vector or keyword search after taking its top candidates, so a scoped
+    # search asks for CHUNK_SEARCH_OVERSAMPLE times the chunks it needs, and doubles the request
+    # until enough pass the scope or CHUNK_SEARCH_MAX_CANDIDATES is reached.
+    chunk_search_oversample: int = Field(
+        4, ge=1, le=100, validation_alias="CHUNK_SEARCH_OVERSAMPLE"
+    )
+    chunk_search_max_candidates: int = Field(
+        2000, ge=1, le=100_000, validation_alias="CHUNK_SEARCH_MAX_CANDIDATES"
+    )
+    # Chunks per write request when a document is indexed.
+    chunk_write_batch: int = Field(200, ge=1, le=5000, validation_alias="CHUNK_WRITE_BATCH")
     # Build each new document's graph after indexing (about one small-model call per chunk).
     # Off by default; `make graph` builds it for documents already indexed.
     graph_enabled: bool = Field(False, validation_alias="GRAPH_ENABLED")
@@ -62,6 +75,13 @@ class Settings(BaseSettings):
     allow_dev_user: bool = Field(True, validation_alias="ALLOW_DEV_USER")
     # OAuth client ID of the web app. Google ID tokens must be issued for this audience.
     google_oauth_client_id: str = Field("", validation_alias="GOOGLE_OAUTH_CLIENT_ID")
+    # Where Google publishes the certificates that sign ID tokens, how long one fetch may take,
+    # and how long the certificates are kept before they are fetched again.
+    google_certs_url: str = Field(
+        "https://www.googleapis.com/oauth2/v1/certs", validation_alias="GOOGLE_CERTS_URL"
+    )
+    google_certs_timeout_s: float = Field(5.0, gt=0, validation_alias="GOOGLE_CERTS_TIMEOUT_S")
+    google_certs_cache_s: float = Field(3600.0, gt=0, validation_alias="GOOGLE_CERTS_CACHE_S")
 
     # ---------------------------------------------------------------------------------------
     # MCP server (app/mcp): serves the RAG tools over streamable HTTP to other agents
@@ -99,9 +119,19 @@ class Settings(BaseSettings):
     local_storage_path: str = Field("data/storage", validation_alias="LOCAL_STORAGE_PATH")
     google_cloud_project: str = Field("", validation_alias="GOOGLE_CLOUD_PROJECT")
     google_cloud_location: str = Field("global", validation_alias="GOOGLE_CLOUD_LOCATION")
-    # Document AI OCR reads PDFs that Docling finds no text in. An empty processor ID turns it off.
+    # Document AI OCR reads PDFs and images that the layout reader finds no text in.
+    # An empty processor ID turns it off.
     document_ai_location: str = Field("us", validation_alias="DOCUMENT_AI_LOCATION")
     document_ai_processor_id: str = Field("", validation_alias="DOCUMENT_AI_PROCESSOR_ID")
+    # OCR is off until it is fully built (owner, 2026-12-11): a PDF or image with no text layer
+    # fails with a clear message. Turn on with OCR_ENABLED=true (and a processor ID).
+    ocr_enabled: bool = Field(False, validation_alias="OCR_ENABLED")
+    # A PDF whose share of pages with no readable text is above this is refused as scanned
+    # (owner, 2026-12-11: scanned pages are not supported yet, and a mixed PDF must not be indexed
+    # from its text pages alone). Blank or figure-only pages stay under it.
+    scanned_pages_max_share: float = Field(
+        0.2, ge=0, le=1, validation_alias="SCANNED_PAGES_MAX_SHARE"
+    )
 
     # ---------------------------------------------------------------------------------------
     # Upload rules: size limit and the comma-separated file extensions accepted for indexing
@@ -113,6 +143,10 @@ class Settings(BaseSettings):
         "pdf,docx,pptx,xlsx,xls,csv,txt,md,epub,json,html,png,jpg,jpeg",
         validation_alias="ALLOWED_EXTENSIONS",
     )
+    # Upload by web link (owner, 2026-12-09): the whole download, redirects included, must finish
+    # within this time, and at most this many redirects are followed (each one is checked again).
+    url_fetch_timeout_s: float = Field(30.0, gt=0, validation_alias="URL_FETCH_TIMEOUT_S")
+    url_fetch_max_redirects: int = Field(3, ge=0, le=10, validation_alias="URL_FETCH_MAX_REDIRECTS")
     # Most originals one ingest request may queue at once.
     max_batch_files: int = Field(50, validation_alias="MAX_BATCH_FILES")
     # Structured sheets over these limits fail the import instead of being cut short.
@@ -126,43 +160,65 @@ class Settings(BaseSettings):
     request_id_pattern: str = Field(r"^[A-Za-z0-9_-]+$", validation_alias="REQUEST_ID_PATTERN")
 
     # ---------------------------------------------------------------------------------------
-    # Ingest chunking: sizes in characters, and the embedding batch size per Jina request
+    # Ingest chunking: sizes in characters, and the embedding batch size per Vertex request
     # ---------------------------------------------------------------------------------------
     chunk_chars: int = Field(800, validation_alias="CHUNK_CHARS")
     chunk_overlap_chars: int = Field(100, validation_alias="CHUNK_OVERLAP_CHARS")
     embed_batch_size: int = Field(32, validation_alias="EMBED_BATCH_SIZE")
-    # Jina rate limits (HTTP 429): attempts per batch, and seconds to wait before the next one.
-    embed_rate_limit_attempts: int = Field(
-        3, ge=1, le=10, validation_alias="EMBED_RATE_LIMIT_ATTEMPTS"
-    )
-    embed_rate_limit_wait_s: float = Field(
-        62.0, ge=0, validation_alias="EMBED_RATE_LIMIT_WAIT_S"
-    )
     # Table files: most distinct values of one varied text column (tickers, names) on its card
     table_card_max_values: int = Field(
         10000, ge=0, le=100000, validation_alias="TABLE_CARD_MAX_VALUES"
     )
-    # Docling HybridChunker: token budget per chunk and the tokenizer model that counts tokens
-    docling_max_tokens: int = Field(512, validation_alias="DOCLING_MAX_TOKENS")
-    docling_tokenizer: str = Field(
-        "sentence-transformers/all-MiniLM-L6-v2", validation_alias="DOCLING_TOKENIZER"
+    # Layout reader: llmsherpa's self-hosted nlm-ingestor (owner, 2026-12-09).
+    # The worker posts a PDF, DOCX, PPTX, or HTML file to the ingestor and chunks the layout
+    # blocks it returns: neighboring blocks under one heading are joined up to this many characters
+    # (about 512 tokens); a table is a chunk of its own.
+    layout_ingestor_url: str = Field("http://ingestor:5001", validation_alias="LAYOUT_INGESTOR_URL")
+    layout_ingestor_timeout_s: float = Field(
+        300.0, gt=0, validation_alias="LAYOUT_INGESTOR_TIMEOUT_S"
     )
+    layout_ingestor_attempts: int = Field(
+        3, ge=1, le=6, validation_alias="LAYOUT_INGESTOR_ATTEMPTS"
+    )
+    layout_ingestor_backoff_s: float = Field(
+        2.0, gt=0, le=30, validation_alias="LAYOUT_INGESTOR_BACKOFF_S"
+    )
+    layout_chunk_chars: int = Field(2000, ge=200, validation_alias="LAYOUT_CHUNK_CHARS")
 
     # ---------------------------------------------------------------------------------------
-    # Jina: API key, the embedding and rerank models, and the embedding vector size
+    # Vertex AI embeddings and ranking (owner, 2026-12-09: replace Jina; same credentials as Gemini)
     # ---------------------------------------------------------------------------------------
-    jina_api_key: SecretStr = Field(SecretStr(""), validation_alias="JINA_API_KEY")
-    jina_embedding_model: str = Field(
-        "jina-embeddings-v5-text-small", validation_alias="JINA_EMBEDDING_MODEL"
+    embedding_model: str = Field("gemini-embedding-001", validation_alias="EMBEDDING_MODEL")
+    # Embedding models are served from a region, not from "global".
+    embedding_location: str = Field("us-central1", validation_alias="EMBEDDING_LOCATION")
+    # Vector size of the chunk index. Changing it needs a new index name and a re-embed.
+    embedding_dimension: int = Field(512, validation_alias="EMBEDDING_DIMENSION")
+    # Other embedding models a collection may be moved to (owner, 2026-12-11), as model:dimension.
+    # Moving rebuilds that collection's vectors in the background; the old ones serve until then.
+    embedding_profile_options: list[str] = Field(
+        ["gemini-embedding-001:768", "gemini-embedding-001:1536", "gemini-embedding-001:3072"],
+        validation_alias="EMBEDDING_PROFILE_OPTIONS",
     )
-    # Vector size of the chunk index. Changing it needs a new index name and a re-ingest.
-    jina_embedding_dimension: int = Field(512, validation_alias="JINA_EMBEDDING_DIMENSION")
-    jina_rerank_model: str = Field("jina-reranker-v3.5", validation_alias="JINA_RERANK_MODEL")
-    # Rerank calls hit by Jina's per-minute token limit (HTTP 429), a timeout, or a dropped
-    # connection are retried this many times in all, waiting about base, 2x base, 4x base seconds
-    # (with jitter) in between (2026-12-08: a 100k tokens/min key allows about 10 reranks/min).
+    # A rebuild that has made no progress for this long (the worker was killed) counts as failed
+    # and can be started again, resuming where it stopped.
+    embedding_migration_stale_s: int = Field(
+        900, ge=60, validation_alias="EMBEDDING_MIGRATION_STALE_S"
+    )
+    # One embedding request: its timeout, and the attempts and base wait (seconds, doubled each
+    # time, with jitter) for a rate limit (429), server error, or timeout.
+    embedding_timeout_ms: int = Field(30000, gt=0, validation_alias="EMBEDDING_TIMEOUT_MS")
+    embedding_retry_attempts: int = Field(
+        4, ge=1, le=8, validation_alias="EMBEDDING_RETRY_ATTEMPTS"
+    )
+    embedding_retry_base_s: float = Field(2.0, ge=0, validation_alias="EMBEDDING_RETRY_BASE_S")
+    # Vertex AI ranking API (Discovery Engine), called in the global location.
+    rerank_model: str = Field("semantic-ranker-default@latest", validation_alias="RERANK_MODEL")
+    # Rerank calls hit by a rate limit (HTTP 429), a timeout, or a dropped connection are retried
+    # this many times in all, waiting about base, 2x base, 4x base seconds (with jitter) between.
     rerank_retry_attempts: int = Field(4, ge=1, le=8, validation_alias="RERANK_RETRY_ATTEMPTS")
     rerank_retry_base_s: float = Field(5.0, ge=0, validation_alias="RERANK_RETRY_BASE_S")
+    # Timeout of one rerank request.
+    rerank_timeout_s: float = Field(30.0, gt=0, validation_alias="RERANK_TIMEOUT_S")
     # Gemini bills input tokens served from its prompt cache at this share of the input price
     # (0.1 for Gemini 2.5 and later). Used only to price calls in the usage log.
     gemini_cached_input_price_factor: float = Field(
@@ -184,37 +240,9 @@ class Settings(BaseSettings):
         1, ge=0, le=3, validation_alias="NEIGHBOR_CHUNKS_MULTIHOP"
     )
     neighbor_top_n: int = Field(10, ge=1, le=20, validation_alias="NEIGHBOR_TOP_N")
-    # A passage this long or longer gets no neighbors: a long (Docling) chunk holds its context.
+    # A passage this long or longer gets no neighbors: a long (layout) chunk holds its context.
     neighbor_max_passage_chars: int = Field(
         1000, ge=0, validation_alias="NEIGHBOR_MAX_PASSAGE_CHARS"
-    )
-    # Spread search (questions across several documents, 2026-12-08): candidates fetched from
-    # each ready text document. Reranking then keeps the best of them in rank order.
-    spread_candidates_per_document: int = Field(
-        8, ge=1, le=40, validation_alias="SPREAD_CANDIDATES_PER_DOCUMENT"
-    )
-
-    # ---------------------------------------------------------------------------------------
-    # OpenSearch chunk index layout. Changing any of these needs a new index name and re-ingest
-    # ---------------------------------------------------------------------------------------
-    opensearch_index_name: str = Field(
-        "chunks_jina_v5_512_v2", validation_alias="OPENSEARCH_INDEX_NAME"
-    )
-    opensearch_text_field: str = Field("text", validation_alias="OPENSEARCH_TEXT_FIELD")
-    opensearch_embedding_field: str = Field(
-        "embedding", validation_alias="OPENSEARCH_EMBEDDING_FIELD"
-    )
-    opensearch_space_type: str = Field("cosinesimil", validation_alias="OPENSEARCH_SPACE_TYPE")
-    opensearch_engine: str = Field("lucene", validation_alias="OPENSEARCH_ENGINE")
-    opensearch_hnsw_ef_construction: int = Field(
-        256, validation_alias="OPENSEARCH_HNSW_EF_CONSTRUCTION"
-    )
-    opensearch_hnsw_m: int = Field(48, validation_alias="OPENSEARCH_HNSW_M")
-    # Page size when reading every chunk of one document (summaries, graph builds).
-    opensearch_page_size: int = Field(500, ge=1, le=10_000, validation_alias="OPENSEARCH_PAGE_SIZE")
-    # Chunk IDs per delete request when old or partly written chunks are removed by ID.
-    opensearch_delete_batch: int = Field(
-        1000, ge=1, le=10_000, validation_alias="OPENSEARCH_DELETE_BATCH"
     )
 
     # ---------------------------------------------------------------------------------------
@@ -258,6 +286,18 @@ class Settings(BaseSettings):
     typesafe_router_model: str = Field("jev-latest", validation_alias="TYPESAFE_ROUTER_MODEL")
     # Answer model call timeout, in milliseconds.
     generation_timeout_ms: int = Field(30_000, validation_alias="GENERATION_TIMEOUT_MS")
+    # A Gemini call (answers, summaries, planner, table SQL, rewrites) hit by a rate limit, a
+    # server error, a Vertex 504 deadline, or a dropped connection is tried this many times in all
+    # (the SDK retries it), waiting base, 2x base, ... seconds up to the cap, with jitter.
+    generation_retry_attempts: int = Field(
+        3, ge=1, le=6, validation_alias="GENERATION_RETRY_ATTEMPTS"
+    )
+    generation_retry_base_s: float = Field(
+        1.0, gt=0, le=30, validation_alias="GENERATION_RETRY_BASE_S"
+    )
+    generation_retry_max_s: float = Field(
+        8.0, gt=0, le=60, validation_alias="GENERATION_RETRY_MAX_S"
+    )
     # USD per million tokens for the answer model. Left at 0, tokens are counted but not priced.
     gemini_input_price_per_mtok: float = Field(0.0, validation_alias="GEMINI_INPUT_PRICE_PER_MTOK")
     gemini_output_price_per_mtok: float = Field(
@@ -278,11 +318,13 @@ class Settings(BaseSettings):
     # ---------------------------------------------------------------------------------------
     # 60 is the usual RRF constant; a smaller value gives a branch's top ranks more pull.
     retrieval_rrf_k: int = Field(60, ge=1, validation_alias="RETRIEVAL_RRF_K")
-    # Vector 0.3 / keyword 0.7, rechecked 2026-12-08 (owner kept it): on 56 novel questions, gold
-    # quotes in the answer context were 87/94 at 0.3/0.7, 83/94 at 0.5/0.5, 82/94 at 0.7/0.3
-    # (single-fact questions 20, 19, 17 of 20: exact names and words favor keyword search).
-    retrieval_vector_weight: float = Field(0.3, validation_alias="RETRIEVAL_VECTOR_WEIGHT")
-    retrieval_keyword_weight: float = Field(0.7, validation_alias="RETRIEVAL_KEYWORD_WEIGHT")
+    # Vector 0.5 / keyword 0.5 (owner, 2026-12-09, Vertex embeddings and rerank): on 61 questions
+    # with 102 gold quotes, quotes in the answer context were 93 at 0.5/0.5 against 89 at 0.3/0.7
+    # and 88 at 0.7/0.3; on vague, typo-ridden rewrites of the same questions 85 against 81 and
+    # 83 (0.6/0.4: 86). Worse above 0.7 and for vector only. The 2026-12-08 check with Jina
+    # vectors favored 0.3/0.7.
+    retrieval_vector_weight: float = Field(0.5, validation_alias="RETRIEVAL_VECTOR_WEIGHT")
+    retrieval_keyword_weight: float = Field(0.5, validation_alias="RETRIEVAL_KEYWORD_WEIGHT")
     # Third branch: chunks found through the knowledge graph. Weight 0 turns the branch off
     # (no graph call at all). The multihop weight applies to questions the router marks multihop.
     retrieval_graph_weight: float = Field(0.0, ge=0, validation_alias="RETRIEVAL_GRAPH_WEIGHT")
@@ -320,7 +362,7 @@ class Settings(BaseSettings):
     # Seconds one graph build may run before the worker stops it and logs the failure.
     graph_build_timeout_s: int = Field(1200, validation_alias="GRAPH_BUILD_TIMEOUT_S")
     # Per-call timeout for a summary answer; a long summary (thousands of tokens) outlasts the
-    # 30 s generation default, times out three times, and falls back to hybrid.
+    # 30 s generation default and fails with a Vertex 504.
     summary_answer_timeout_ms: int = Field(
         120_000, ge=1000, validation_alias="SUMMARY_ANSWER_TIMEOUT_MS"
     )
@@ -355,6 +397,10 @@ class Settings(BaseSettings):
     rewrite_max_growth: int = Field(6, ge=1, le=50, validation_alias="REWRITE_MAX_GROWTH")
     # Characters of columns per table shown in the rewrite's catalog of the collection.
     catalog_column_chars: int = Field(300, ge=50, le=5000, validation_alias="CATALOG_COLUMN_CHARS")
+    # Most file names a no-evidence reply lists when it names what the collection holds.
+    no_evidence_documents: int = Field(
+        30, ge=1, le=200, validation_alias="NO_EVIDENCE_DOCUMENTS"
+    )
     # Most sub-questions the plan-and-execute pipeline runs for one question.
     plan_max_steps: int = Field(4, ge=1, le=6, validation_alias="PLAN_MAX_STEPS")
     # Most independent plan steps that run at the same time.
@@ -381,20 +427,25 @@ class Settings(BaseSettings):
     plan_synthesis_thinking_level: ThinkingLevel = Field(
         "low", validation_alias="PLAN_SYNTHESIS_THINKING_LEVEL"
     )
-    # Multi-part questions (router multihop "yes", not spread): a small model splits the question
-    # into at most QUESTION_SPLIT_MAX_PARTS short search questions; each is searched for
-    # QUESTION_PART_CANDIDATES candidates and reranked on its own, and the rankings are taken in
-    # turn with the whole question's. 2026-12-08: seven novel misses ranked 44 to past 200 for the
+    # Multihop questions (router multihop "yes"): after the first search a small model checks
+    # that the passages show every fact the question needs; a missing fact becomes a short search
+    # question (at most SUFFICIENCY_MAX_MISSING), searched for QUESTION_PART_CANDIDATES
+    # candidates and reranked on its own, and the rankings are taken in turn (owner, 2026-12-11;
+    # replaces the question split). 2026-12-08: seven novel misses ranked 44 to past 200 for the
     # whole question (under any vector/keyword weights) and 1 to 7 for the part on its own.
-    # QUESTION_SPLIT_MODEL empty means GEMINI_SUMMARY_MODEL.
-    question_split_enabled: bool = Field(True, validation_alias="QUESTION_SPLIT_ENABLED")
-    question_split_max_parts: int = Field(
-        4, ge=1, le=6, validation_alias="QUESTION_SPLIT_MAX_PARTS"
+    # Off means a multihop question is searched once. SUFFICIENCY_MODEL empty means
+    # GEMINI_SUMMARY_MODEL; each passage is shown to the check up to SUFFICIENCY_PASSAGE_CHARS.
+    sufficiency_check: bool = Field(True, validation_alias="SUFFICIENCY_CHECK")
+    sufficiency_max_missing: int = Field(
+        3, ge=1, le=6, validation_alias="SUFFICIENCY_MAX_MISSING"
     )
+    sufficiency_passage_chars: int = Field(
+        700, ge=100, le=4000, validation_alias="SUFFICIENCY_PASSAGE_CHARS"
+    )
+    sufficiency_model: str = Field("", validation_alias="SUFFICIENCY_MODEL")
     question_part_candidates: int = Field(
         20, ge=1, le=100, validation_alias="QUESTION_PART_CANDIDATES"
     )
-    question_split_model: str = Field("", validation_alias="QUESTION_SPLIT_MODEL")
     # Model that rewrites a follow-up into a question that stands on its own, before routing.
     # Empty means GEMINI_SUMMARY_MODEL. Called only when the turn has earlier messages.
     rewrite_model: str = Field("", validation_alias="REWRITE_MODEL")
@@ -407,28 +458,266 @@ class Settings(BaseSettings):
     )
     summary_thinking_level: ThinkingLevel = Field("low", validation_alias="SUMMARY_THINKING_LEVEL")
     rewrite_thinking_level: ThinkingLevel = Field("low", validation_alias="REWRITE_THINKING_LEVEL")
-    # NeMo Guardrails (app/guardrails/): a rail on each question, one on each /ask answer, and
-    # a scan of each chunk at ingest. Empty GUARDRAILS_MODEL means GEMINI_SUMMARY_MODEL.
+    # Guard rails (app/guardrails/): a TypeSafe yes/no rail on each answer (timeout
+    # GUARDRAILS_TIMEOUT_S, no retries, fails open) and a NeMo scan of each chunk at ingest
+    # (questions are checked for injection by the router). Empty GUARDRAILS_MODEL means
+    # GEMINI_SUMMARY_MODEL; it serves the chunk rail only.
     # GUARDRAILS_DOC_SCAN: "flagged" sends only chunks that match an instruction-like pattern
     # to the model rail, "all" sends every chunk. GUARDRAILS_DOC_ACTION: "wrap" keeps a risky
     # chunk but marks it as untrusted for the answer model, "exclude" drops it from answers.
     guardrails_enabled: bool = Field(True, validation_alias="GUARDRAILS_ENABLED")
-    # Question rails checked at the same time, chunks scanned at the same time at ingest, and
-    # rail verdicts kept in memory.
-    guardrails_question_workers: int = Field(
-        8, ge=1, le=64, validation_alias="GUARDRAILS_QUESTION_WORKERS"
-    )
+    # Chunks scanned at the same time at ingest, and rail verdicts kept in memory.
     guardrails_doc_concurrency: int = Field(
         8, ge=1, le=64, validation_alias="GUARDRAILS_DOC_CONCURRENCY"
     )
     guardrails_cache_size: int = Field(4000, ge=0, validation_alias="GUARDRAILS_CACHE_SIZE")
     guardrails_model: str = Field("", validation_alias="GUARDRAILS_MODEL")
+    guardrails_timeout_s: float = Field(10.0, gt=0, le=60, validation_alias="GUARDRAILS_TIMEOUT_S")
     guardrails_doc_scan: Literal["flagged", "all"] = Field(
         "flagged", validation_alias="GUARDRAILS_DOC_SCAN"
     )
     guardrails_doc_action: Literal["wrap", "exclude"] = Field(
         "wrap", validation_alias="GUARDRAILS_DOC_ACTION"
     )
+
+    # ---------------------------------------------------------------------------------------
+    # Agents (QueryMesh): reach this API only over HTTP, through src/agents/retrieval
+    # ---------------------------------------------------------------------------------------
+    # This API as the agents see it. Locally the agents run next to the API in Compose.
+    rag_base_url: HttpUrl = Field(
+        HttpUrl("http://api:8000"), validation_alias="RAG_BASE_URL"
+    )
+    # Collection a question searches when the caller names none.
+    rag_collection_id: UUID | None = Field(None, validation_alias="RAG_COLLECTION_ID")
+    rag_connect_timeout_seconds: float = Field(
+        5.0, gt=0, validation_alias="RAG_CONNECT_TIMEOUT_SECONDS"
+    )
+    # /ask runs the answer model, so reads get a generous limit.
+    rag_read_timeout_seconds: float = Field(60.0, gt=0, validation_alias="RAG_READ_TIMEOUT_SECONDS")
+    # Attempts per call, including the first. Only 429/503, connect errors, and timeouts of
+    # read-only calls are retried.
+    rag_max_attempts: int = Field(3, ge=1, le=6, validation_alias="RAG_MAX_ATTEMPTS")
+    rag_backoff_initial_seconds: float = Field(
+        0.5, gt=0, validation_alias="RAG_BACKOFF_INITIAL_SECONDS"
+    )
+    rag_backoff_max_seconds: float = Field(8.0, gt=0, validation_alias="RAG_BACKOFF_MAX_SECONDS")
+    # 20 like ANSWER_TOP_K (2026-12-10): at 8 the chunk holding the numbers of a comparison
+    # question was at rank 15 of the same search and never reached the grader.
+    rag_search_top_k: int = Field(20, ge=1, le=40, validation_alias="RAG_SEARCH_TOP_K")
+    # Cloud only: the API verifies Google ID tokens against its OAuth client ID, so that ID is
+    # the audience. The service account is the one the agents impersonate.
+    rag_id_token_audience: str = Field("", validation_alias="RAG_ID_TOKEN_AUDIENCE")
+    rag_service_account: str = Field("", validation_alias="RAG_SERVICE_ACCOUNT")
+    # The gateway refuses a request with no bearer token when this is true or in cloud mode.
+    # Off locally so the web app works without sign-in (the API then acts as the dev user).
+    gateway_require_sign_in: bool = Field(False, validation_alias="GATEWAY_REQUIRE_SIGN_IN")
+
+    arxiv_api_url: HttpUrl = Field(
+        HttpUrl("https://export.arxiv.org/api/query"), validation_alias="ARXIV_API_URL"
+    )
+    # PDFs are fetched from here by versioned ID, never from links inside the feed.
+    arxiv_pdf_base_url: HttpUrl = Field(
+        HttpUrl("https://arxiv.org/pdf/"), validation_alias="ARXIV_PDF_BASE_URL"
+    )
+    # Categories the daily run fetches, e.g. ["cs.CL", "cs.IR"] (JSON list in the env var).
+    arxiv_categories: list[ArxivCategory] = Field(
+        default_factory=lambda: ["cs.CL"], min_length=1, validation_alias="ARXIV_CATEGORIES"
+    )
+    # arXiv's terms allow one request every 3 seconds. Applies to the API and PDF downloads.
+    arxiv_min_interval_seconds: float = Field(
+        3.0, ge=3.0, validation_alias="ARXIV_MIN_INTERVAL_SECONDS"
+    )
+    arxiv_connect_timeout_seconds: float = Field(
+        10.0, gt=0, validation_alias="ARXIV_CONNECT_TIMEOUT_SECONDS"
+    )
+    arxiv_read_timeout_seconds: float = Field(
+        60.0, gt=0, validation_alias="ARXIV_READ_TIMEOUT_SECONDS"
+    )
+    arxiv_max_attempts: int = Field(4, ge=1, le=6, validation_alias="ARXIV_MAX_ATTEMPTS")
+    arxiv_backoff_initial_seconds: float = Field(
+        3.0, gt=0, validation_alias="ARXIV_BACKOFF_INITIAL_SECONDS"
+    )
+    arxiv_backoff_max_seconds: float = Field(
+        60.0, gt=0, validation_alias="ARXIV_BACKOFF_MAX_SECONDS"
+    )
+    # Entries per API page (arXiv allows up to 2000; smaller pages fail less).
+    arxiv_page_size: int = Field(100, ge=1, le=2000, validation_alias="ARXIV_PAGE_SIZE")
+    # How far back a run looks for new or updated papers.
+    arxiv_lookback_days: int = Field(90, ge=1, validation_alias="ARXIV_LOOKBACK_DAYS")
+    # Papers ingested per run, across all categories.
+    max_papers_per_run: int = Field(50, ge=1, validation_alias="MAX_PAPERS_PER_RUN")
+    # Larger PDFs are skipped and recorded as failed.
+    arxiv_pdf_max_bytes: int = Field(
+        50 * 1024 * 1024, ge=1024, validation_alias="ARXIV_PDF_MAX_BYTES"
+    )
+
+    # Per-question caps, enforced by the agents' shared middleware.
+    agent_max_steps: int = Field(14, ge=1, validation_alias="AGENT_MAX_STEPS")
+    # Stop questions that carry an order for the assistant (prompt injection) before any model call.
+    agent_injection_screen: bool = Field(True, validation_alias="AGENT_INJECTION_SCREEN")
+    # Mask emails, phone and card numbers, SSNs, IPs, and pasted keys in a question (RAG routes
+    # and the QueryMesh gateway) before any model, search, cache, history, or Langfuse sees it.
+    mask_pii: bool = Field(True, validation_alias="MASK_PII")
+    # When a Gemini call fails for a passing reason (429, 5xx, timeout) after the SDK's retries,
+    # try the other model once: the answer model and the small model back each other up. The
+    # RAG's eval judge never falls back, so its grades stay comparable.
+    model_fallback: bool = Field(True, validation_alias="MODEL_FALLBACK")
+    agent_max_tool_calls: int = Field(20, ge=1, validation_alias="AGENT_MAX_TOOL_CALLS")
+    agent_max_cost_usd: float = Field(0.50, gt=0, validation_alias="AGENT_MAX_COST_USD")
+    # The gateway's exact-match answer cache in Redis (milestone 5): seconds an answer is kept
+    # (0 turns it off; at most a day, which is also how long cited passage text stays in Redis),
+    # seconds to wait for Redis before answering uncached, and the key prefix.
+    agent_cache_ttl_seconds: int = Field(
+        3600, ge=0, le=86400, validation_alias="AGENT_CACHE_TTL_SECONDS"
+    )
+    agent_cache_timeout_seconds: float = Field(
+        1.0, gt=0, validation_alias="AGENT_CACHE_TIMEOUT_SECONDS"
+    )
+    agent_cache_prefix: str = Field(
+        "qm:answer:", min_length=1, validation_alias="AGENT_CACHE_PREFIX"
+    )
+    # Passages quoted in an agent answer, and characters of each.
+    agent_answer_max_passages: int = Field(
+        3, ge=1, le=10, validation_alias="AGENT_ANSWER_MAX_PASSAGES"
+    )
+    agent_answer_snippet_chars: int = Field(
+        400, ge=50, validation_alias="AGENT_ANSWER_SNIPPET_CHARS"
+    )
+    # Graded research loop (milestone 3): rewrites after a grade that says "not enough", the
+    # models of its three calls (empty: the small model for grader and rewrite, the answer model
+    # for the answer), their output cap, how much of a passage the grader reads, the longest
+    # rewritten query, and LangGraph's step backstop behind the caps above.
+    agent_max_rewrites: int = Field(2, ge=0, le=5, validation_alias="AGENT_MAX_REWRITES")
+    agent_grader_model: str = Field("", validation_alias="AGENT_GRADER_MODEL")
+    agent_answer_model: str = Field("", validation_alias="AGENT_ANSWER_MODEL")
+    agent_max_output_tokens: int = Field(
+        2048, ge=256, validation_alias="AGENT_MAX_OUTPUT_TOKENS"
+    )
+    # The grader keeps at most this many passages, best retrieval rank first (owner, 2026-12-11:
+    # it kept 46 of 46 on a broad question, so grading filtered nothing and the prompt grew).
+    agent_max_kept_passages: int = Field(
+        12, ge=1, validation_alias="AGENT_MAX_KEPT_PASSAGES"
+    )
+    agent_grade_passage_chars: int = Field(
+        1500, ge=200, validation_alias="AGENT_GRADE_PASSAGE_CHARS"
+    )
+    agent_rewrite_max_chars: int = Field(
+        300, ge=50, validation_alias="AGENT_REWRITE_MAX_CHARS"
+    )
+    agent_recursion_limit: int = Field(40, ge=5, validation_alias="AGENT_RECURSION_LIMIT")
+    # Discovery in the loop (milestone 4): searches of arXiv per question (0 turns it off), the
+    # papers one question may add to the collection, and the search hits looked at to find them.
+    agent_max_discoveries: int = Field(1, ge=0, le=3, validation_alias="AGENT_MAX_DISCOVERIES")
+    agent_max_new_papers: int = Field(5, ge=1, le=20, validation_alias="AGENT_MAX_NEW_PAPERS")
+    agent_discovery_candidates: int = Field(
+        15, ge=1, le=100, validation_alias="AGENT_DISCOVERY_CANDIDATES"
+    )
+    # Background ingestion (2026-12-10): papers questions may queue per day (0 stops queueing),
+    # seconds between runs of the ingest task, and how long a claimed paper may stay "ingesting"
+    # before the next run takes it again (a crashed run).
+    agent_max_queued_per_day: int = Field(
+        20, ge=0, validation_alias="AGENT_MAX_QUEUED_PER_DAY"
+    )
+    # Most arXiv papers QueryMesh holds in one collection (in the RAG, queued, or ingesting;
+    # owner, 2026-12-11): past it nothing more is queued. Papers uploaded by hand do not count.
+    agent_max_papers_per_collection: int = Field(
+        200, ge=1, validation_alias="AGENT_MAX_PAPERS_PER_COLLECTION"
+    )
+    agent_queue_poll_seconds: float = Field(
+        60.0, gt=0, validation_alias="AGENT_QUEUE_POLL_SECONDS"
+    )
+    agent_queue_stale_seconds: float = Field(
+        3600.0, gt=0, validation_alias="AGENT_QUEUE_STALE_SECONDS"
+    )
+    # Ingestion agent (milestone 2): seconds between checks of an ingest job, and how long one
+    # paper's job may run before the agent reports it as timed out.
+    agent_ingest_poll_seconds: float = Field(
+        2.0, gt=0, validation_alias="AGENT_INGEST_POLL_SECONDS"
+    )
+    agent_ingest_timeout_seconds: float = Field(
+        900.0, gt=0, validation_alias="AGENT_INGEST_TIMEOUT_SECONDS"
+    )
+    # Seconds to wait when the agents open their registry connection.
+    agent_db_connect_timeout_seconds: int = Field(
+        10, ge=1, validation_alias="AGENT_DB_CONNECT_TIMEOUT_SECONDS"
+    )
+    # QueryMesh conversation memory (owner, 2026-12-11), kept in the checkpointer: the last
+    # AGENT_HISTORY_TURNS question-and-answer pairs word for word (each answer cut at
+    # AGENT_HISTORY_ANSWER_CHARS), older ones folded by the small model into a rolling summary of
+    # at most AGENT_SUMMARY_MAX_WORDS words. 0 turns turns memory off. Needs AGENT_CHECKPOINTS.
+    agent_history_turns: int = Field(3, ge=0, validation_alias="AGENT_HISTORY_TURNS")
+    agent_history_answer_chars: int = Field(
+        600, ge=100, validation_alias="AGENT_HISTORY_ANSWER_CHARS"
+    )
+    agent_summary_max_words: int = Field(120, ge=20, validation_alias="AGENT_SUMMARY_MAX_WORDS")
+    # Per-user request limits per minute (owner, 2026-12-11; 0 = no limit): routes that answer a
+    # question (search, ask, chat) and routes that upload or index documents. Counted in Redis;
+    # Redis trouble lets the request through. The prefix and the Redis timeout (seconds).
+    rate_limit_questions_per_minute: int = Field(
+        30, ge=0, validation_alias="RATE_LIMIT_QUESTIONS_PER_MINUTE"
+    )
+    rate_limit_uploads_per_minute: int = Field(
+        30, ge=0, validation_alias="RATE_LIMIT_UPLOADS_PER_MINUTE"
+    )
+    rate_limit_prefix: str = Field("rl", validation_alias="RATE_LIMIT_PREFIX")
+    rate_limit_timeout_s: float = Field(0.5, gt=0, validation_alias="RATE_LIMIT_TIMEOUT_S")
+
+    # Collection retention (owner, 2026-12-11): a collection is kept this many days from its
+    # creation, then the worker's daily task deletes it with all its data. 0 keeps them forever.
+    collection_retention_days: int = Field(60, ge=0, validation_alias="COLLECTION_RETENTION_DAYS")
+    # QueryMesh run-state checkpoints (owner, 2026-12-09): the gateway saves each question's graph
+    # state per step in the `agents` schema (AGENT_CHECKPOINTS=false turns it off). A checkpoint
+    # holds the question and passages, so a run older than AGENT_CHECKPOINT_TTL_DAYS is deleted by
+    # the scheduler. The pool is the connections the saver may open.
+    agent_checkpoints: bool = Field(True, validation_alias="AGENT_CHECKPOINTS")
+    agent_checkpoint_ttl_days: int = Field(
+        7, ge=1, validation_alias="AGENT_CHECKPOINT_TTL_DAYS"
+    )
+    agent_checkpoint_pool_size: int = Field(
+        4, ge=1, validation_alias="AGENT_CHECKPOINT_POOL_SIZE"
+    )
+    # Supervisor and workers (milestone 4). AGENT_WORKERS: "local" runs the five workers inside
+    # the calling process (the CLI, evals, tests); "remote" calls them as services over MCP, and
+    # they call each other over A2A. AGENT_WORKER_URLS is the one registry of where each worker
+    # listens (JSON; Compose overrides the hosts). The timeouts bound one MCP tool call and one
+    # A2A hop; connecting gets its own short limit. AGENT_LOOKUP_ROUTE is the supervisor's
+    # classification of a question (one small-model call): a lookup or a summary goes to the
+    # RAG's own answer, a multihop question runs the loop with a checked search, the rest runs
+    # the loop (on since 2026-12-11, owner; set it false to skip the call).
+    agent_workers: Literal["local", "remote"] = Field("local", validation_alias="AGENT_WORKERS")
+    agent_worker_urls: dict[str, str] = Field(
+        default={
+            "retrieval": "http://127.0.0.1:8201", "grader": "http://127.0.0.1:8202",
+            "synthesizer": "http://127.0.0.1:8203", "discovery": "http://127.0.0.1:8204",
+            "ingestion": "http://127.0.0.1:8205",
+        },
+        validation_alias="AGENT_WORKER_URLS",
+    )
+    agent_worker_timeout_seconds: float = Field(
+        180.0, gt=0, validation_alias="AGENT_WORKER_TIMEOUT_SECONDS"
+    )
+    agent_peer_timeout_seconds: float = Field(
+        120.0, gt=0, validation_alias="AGENT_PEER_TIMEOUT_SECONDS"
+    )
+    agent_worker_connect_timeout_seconds: float = Field(
+        5.0, gt=0, validation_alias="AGENT_WORKER_CONNECT_TIMEOUT_SECONDS"
+    )
+    # A call that could not connect to a worker (down, restarting) is tried again: attempts in
+    # all, and the doubling wait between them (first wait, longest wait). A call that reached the
+    # worker and then timed out is never repeated.
+    agent_worker_max_attempts: int = Field(
+        3, ge=1, le=6, validation_alias="AGENT_WORKER_MAX_ATTEMPTS"
+    )
+    agent_worker_backoff_initial_seconds: float = Field(
+        1.0, gt=0, validation_alias="AGENT_WORKER_BACKOFF_INITIAL_SECONDS"
+    )
+    agent_worker_backoff_max_seconds: float = Field(
+        8.0, gt=0, validation_alias="AGENT_WORKER_BACKOFF_MAX_SECONDS"
+    )
+    agent_lookup_route: bool = Field(True, validation_alias="AGENT_LOOKUP_ROUTE")
+    # Daily arXiv fetch (Celery beat in the agents scheduler): hour and minute in UTC.
+    arxiv_daily_hour_utc: int = Field(3, ge=0, le=23, validation_alias="ARXIV_DAILY_HOUR_UTC")
+    arxiv_daily_minute_utc: int = Field(0, ge=0, le=59, validation_alias="ARXIV_DAILY_MINUTE_UTC")
 
     @property
     def is_cloud(self) -> bool:

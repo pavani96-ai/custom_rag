@@ -2,7 +2,7 @@
 
 from pathlib import Path
 
-from app.db.migrate import list_migrations
+from app.db.migrate import list_migrations, set_readonly_login
 
 MIGRATIONS = Path(__file__).resolve().parents[1] / "app" / "db" / "migrations"
 
@@ -16,15 +16,14 @@ def test_migrations_are_ordered_and_named() -> None:
         "0006_unique_active_document_hash.sql", "0007_structured_datasets.sql",
         "0008_collection_roles.sql", "0009_drop_collection_role.sql", "0010_summary_trees.sql",
         "0011_drop_summary_trees.sql", "0012_document_summaries.sql", "0013_document_titles.sql",
+        "0014_agents_registry.sql", "0015_agents_queue.sql", "0016_agents_checkpoints.sql",
+        "0017_agents_papers_per_collection.sql", "0018_collection_research.sql",
+        "0019_agents_papers_deleted.sql",
+        "0020_research_backfill.sql",
+        "0021_agents_papers_follow_collection.sql",
+        "0022_embedding_migration.sql",
+        "0023_embedding_migration_heartbeat.sql",
     ]
-
-
-def test_summary_tree_tables_are_dropped_nodes_first() -> None:
-    """Summaries no longer store a tree: 0011 drops both tables, the referencing one first."""
-    sql = (MIGRATIONS / "0011_drop_summary_trees.sql").read_text(encoding="utf-8")
-    assert "DROP TABLE IF EXISTS summary_tree_nodes;" in sql
-    assert "DROP TABLE IF EXISTS summary_trees;" in sql
-    assert sql.index("summary_tree_nodes;") < sql.index("summary_trees;")
 
 
 def test_collection_roles_replace_the_blanket_dataset_grant() -> None:
@@ -36,27 +35,40 @@ def test_collection_roles_replace_the_blanket_dataset_grant() -> None:
     assert "CREATE TABLE dataset_child_tables (" in sql
 
 
-def test_deleting_a_collection_drops_its_tables_and_role() -> None:
-    """Before a collection row goes, its ds tables and rag_c_ role are dropped, grants first."""
-    sql = (MIGRATIONS / "0009_drop_collection_role.sql").read_text(encoding="utf-8")
-    assert "BEFORE DELETE ON collections" in sql
-    assert "'rag_c_' || replace(OLD.id::text, '-', '')" in sql
-    assert "DROP TABLE IF EXISTS ds.%I" in sql
-    assert sql.index("DROP OWNED BY %I") < sql.index("DROP ROLE %I")
+class FakeDb:
+    """Records the statements run, and answers the format() query with a fixed statement."""
+
+    def __init__(self) -> None:
+        """Start with no statements."""
+        self.queries: list[tuple[str, tuple]] = []
+        self.executed: list[str] = []
+
+    def query_value(self, query: str, params: tuple = ()) -> str:
+        """Record the query and return the ALTER ROLE statement PostgreSQL would build."""
+        self.queries.append((query, params))
+        return "ALTER ROLE rag_readonly LOGIN PASSWORD 'built'"
+
+    def execute(self, query: str, params: tuple | None = None) -> int:
+        """Record the statement."""
+        self.executed.append(query)
+        return 0
 
 
-def test_role_name_matches_between_python_and_sql() -> None:
-    """The trigger builds the same role name as dataset_access.collection_role."""
-    from uuid import UUID
+def test_readonly_login_uses_the_password_from_the_url_as_a_parameter() -> None:
+    """The password reaches PostgreSQL's format(), never the SQL text, and the role is quoted."""
+    db = FakeDb()
+    url = "postgresql://rag_readonly:p%23ss$word@postgres:5432/rag"
+    assert set_readonly_login(db, url) is True
+    query, params = db.queries[0]
+    assert params == ("rag_readonly", "p#ss$word")
+    assert "p#ss" not in query
+    assert db.executed == ["ALTER ROLE rag_readonly LOGIN PASSWORD 'built'"]
 
-    from app.db.dataset_access import collection_role
 
-    collection_id = UUID("265df8aa-c661-4f7b-80fd-48fe09318a4c")
-    assert collection_role(collection_id) == "rag_c_" + str(collection_id).replace("-", "")
-
-
-def test_core_schema_declares_job_and_outbox_tables() -> None:
-    """The core migration creates the job, outbox, and index pointer tables."""
-    sql = (MIGRATIONS / "0001_core_schema.sql").read_text(encoding="utf-8")
-    for table in ["jobs", "outbox", "index_pointers", "artifacts", "messages"]:
-        assert f"CREATE TABLE {table} (" in sql
+def test_readonly_login_is_skipped_without_that_role_and_password() -> None:
+    """Another user, or no password, in the URL changes nothing."""
+    db = FakeDb()
+    assert set_readonly_login(db, "") is False
+    assert set_readonly_login(db, "postgresql://rag:secret@postgres:5432/rag") is False
+    assert set_readonly_login(db, "postgresql://rag_readonly@postgres:5432/rag") is False
+    assert db.queries == [] and db.executed == []

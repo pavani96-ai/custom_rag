@@ -5,11 +5,14 @@ from typing import Any
 import pytest
 
 from app.api import answer_pipeline, question_router
+from app.rag.memory import memory
+from app.rag.routing import classifier
 from app.rag.services import hybrid_pipeline, multistep_pipeline, sql_pipeline, summary_pipeline
+from app.rag.structured import table_query
 
 ROUTE_MODULES = (
     question_router, answer_pipeline, hybrid_pipeline, sql_pipeline, summary_pipeline,
-    multistep_pipeline,
+    multistep_pipeline, classifier, memory, table_query,
 )
 
 

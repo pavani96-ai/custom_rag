@@ -1,4 +1,4 @@
-"""Index one document: parse, chunk, embed, write to OpenSearch, then mark it ready or failed.
+"""Index one document: parse, chunk, embed, write to Neo4j, then mark it ready or failed.
 
 Table files (CSV, XLSX, XLS, JSON) are stored as typed tables in PostgreSQL plus a few table-card
 chunks for search, never their rows, never summaries or the graph (owner, 2026-12-07). Their
@@ -8,39 +8,23 @@ questions are answered by the table routes.
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 
-from llama_index.core import StorageContext, VectorStoreIndex
 from llama_index.core.schema import TextNode
-from opensearchpy import OpenSearch
 
 from app.config.settings import Settings
 from app.db.database import Db
 from app.db.jobs import record_failure, record_success, set_status
 from app.guardrails.scan import InjectionScanner
-from app.observability import get_logger
+from app.observability.logs import get_logger
 from app.observability.metrics import record_ingest_path
 from app.observability.tracing import record_step, timed_stage
-from app.rag.ingestion.titles import document_title, section_kind, title_text
+from app.rag.ingestion.titles import document_title, embedded_title, section_kind, title_text
 from app.rag.providers.document_ai import OCR_MIME_TYPES, ocr_pages
 from app.rag.providers.embedder import Embedder
-from app.rag.providers.llm import JinaLlamaEmbedding
-from app.rag.services.ingest_pipeline import (
-    Chunk,
-    build_chunks,
-    build_docling_chunks,
-    build_table_card_chunks,
-    extract_pages,
-    uses_docling,
-)
+from app.rag.services import ingest_pipeline
+from app.rag.storage.chunk_store import ChunkStore, chunk_row
 from app.rag.storage.document_storage import ObjectStorage
-from app.rag.storage.vectorstore import (
-    build_vector_store,
-    count_chunks,
-    delete_chunk_ids,
-    delete_document_chunks,
-    load_all_chunks,
-)
+from app.rag.structured.table_cards import table_cards
 from app.rag.structured.table_ingest import index_tables, is_table_file
-from app.rag.structured.table_query import table_cards
 
 logger = get_logger(__name__)
 
@@ -58,33 +42,37 @@ class IndexJob:
 
 
 def index_document(
-    *, db: Db, storage: ObjectStorage, embedder: Embedder, search: OpenSearch,
+    *, db: Db, storage: ObjectStorage, embedder: Embedder, store: ChunkStore,
     job: IndexJob, settings: Settings,
 ) -> int:
     """Run the full indexing steps for one document and return its chunk count."""
-    reused = _reuse_ready_index(db, search, job, settings)
+    reused = _reuse_ready_index(db, store, job, settings)
     if reused is not None:
         return reused
 
     set_status(db, job.job_id, job.document_id, "running")
     if is_table_file(job.storage_key):
-        return _run_table_steps(db, storage, embedder, search, job, settings)
-    return _run_steps(db, storage, embedder, search, job, settings)
+        return _run_table_steps(db, storage, embedder, store, job, settings)
+    return _run_steps(db, storage, embedder, store, job, settings)
 
 
 def _run_steps(
-    db: Db, storage: ObjectStorage, embedder: Embedder, search: OpenSearch,
+    db: Db, storage: ObjectStorage, embedder: Embedder, store: ChunkStore,
     job: IndexJob, settings: Settings,
 ) -> int:
     """Load, chunk, embed, and write one document, then record success or failure."""
     try:
-        pages, chunks, reader = _readable_chunks(storage.load(job.storage_key), job, settings)
+        data = storage.load(job.storage_key)
+        pages, chunks, reader = _readable_chunks(data, job, settings)
         if not chunks:
             record_ingest_path("no_text")
             _record_no_text(db, job, pages)
             return 0
-        title = _title(db, job, chunks, settings)
-        _replace_chunks(embedder, search, chunks, job, settings, title)
+        if reader != "ocr" and _is_scanned(job.storage_key, pages, chunks, settings):
+            _record_scanned(db, job, pages, chunks)
+            return 0
+        title = _title(db, job, chunks, data, settings)
+        _replace_chunks(embedder, store, chunks, job, settings, title)
     except Exception:
         logger.exception("index_failed", job_id=job.job_id, document_id=job.document_id)
         record_failure(db, job.job_id, job.document_id)
@@ -96,7 +84,7 @@ def _run_steps(
 
 
 def _run_table_steps(
-    db: Db, storage: ObjectStorage, embedder: Embedder, search: OpenSearch,
+    db: Db, storage: ObjectStorage, embedder: Embedder, store: ChunkStore,
     job: IndexJob, settings: Settings,
 ) -> int:
     """Store a table file's sheets as typed tables and index a table card per sheet.
@@ -110,11 +98,11 @@ def _run_table_steps(
         data = storage.load(job.storage_key)
         tables = _index_tables(db, data, job, settings)
         if not tables:
-            _clear_old_chunks(search, job, settings)
+            _clear_old_chunks(store, job, settings)
             record_failure(db, job.job_id, job.document_id, TABLE_EMPTY)
             return 0
         chunks = _table_card_chunks(db, job, settings)
-        _replace_chunks(embedder, search, chunks, job, settings, job.filename)
+        _replace_chunks(embedder, store, chunks, job, settings, job.filename)
     except ValueError as error:
         logger.warning("index_table_unreadable", job_id=job.job_id, error=str(error))
         record_failure(db, job.job_id, job.document_id, TABLE_UNREADABLE.format(error=error))
@@ -128,14 +116,14 @@ def _run_table_steps(
     return len(chunks)
 
 
-def _table_card_chunks(db: Db, job: IndexJob, settings: Settings) -> list[Chunk]:
+def _table_card_chunks(db: Db, job: IndexJob, settings: Settings) -> list[ingest_pipeline.Chunk]:
     """Write the stored sheets' table cards as search chunks."""
     with timed_stage("table_cards"):
         cards = table_cards(
             db, job.document_id, job.filename, settings.table_card_max_values,
             settings.chunk_chars,
         )
-        chunks = build_table_card_chunks(job.document_id, cards)
+        chunks = ingest_pipeline.build_table_card_chunks(job.document_id, cards)
         record_step(output={"sheets": len(cards), "chunks": len(chunks)})
     return chunks
 
@@ -146,6 +134,34 @@ NO_TEXT_MESSAGE = (
     "No text could be read from this file. Handwritten or image-only pages need OCR "
     "that is not set up yet."
 )
+SCANNED_MESSAGE = (
+    "This file has scanned pages ({empty} of {pages} have no readable text). Scanned documents "
+    "are not supported yet; upload a version with selectable text."
+)
+
+
+def _empty_pages(pages: int, chunks: list[ingest_pipeline.Chunk]) -> int:
+    """Return how many of the document's pages have no chunk, so no readable text."""
+    return max(0, pages - len({chunk.page for chunk in chunks}))
+
+
+def _is_scanned(
+    storage_key: str, pages: int, chunks: list[ingest_pipeline.Chunk], settings: Settings
+) -> bool:
+    """Return True when a PDF read by a text reader has too many pages with no text."""
+    if _suffix(storage_key) != ".pdf" or pages < 1:
+        return False
+    return _empty_pages(pages, chunks) / pages > settings.scanned_pages_max_share
+
+
+def _record_scanned(
+    db: Db, job: IndexJob, pages: int, chunks: list[ingest_pipeline.Chunk]
+) -> None:
+    """Mark a PDF with scanned pages failed, so no answer covers only part of it."""
+    empty = _empty_pages(pages, chunks)
+    logger.warning("index_scanned", job_id=job.job_id, document_id=job.document_id, pages=pages)
+    message = SCANNED_MESSAGE.format(empty=empty, pages=pages)
+    record_failure(db, job.job_id, job.document_id, message)
 
 
 def _record_no_text(db: Db, job: IndexJob, pages: int) -> None:
@@ -155,7 +171,7 @@ def _record_no_text(db: Db, job: IndexJob, pages: int) -> None:
 
 
 def _reuse_ready_index(
-    db: Db, search: OpenSearch, job: IndexJob, settings: Settings
+    db: Db, store: ChunkStore, job: IndexJob, settings: Settings
 ) -> int | None:
     """Return the existing chunk count when a ready document is already indexed, else None.
 
@@ -167,7 +183,7 @@ def _reuse_ready_index(
         return None
     if is_table_file(job.storage_key) and not _has_tables(db, document_id):
         return None
-    chunk_count = count_chunks(search, document_id, settings)
+    chunk_count = store.count(document_id)
     if not chunk_count:
         return None
     set_status(db, job_id, document_id, "succeeded")
@@ -185,7 +201,7 @@ def _has_tables(db: Db, document_id: str) -> bool:
 
 def _load_chunks(
     data: bytes, storage_key: str, document_id: str, settings: Settings
-) -> tuple[int, list[Chunk], str]:
+) -> tuple[int, list[ingest_pipeline.Chunk], str]:
     """Return the page count, chunks, and reader name of the stored original's bytes."""
     suffix = PurePosixPath(storage_key).suffix
     with timed_stage("parse_document"):
@@ -197,46 +213,40 @@ def _load_chunks(
 
 def _parsed(
     data: bytes, suffix: str, document_id: str, settings: Settings
-) -> tuple[int, list[Chunk], str]:
-    """Chunk with Docling when it reads the type; the plain reader only when Docling cannot.
+) -> tuple[int, list[ingest_pipeline.Chunk], str]:
+    """Chunk with the layout ingestor when it reads the type; the plain reader for the rest.
 
-    Docling failing, or reading no text from a file Document AI cannot OCR, counts as "cannot",
-    and so does a .txt with no Markdown headings (Docling would find no structure in it).
-    A PDF or image with no text is left empty here, so it goes to Document AI.
+    The ingestor failing counts as "cannot" and falls back to the plain reader. An image has no
+    text layer, and a PDF it reads no text from is a scan: both are left empty here, so they go
+    to Document AI.
     """
-    if not uses_docling(suffix, data):
+    kind = suffix.lower()
+    if kind in OCR_MIME_TYPES and kind != ".pdf":
+        return 0, [], "plain"
+    if not ingest_pipeline.uses_layout_reader(suffix):
         return (*_plain_chunks(data, suffix, document_id, settings), "plain")
     try:
-        pages, chunks = build_docling_chunks(document_id, data, suffix, settings)
-    except (RuntimeError, ValueError, OSError) as error:  # Docling's errors are RuntimeErrors
-        logger.warning("docling_fallback", suffix=suffix, error_type=type(error).__name__)
-        return _after_docling_error(data, suffix, document_id, settings)
-    if chunks or suffix.lower() in OCR_MIME_TYPES:
-        return pages, chunks, "docling"
+        pages, chunks = ingest_pipeline.build_layout_chunks(document_id, data, suffix, settings)
+    except (RuntimeError, ValueError, OSError) as error:  # LayoutIngestorError is a RuntimeError
+        logger.warning("layout_fallback", suffix=suffix, error_type=type(error).__name__)
+        return (*_plain_chunks(data, suffix, document_id, settings), "layout_fallback")
+    if chunks or kind in OCR_MIME_TYPES:
+        return pages, chunks, "layout"
     return (*_plain_chunks(data, suffix, document_id, settings), "plain")
-
-
-def _after_docling_error(
-    data: bytes, suffix: str, document_id: str, settings: Settings
-) -> tuple[int, list[Chunk], str]:
-    """Read a file Docling failed on: an image goes to Document AI, others to the plain reader."""
-    if suffix.lower() in OCR_MIME_TYPES and suffix.lower() != ".pdf":
-        return 0, [], "docling_fallback"
-    return (*_plain_chunks(data, suffix, document_id, settings), "docling_fallback")
 
 
 def _plain_chunks(
     data: bytes, suffix: str, document_id: str, settings: Settings
-) -> tuple[int, list[Chunk]]:
+) -> tuple[int, list[ingest_pipeline.Chunk]]:
     """Read the file with SimpleDirectoryReader and split it with SentenceSplitter."""
-    text_pages = extract_pages(data, suffix)
-    return len(text_pages), build_chunks(document_id, text_pages, settings)
+    text_pages = ingest_pipeline.extract_pages(data, suffix)
+    return len(text_pages), ingest_pipeline.build_chunks(document_id, text_pages, settings)
 
 
 def _readable_chunks(
     data: bytes, job: IndexJob, settings: Settings
-) -> tuple[int, list[Chunk], str]:
-    """Return the page count, chunks, and reader name (docling, plain, or ocr) of a document.
+) -> tuple[int, list[ingest_pipeline.Chunk], str]:
+    """Return the page count, chunks, and reader name (layout, plain, or ocr) of a document.
 
     A PDF or image that the first reader finds no text in goes to Document AI when it is set up.
     """
@@ -248,8 +258,9 @@ def _readable_chunks(
 
 
 def _ocr_enabled(storage_key: str, settings: Settings) -> bool:
-    """Return True when a PDF or image can go to Document AI, which needs a configured processor."""
-    return _suffix(storage_key) in OCR_MIME_TYPES and bool(settings.document_ai_processor_id)
+    """Return True when a PDF or image can go to Document AI: OCR_ENABLED and a processor ID."""
+    configured = settings.ocr_enabled and bool(settings.document_ai_processor_id)
+    return configured and _suffix(storage_key) in OCR_MIME_TYPES
 
 
 def _suffix(storage_key: str) -> str:
@@ -259,25 +270,25 @@ def _suffix(storage_key: str) -> str:
 
 def _ocr_chunks(
     data: bytes, storage_key: str, document_id: str, settings: Settings
-) -> tuple[int, list[Chunk]]:
+) -> tuple[int, list[ingest_pipeline.Chunk]]:
     """Read a scanned PDF's or an image's pages with Document AI and chunk the text."""
     logger.info("index_ocr_started", document_id=document_id)
     with timed_stage("ocr_document"):
         pages = ocr_pages(data, settings, OCR_MIME_TYPES[_suffix(storage_key)])
-        chunks = build_chunks(document_id, pages, settings)
+        chunks = ingest_pipeline.build_chunks(document_id, pages, settings)
         record_step(output={"pages": len(pages), "chunks": len(chunks)})
     return len(pages), chunks
 
 
-def _clear_old_chunks(search: OpenSearch, job: IndexJob, settings: Settings) -> None:
+def _clear_old_chunks(store: ChunkStore, job: IndexJob, settings: Settings) -> None:
     """Remove every chunk of the document (a table file that now has no tables)."""
     with timed_stage("clear_old_chunks"):
-        deleted = delete_document_chunks(search, job.document_id, settings)
+        deleted = store.delete_document(job.document_id)
         record_step(output={"deleted": deleted})
 
 
 def _replace_chunks(
-    embedder: Embedder, search: OpenSearch, chunks: list[Chunk], job: IndexJob,
+    embedder: Embedder, store: ChunkStore, chunks: list[ingest_pipeline.Chunk], job: IndexJob,
     settings: Settings, title: str,
 ) -> None:
     """Write the new chunks, then delete the earlier run's chunks they replace.
@@ -287,59 +298,71 @@ def _replace_chunks(
     unchanged chunk is overwritten in place. If writing fails, the new chunks that were not
     there before are deleted, which leaves the earlier run's chunks as they were.
     """
-    old = {chunk_id for chunk_id, _ in load_all_chunks(search, job.document_id, settings)}
+    old = {chunk_id for chunk_id, _ in store.all_chunks(job.document_id)}
     new = {chunk.chunk_id for chunk in chunks}
     try:
-        _write_chunks(embedder, search, chunks, job, settings, title)
+        _write_chunks(embedder, store, chunks, job, settings, title)
     except Exception:
-        _undo_new_chunks(search, new - old, job, settings)
+        _undo_new_chunks(store, new - old, job)
         raise
     with timed_stage("clear_old_chunks"):
-        deleted = delete_chunk_ids(search, old - new, settings)
+        deleted = store.delete_ids(old - new)
         record_step(output={"deleted": deleted})
 
 
-def _undo_new_chunks(
-    search: OpenSearch, chunk_ids: set[str], job: IndexJob, settings: Settings
-) -> None:
+def _undo_new_chunks(store: ChunkStore, chunk_ids: set[str], job: IndexJob) -> None:
     """Delete chunks a failed write may have added. A failure here is logged, not raised."""
     try:
-        deleted = delete_chunk_ids(search, chunk_ids, settings)
+        deleted = store.delete_ids(chunk_ids)
     except Exception:
         logger.exception("index_undo_failed", job_id=job.job_id, document_id=job.document_id)
         return
     logger.warning("index_write_undone", job_id=job.job_id, deleted=deleted)
 
 
-def _title(db: Db, job: IndexJob, chunks: list[Chunk], settings: Settings) -> str:
-    """Return the document's title, read from its first chunks (stored, so read once)."""
+def _title(
+    db: Db, job: IndexJob, chunks: list[ingest_pipeline.Chunk], data: bytes, settings: Settings
+) -> str:
+    """Return the document's title: the file's own metadata title, else read from its chunks."""
     with timed_stage("title_extract"):
         texts = [title_text(chunk.text, chunk.headings) for chunk in chunks]
-        return document_title(db, job.document_id, texts, settings)
+        embedded = embedded_title(data, PurePosixPath(job.storage_key).suffix)
+        return document_title(db, job.document_id, texts, settings, embedded)
 
 
 def _write_chunks(
-    embedder: Embedder, search: OpenSearch, chunks: list[Chunk], job: IndexJob, settings: Settings,
+    embedder: Embedder, store: ChunkStore, chunks: list[ingest_pipeline.Chunk], job: IndexJob,
+    settings: Settings,
     title: str = "",
 ) -> None:
-    """Embed the chunks through LlamaIndex and write them to the chunk vector store."""
+    """Scan the chunks, embed them in batches, and write them to the chunk store."""
     if not chunks:
         return
-    storage = StorageContext.from_defaults(
-        vector_store=build_vector_store(search, embedder.dimension, settings)
-    )
     nodes = [_chunk_node(chunk, job, title) for chunk in chunks]
     with timed_stage("scan_chunks"):
         nodes = list(InjectionScanner(settings)(nodes))
     with timed_stage("embed_chunks"):
         record_step(input={"chunks": len(nodes)})
-        VectorStoreIndex(
-            nodes, storage_context=storage,
-            embed_model=JinaLlamaEmbedding(
-                embedder, embedder, settings.embed_batch_size, settings.jina_embedding_model
-            ),
-            show_progress=False,
-        )
+        embeddings = _embed_texts(embedder, [node.get_content() for node in nodes], settings)
+    rows = [
+        chunk_row(node.node_id, node.get_content(), embedding, node.metadata)
+        for node, embedding in zip(nodes, embeddings, strict=True)
+    ]
+    with timed_stage("write_chunks"):
+        prop = getattr(embedder, "vector_property", "embedding")
+        if prop == "embedding":
+            store.write_chunks(rows)
+        else:
+            store.write_chunks(rows, prop)
+
+
+def _embed_texts(embedder: Embedder, texts: list[str], settings: Settings) -> list[list[float]]:
+    """Embed the texts, EMBED_BATCH_SIZE per provider call, and return the vectors in order."""
+    step = settings.embed_batch_size
+    vectors: list[list[float]] = []
+    for start in range(0, len(texts), step):
+        vectors.extend(embedder.embed(texts[start:start + step]))
+    return vectors
 
 
 def _index_tables(
@@ -355,8 +378,8 @@ def _index_tables(
     return tables or []
 
 
-def _chunk_node(chunk: Chunk, job: IndexJob, title: str = "") -> TextNode:
-    """Build one node with a stable ID. Its metadata is kept out of the embedded text.
+def _chunk_node(chunk: ingest_pipeline.Chunk, job: IndexJob, title: str = "") -> TextNode:
+    """Build one node with a stable ID. Its metadata is stored on the chunk, never embedded.
 
     document_title is an answer label; section_kind keeps reference lists out of the graph.
     """
@@ -367,8 +390,4 @@ def _chunk_node(chunk: Chunk, job: IndexJob, title: str = "") -> TextNode:
         "chunk_index": chunk.position, "document_title": title,
         "section_kind": section_kind(chunk.headings),
     }
-    keys = list(metadata)
-    return TextNode(
-        id_=chunk.chunk_id, text=chunk.text, metadata=metadata, excluded_embed_metadata_keys=keys,
-        excluded_llm_metadata_keys=keys,
-    )
+    return TextNode(id_=chunk.chunk_id, text=chunk.text, metadata=metadata)

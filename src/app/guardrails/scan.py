@@ -18,7 +18,7 @@ from pydantic import PrivateAttr
 from app.config.settings import Settings
 from app.guardrails.patterns import injection_reason
 from app.guardrails.rails import Verdict, check_chunks
-from app.observability import get_logger
+from app.observability.logs import get_logger
 
 logger = get_logger(__name__)
 

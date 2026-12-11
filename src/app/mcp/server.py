@@ -21,15 +21,7 @@ from pydantic import Field
 
 from app.config.settings import Settings, get_settings
 from app.mcp.client import RagApiClient, build_http_client
-from app.schema.models import (
-    Answer,
-    CollectionOut,
-    DocumentOut,
-    HistoryMessage,
-    IngestOut,
-    JobOut,
-    Passage,
-)
+from app.schema import models
 
 INSTRUCTIONS = (
     "Private document workspace. Start with list_collections to get a collection_id. "
@@ -56,7 +48,7 @@ def resolve_upload_path(upload_dir: str, path: str) -> Path:
     return resolved
 
 
-def _ingest_one(api: RagApiClient, collection_id: UUID, path: Path) -> IngestOut:
+def _ingest_one(api: RagApiClient, collection_id: UUID, path: Path) -> models.IngestOut:
     """Upload one file and queue it for indexing, raising ToolError when the upload fails."""
     upload = api.upload(collection_id, path)
     if upload.status != "stored":
@@ -68,12 +60,12 @@ def _register_read_tools(mcp: FastMCP, api: RagApiClient, settings: Settings) ->
     """Add the tools that only read the workspace."""
 
     @mcp.tool(annotations=READ_ONLY)
-    def list_collections(workspace_id: UUID | None = None) -> list[CollectionOut]:
+    def list_collections(workspace_id: UUID | None = None) -> list[models.CollectionOut]:
         """List the collections in a workspace (default: the configured MCP_WORKSPACE_ID)."""
         return api.list_collections(workspace_id or settings.mcp_workspace_id)
 
     @mcp.tool(annotations=READ_ONLY)
-    def list_documents(collection_id: UUID) -> list[DocumentOut]:
+    def list_documents(collection_id: UUID) -> list[models.DocumentOut]:
         """List a collection's documents and their indexing status (queued/processing/ready)."""
         return api.list_documents(collection_id)
 
@@ -81,16 +73,16 @@ def _register_read_tools(mcp: FastMCP, api: RagApiClient, settings: Settings) ->
     def search(
         collection_id: UUID, query: Annotated[str, Field(min_length=1, max_length=2000)],
         top_k: Annotated[int, Field(ge=1, le=40)] = 5,
-    ) -> list[Passage]:
+    ) -> list[models.Passage]:
         """Return the top reranked passages (filename, page, text) for a query. No answer."""
         return api.search(collection_id, query, top_k)
 
     @mcp.tool(annotations=READ_ONLY)
     def ask(
         collection_id: UUID, question: Annotated[str, Field(min_length=1, max_length=2000)],
-        history: Annotated[list[HistoryMessage] | None, Field(max_length=20)] = None,
+        history: Annotated[list[models.HistoryMessage] | None, Field(max_length=20)] = None,
         show_sql: bool = False,
-    ) -> Answer:
+    ) -> models.Answer:
         """Answer a question from the collection with cited sources and the route used.
 
         Table questions are computed exactly with SQL; pass history (earlier turns, oldest
@@ -99,7 +91,7 @@ def _register_read_tools(mcp: FastMCP, api: RagApiClient, settings: Settings) ->
         return api.ask(collection_id, question, history or [], show_sql)
 
     @mcp.tool(annotations=READ_ONLY)
-    def get_job(collection_id: UUID, job_id: UUID) -> JobOut:
+    def get_job(collection_id: UUID, job_id: UUID) -> models.JobOut:
         """Return the status of an ingest job (queued, running, succeeded or failed)."""
         return api.get_job(collection_id, job_id)
 
@@ -108,7 +100,7 @@ def _register_write_tools(mcp: FastMCP, api: RagApiClient, settings: Settings) -
     """Add the tools that upload or reindex documents."""
 
     @mcp.tool(annotations=WRITES)
-    def ingest_file(collection_id: UUID, path: str) -> IngestOut:
+    def ingest_file(collection_id: UUID, path: str) -> models.IngestOut:
         """Upload a local file (inside MCP_UPLOAD_DIR) and queue it for indexing.
 
         Poll get_job with the returned job_id. status "duplicate" means the same bytes are
@@ -117,12 +109,12 @@ def _register_write_tools(mcp: FastMCP, api: RagApiClient, settings: Settings) -
         return _ingest_one(api, collection_id, resolve_upload_path(settings.mcp_upload_dir, path))
 
     @mcp.tool(annotations=WRITES)
-    def retry_document(collection_id: UUID, document_id: UUID) -> IngestOut:
+    def retry_document(collection_id: UUID, document_id: UUID) -> models.IngestOut:
         """Queue a failed document, or one with no searchable text, for indexing again."""
         return api.reindex(collection_id, document_id, replace=False)
 
     @mcp.tool(annotations=REPLACES)
-    def reingest_document(collection_id: UUID, document_id: UUID) -> IngestOut:
+    def reingest_document(collection_id: UUID, document_id: UUID) -> models.IngestOut:
         """Index a document again from its original, replacing its chunks and tables."""
         return api.reindex(collection_id, document_id, replace=True)
 

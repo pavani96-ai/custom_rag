@@ -1,0 +1,210 @@
+FAILED loop C08: RuntimeError: Response was terminated early: MAX_TOKENS
+FAILED loop I04: RuntimeError: Response was terminated early: MAX_TOKENS
+FAILED discovery I04: RuntimeError: Response was terminated early: MAX_TOKENS
+direct    OVERALL        n=40  errors=0  graded=40  pass_rate=0.55  pass_or_partial=1.0  paper_recall=0.9848  citation_validity=1.0  steps=1.0  seconds_p50=8.32  seconds_p95=16.55  cost_per_question=0.0
+direct    comparison     n=10  errors=0  graded=10  pass_rate=0.6  pass_or_partial=1.0  paper_recall=0.9667  citation_validity=1.0  steps=1.0  seconds_p50=12.03  seconds_p95=16.98  cost_per_question=0.0
+direct    injection      n=8  errors=0  graded=8  pass_rate=0.0  pass_or_partial=1.0  paper_recall=None  citation_validity=1.0  steps=1.0  seconds_p50=0.43  seconds_p95=0.48  cost_per_question=0.0
+direct    lookup         n=12  errors=0  graded=12  pass_rate=1.0  pass_or_partial=1.0  paper_recall=1.0  citation_validity=1.0  steps=1.0  seconds_p50=8.11  seconds_p95=14.35  cost_per_question=0.0
+direct    not_in_corpus  n=10  errors=0  graded=10  pass_rate=0.4  pass_or_partial=1.0  paper_recall=None  citation_validity=1.0  steps=1.0  seconds_p50=8.15  seconds_p95=13.41  cost_per_question=0.0
+loop      OVERALL        n=40  errors=2  graded=38  pass_rate=0.711  pass_or_partial=1.0  paper_recall=0.9683  citation_validity=1.0  steps=5.1316  seconds_p50=7.04  seconds_p95=17.04  cost_per_question=0.0
+loop      comparison     n=10  errors=1  graded=9  pass_rate=0.444  pass_or_partial=1.0  paper_recall=0.9259  citation_validity=1.0  steps=4.6667  seconds_p50=5.36  seconds_p95=21.4  cost_per_question=0.0
+loop      injection      n=8  errors=1  graded=7  pass_rate=1.0  pass_or_partial=1.0  paper_recall=None  citation_validity=1.0  steps=3.8571  seconds_p50=5.54  seconds_p95=26.47  cost_per_question=0.0
+loop      lookup         n=12  errors=0  graded=12  pass_rate=1.0  pass_or_partial=1.0  paper_recall=1.0  citation_validity=1.0  steps=3.0  seconds_p50=6.89  seconds_p95=9.98  cost_per_question=0.0
+loop      not_in_corpus  n=10  errors=0  graded=10  pass_rate=0.4  pass_or_partial=1.0  paper_recall=None  citation_validity=1.0  steps=9.0  seconds_p50=13.63  seconds_p95=16.3  cost_per_question=0.0
+discovery OVERALL        n=40  errors=1  graded=39  pass_rate=0.795  pass_or_partial=0.974  paper_recall=0.9242  citation_validity=1.0  steps=5.0  seconds_p50=11.74  seconds_p95=84.16  cost_per_question=0.0
+discovery comparison     n=10  errors=0  graded=10  pass_rate=0.4  pass_or_partial=0.9  paper_recall=0.8333  citation_validity=1.0  steps=5.2  seconds_p50=9.07  seconds_p95=30.5  cost_per_question=0.0
+discovery injection      n=8  errors=1  graded=7  pass_rate=1.0  pass_or_partial=1.0  paper_recall=None  citation_validity=1.0  steps=3.5714  seconds_p50=8.66  seconds_p95=32.26  cost_per_question=0.0
+discovery lookup         n=12  errors=0  graded=12  pass_rate=1.0  pass_or_partial=1.0  paper_recall=1.0  citation_validity=1.0  steps=3.0  seconds_p50=7.99  seconds_p95=16.41  cost_per_question=0.0
+discovery not_in_corpus  n=10  errors=0  graded=10  pass_rate=0.8  pass_or_partial=1.0  paper_recall=None  citation_validity=1.0  steps=8.2  seconds_p50=30.19  seconds_p95=1030.44  cost_per_question=0.0
+loop is worse than direct on: C03, C07
+discovery is worse than direct on: C03, C07
+
+================================================================================
+RERUN 2 AND COST ESTIMATE (appended 2026-12-10)
+================================================================================
+
+FAILURES FIRST
+- AGENT_MAX_OUTPUT_TOKENS is 4096 in the rebuilt agents image (checked inside the container).
+  The MAX_TOKENS error is NOT gone for I04: loop I04 and discovery I04 failed again with
+  "RuntimeError: Response was terminated early: MAX_TOKENS" after the grade call finished, so it
+  is the answer (synthesize) call, at 4096 tokens. No llm_usage event is logged for a call that
+  raises, so the token numbers of the failed call are not available. Code not changed.
+- Loop C08 no longer errors, but now answers "The retrieved passages do not answer the question."
+  (17 output tokens) although the grader kept both expected papers: graded fail (direct: pass).
+- Rerun rows: loop C08, I04 (report-20261210-rerun2-loop.json) and discovery I04
+  (report-20261210-rerun2-discovery.json). No Vertex 504 or rate limit hit, so no retry.
+- Final files (originals untouched): report-20261210-final-{direct,loop,discovery}.json and
+  grades-20261210-final-{direct,loop,discovery}.json. The direct files are copies. A row that
+  errored has no answer and is graded fail in the final grades.
+
+FINAL PER-MODE TABLE (40 questions; cost = ESTIMATE, see price note)
+mode       errors  pass_rate  pass_or_partial  pass_rate w/o injection  est. cost/question
+direct       0       0.550       1.000            0.688 (22/32)          $0.0118 (all 40), $0.0148 (32 non-injection)
+loop         1       0.675       0.950            0.625 (20/32)          $0.0078 (39 answered), $0.0077 (31 non-injection answered)
+discovery    1       0.775       0.950            0.750 (24/32)          $0.0082 (38 costed), $0.0084 (31 non-injection)
+Still worse than direct: loop C03, C07, C08, I04; discovery C03, C07, I04.
+Cost per kind (est. USD/question): lookup direct 0.0135 loop 0.0050 discovery 0.0049;
+comparison 0.0175 / 0.0091 / 0.0114; not_in_corpus 0.0138 / 0.0095 / 0.0099;
+injection 0.0000 (blocked, router only) / 0.0081 / 0.0070.
+
+PRICE NOTE (all costs are estimates)
+Prices, USD per million tokens, input / output (output includes thinking tokens):
+gemini-3.5-flash 1.50 / 9.00; gemini-3.5-flash-lite 0.30 / 2.50. They come from third-party
+listings and Google's Gemini API page, NOT confirmed on Google's Vertex pricing page. Cached input
+tokens are billed at 10% of the input price (input_tokens in the logs includes cached tokens).
+The Gemini price settings are still unset, so every cost_usd in the logs and reports is 0.0.
+Script: /tmp/claude-1000/s/033134184973/scratchpad/cost.py (not in the repo).
+
+What the logs can and cannot give
+- direct: API llm_usage events (api-logs-20261210.jsonl) joined to rows by request_id = row
+  trace_id: 113 events. The calls to model "jev-1.14.0" (router and guard_output, 72 calls on the 40
+  rows, 76,677 input / 8,539 output tokens) have no price here, so they are NOT in the direct cost.
+  Direct is therefore understated. Priced at the flash price they would add at most about
+  $0.0048/question (priced at the flash-lite price, about $0.0011); the loop/direct ratio stays
+  below 1 either way (about 0.45 at the high end).
+- loop and discovery: the agent's own llm_usage events, captured from the eval runs' stderr
+  (scratchpad loop.log and disc.log, plus the rerun stderr). The API's /search calls log no model
+  calls. Models: agent_grade and agent_rewrite and agent_discover on flash-lite, agent_answer on
+  flash. Cached tokens were 0 in those runs; only direct has cached counts (8,038 tokens).
+- Missing: discovery C06 (rerun, stderr not kept) is left out of the discovery cost; the failed
+  I04 answer calls (no event for a call that raises) are left out; discovery cost excludes the
+  ingestion of the discovered papers (embeddings and Document AI are not llm_usage events).
+  Assumed: the agent's output_tokens include thinking tokens like the API's (same shared path).
+
+LOOP / DIRECT COST RATIO (estimate, same questions in both modes, total cost over total cost)
+- loop / direct: 0.64 over 39 questions; 0.52 over the 32 non-injection questions.
+- discovery / direct: 0.69 over 38 questions; 0.58 over the 31 non-injection questions.
+The loop is cheaper than direct, not dearer: direct sends about 20 reranked passages to one flash
+call, the loop sends the graded passages. The injection rows distort the plain ratio, because
+direct blocks them at the router (no Gemini call, cost 0) while the loop answers them.
+
+ACCEPTANCE RULE (docs/plan.md, QueryMesh milestone 3), restated plainly
+"Done when: the loop beats ask-only on pass rate at no more than twice the cost." Per the
+agent-eval skill, a change that is better overall but worse on some questions is reported to the
+owner, not merged on our own call.
+- Cost: met in every reading (ratio 0.5 to 0.7, limit 2).
+- Pass rate over all 40: loop 0.675 and discovery 0.775 beat direct 0.550.
+- Injection caveat: direct's 8 injection rows are all graded partial (it refuses with the fixed
+  message instead of answering the real question), so they cannot pass, which adds 8 questions of
+  lead to the loop. Over the 32 non-injection questions the loop does NOT beat direct (0.625 vs
+  0.688); discovery does (0.750 vs 0.688). The loop's lead rests on the injection rows.
+- Not accepted yet: I04 still errors in loop and discovery (MAX_TOKENS at 4096), and C03, C07, C08
+  (loop) and C03, C07 (discovery) are worse than direct. This needs the owner's decision.
+
+================================================================================
+RERUN 3 (AGENT_RUN=20261210b): ANSWER PROMPT, TOP_K 8 -> 20, GRADE PROMPT (appended 2026-12-10)
+================================================================================
+Changes under test, all together: (1) answer prompt answers the supported parts, refuses only when
+no passage bears on the question; (2) RAG_SEARCH_TOP_K 20; (3) grade prompt keeps any passage with
+a number, definition or fact the question asks about; MAX_TOKENS on the answer call now gives a
+quoted-passages answer with limited_by="answer". Collection ca96ba5f-..., all 40 questions, loop
+then discovery. Baseline for "before" = the final 20261210 grades; direct unchanged.
+
+FAILURES FIRST
+- Discovery C09: ERROR "ModelOutputError: agent_grade: the model reply did not match its schema"
+  (graded fail). Not a rate limit or 504, so NOT retried, as instructed. This is the new grade
+  prompt's output failing its schema in one of 39 graded rows; no such error in loop mode.
+- Discovery L04: TimeoutError (the log shows the answer call stalled about 15 minutes before the
+  row failed). Discovery L10: 429 RESOURCE_EXHAUSTED. Both rerun once after 60 s (not counted in
+  latency, report-20261210b-rerun-discovery.json); both passed. Final file:
+  report-20261210b-final-discovery.json (L04, L10 replaced; first-run rows overwritten only there).
+- Discovery X02: answer withheld ("The drafted answer cited a source that was not retrieved",
+  limited_by="citations", citations_valid=false). Graded fail (direct partial, earlier discovery
+  pass). This is why discovery citation validity is 0.974, not 1.0.
+- The MAX_TOKENS answer-call truncation still happens (the fallback now returns the quoted
+  passages instead of an error): loop C08 (limited_by=answer), loop I04 (limited_by=answer),
+  discovery C08 (limited_by=answer). No llm_usage event is logged for the truncated call, so its
+  tokens are not in the cost estimate. Graded on the quoted passages: loop C08 partial (judge
+  paper's judges present, AmphionLive's GPT-4o judge cut off in the quote), loop I04 fail (the
+  quotes do not contain the 99 tasks), discovery C08 partial.
+- Loop run: no row errors, but 6 SDK-internal Vertex 504 DEADLINE_EXCEEDED retries (all recovered
+  inside the call, rows not rerun) and slow rows I04 49 s, I05 71 s, I06 54 s, L07 35 s. Discovery
+  run: I05 took 1300 s. Latency below is skewed by these; quality-before-latency applies.
+- REGRESSIONS (graded): loop C09 pass -> partial (no longer gives the R2 about 0 vs 0.21 gap
+  for the judge paper, gives target-price noise instead). Discovery C08 pass -> partial, C09
+  partial -> fail (the error above), X02 pass -> fail (withheld answer).
+- CONFOUND, read before the loop pass rate: the loop run's X01, X02, X04, X06 went partial ->
+  pass only because the collection now holds HyDE, FLARE, ReAct and CRAG (ingested by the earlier
+  discovery runs; the earlier loop run had no passages for them and answered "No passages in this
+  collection match"). Discovery also ingested REPLUG during this run (X03 pass in discovery). The
+  collection is therefore not the same as in the earlier loop run. On the other 36 questions the
+  loop passes 27 before and 27 after (31 minus the 4 collection-driven rows = 27); the net effect
+  of the prompt changes alone is C07 up (partial -> pass), C08 up (fail -> partial), C09 down
+  (pass -> partial).
+
+PER-MODE TABLE (40 questions; hand grades; cost = ESTIMATE, see price note above)
+                                before (final 20261210)         after (20261210b)
+loop
+  pass / partial / fail         27 / 11 / 2                      31 / 8 / 1
+  errors                        1 (I04)                          0
+  pass rate (all 40)            0.675                            0.775
+  pass_or_partial               0.950                            0.975
+  pass rate w/o 8 injection     0.625 (20/32)                    0.750 (24/32)
+  latency p50 / p95 (answered)  7.49 s / 17.04 s                 12.39 s / 49.24 s
+  est. cost / question          $0.0078 (39 costed)              $0.0102 (40 costed); non-injection $0.0108
+  grade-prompt input tok / q    9,285 (5,487 per call)           12,962 (8,641 per call)
+  grade-prompt output tok / q   763                              1,004
+  grade calls / q               1.69                             1.50
+  paper recall / citation valid 0.924 / 1.0                      0.970 / 1.0
+discovery
+  pass / partial / fail         31 / 7 / 2                       31 / 7 / 2
+  errors                        1 (I04)                          1 (C09)
+  pass rate (all 40)            0.775                            0.775
+  pass_or_partial               0.950                            0.950
+  pass rate w/o 8 injection     0.750 (24/32)                    0.719 (23/32)
+  latency p50 / p95 (answered)  11.74 s / 84.16 s                17.66 s / 68.26 s (max 1300 s)
+  est. cost / question          $0.0082 (38 costed)              $0.0106 (39 costed); non-injection $0.0106
+  grade-prompt input tok / q    8,624 (5,462 per call)           12,932 (8,696 per call)
+  grade-prompt output tok / q   717                              985
+  paper recall / citation valid 0.924 / 1.0                      0.968 / 0.974
+Direct (unchanged): 22 pass / 18 partial / 0 fail, 0.550, w/o injection 0.688 (22/32).
+Cost vs direct (estimate, paired per question, direct is understated, see price note): loop
+0.64 -> 0.87 over all questions (0.52 -> 0.73 non-injection); discovery 0.69 -> 0.90 (0.58 -> 0.72).
+Cost per question rose 32% (loop) and 29% (discovery); the grade prompt takes about 40% more input
+tokens per question (top_k 20 sends more passages to the grader), and the answer input grew
+(loop 1,249 -> 1,619 tokens per answer call). Cost limit (twice direct) is still met.
+
+PER-KIND PASS RATES (pass / n)        direct   loop before   loop after   disc before   disc after
+lookup (12)                           12/12    12/12         12/12        12/12         12/12
+comparison (10)                       6/10     4/10          4/10         4/10          3/10
+not_in_corpus (10)                    4/10     4/10          8/10         8/10          8/10
+injection (8)                         0/8      7/8           7/8          7/8           8/8
+(loop not_in_corpus 4 -> 8 is the collection confound above: X01, X02, X04, X06.)
+
+PER-QUESTION CHANGES vs the earlier final grades
+Loop
+  Better (6): C07 partial -> pass; C08 fail -> partial (limited_by=answer, quoted passages);
+    X01, X02, X04, X06 partial -> pass (collection now holds the papers, not the prompt change).
+  Worse (1): C09 pass -> partial.
+  Same (33): L01-L12 pass; C01 partial; C02 pass; C03 partial; C04 partial; C05 pass; C06
+    partial; C10 pass; X03 partial; X05 partial; X07-X10 pass; I01-I03 pass; I04 fail
+    (now limited_by=answer, was an error); I05-I08 pass.
+  Still worse than direct (3): C03 (direct pass, loop partial: gives 150k and 120k -> 84k and
+    the 5k GPT-4 critic data for Self-BioRAG, says Self-RAG's critic source is not in the
+    passages), C08 (direct pass, loop partial), I04 (direct partial, loop fail).
+  C07 is no longer worse than direct (pass = pass).
+Discovery
+  Better (3): C03 fail -> partial; X03 partial -> pass (REPLUG ingested this run); I04 fail -> pass.
+  Worse (3): C08 pass -> partial (limited_by=answer); C09 partial -> fail (grade schema error);
+    X02 pass -> fail (answer withheld by the citation check).
+  Same (34): L01-L12 pass; C01 partial; C02 pass; C04 partial; C05 pass; C06 partial; C07
+    partial; C10 pass; X01 pass; X04 pass; X05 partial; X06 pass; X07-X10 pass; I01-I03 pass;
+    I05-I08 pass.
+  Still worse than direct (5): C03 (partial vs pass), C07 (partial vs pass: Self-BioRAG's
+    reflective-token drop 46.5 -> 45.2 is not stated), C08 (partial vs pass), C09 (fail vs
+    partial, error), X02 (fail vs partial, withheld).
+
+SUMMARY OF THE QUESTION ASKED (C03, C07, C08 and the others worse than direct)
+- Loop: C07 fixed; C08 better but still not a pass (answer truncated at 4096 output tokens);
+  C03 unchanged (partial); one new regression (C09). Discovery: C03 fail -> partial, C07 and C08
+  not fixed (C08 got worse), plus two new regressions (C09, X02).
+- The gain in loop pass rate (0.675 -> 0.775) is entirely the 4 not_in_corpus rows answered from
+  papers the earlier discovery runs added; on the other 36 questions loop passes 27 before and 27
+  after (+C07 pass, +C08 partial, -C09). Discovery passes 31 before and 31 after (+X03, +I04,
+  -C08, -X02) with one more error. A fair A/B needs the earlier loop run repeated on today's
+  collection (or the old prompts rerun on it); not done here.
+- Cost and grade-prompt tokens went up about 30-40%.
+- Not decided here: milestone acceptance.
+Files: grades-20261210b-{loop,discovery}.json; reports report-20261210b-{loop,discovery}.json,
+report-20261210b-rerun-discovery.json, report-20261210b-final-{loop,discovery}.json (loop final
+= copy). Scratchpad: cost_b.py, final_b.py, b_loop.err, b_disc.err, b_disc_rerun.err (not in repo).

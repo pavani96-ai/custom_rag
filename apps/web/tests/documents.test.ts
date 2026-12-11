@@ -6,11 +6,22 @@
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 
-import { listDocuments, reingestDocument, type DocumentView } from "../lib/api";
+import {
+  changeEmbeddingProfile,
+  deleteCollection,
+  deleteDocument,
+  listDocuments,
+  reingestDocument,
+  type DocumentView,
+} from "../lib/api";
 import {
   addFilesToCollection,
   anyInProgress,
+  canDelete,
   canReingest,
+  collectionDeleteConfirmation,
+  embeddingStatusLine,
+  deleteConfirmation,
   statusLabel,
 } from "../lib/documents";
 
@@ -92,4 +103,55 @@ test("addFilesToCollection queues stored files and reports the rest", async () =
     "same.pdf: already in this collection.",
     "bad.exe: not supported",
   ]);
+});
+
+test("delete calls the document route with DELETE and throws the server message", async () => {
+  let requested = "";
+  let method = "";
+  globalThis.fetch = async (input, init) => {
+    requested = String(input);
+    method = String(init?.method);
+    return new Response(null, { status: 204 });
+  };
+  await deleteDocument("http://api.test", "c1", "d1");
+  assert.equal(requested, "http://api.test/collections/c1/documents/d1");
+  assert.equal(method, "DELETE");
+
+  globalThis.fetch = async () =>
+    new Response(JSON.stringify({ detail: "This document is being indexed." }), { status: 409 });
+  await assert.rejects(deleteDocument("http://api.test", "c1", "d1"), /being indexed/);
+});
+
+test("a busy document cannot be deleted, and the confirmation names the file", () => {
+  assert.equal(canDelete(document("ready")), true);
+  assert.equal(canDelete(document("processing")), false);
+  assert.match(deleteConfirmation("a.pdf"), /"a\.pdf"/);
+});
+
+test("deleting a collection calls DELETE on the collection route", async () => {
+  let requested = "";
+  let method = "";
+  globalThis.fetch = async (input, init) => {
+    requested = String(input);
+    method = String(init?.method);
+    return new Response(null, { status: 204 });
+  };
+  await deleteCollection("http://api.test", "c1");
+  assert.equal(requested, "http://api.test/collections/c1");
+  assert.equal(method, "DELETE");
+  assert.match(collectionDeleteConfirmation(), /whole collection/);
+});
+
+test("changing the embedding model posts the profile and its progress reads as a line", async () => {
+  let body = "";
+  globalThis.fetch = async (_url, init) => {
+    body = String(init?.body);
+    const view = { profile: "default", options: [], target: "m:768", status: "running", done: 3, total: 9 };
+    return new Response(JSON.stringify(view), { status: 202 });
+  };
+  const view = await changeEmbeddingProfile("http://api.test", "c1", "m:768");
+  assert.equal(body, JSON.stringify({ profile: "m:768" }));
+  assert.match(embeddingStatusLine(view), /3 of 9 passages/);
+  assert.match(embeddingStatusLine({ ...view, status: "failed" }), /failed/);
+  assert.equal(embeddingStatusLine({ ...view, status: null }), "");
 });

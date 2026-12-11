@@ -8,6 +8,9 @@ RUN npm ci
 FROM deps AS build
 ARG NEXT_PUBLIC_WORKSPACE_ID=""
 ENV NEXT_PUBLIC_WORKSPACE_ID=$NEXT_PUBLIC_WORKSPACE_ID
+# Empty: local dev mode, no sign-in. Set at build time to turn Google sign-in on.
+ARG NEXT_PUBLIC_GOOGLE_CLIENT_ID=""
+ENV NEXT_PUBLIC_GOOGLE_CLIENT_ID=$NEXT_PUBLIC_GOOGLE_CLIENT_ID
 COPY . .
 RUN npm test && npm run typecheck && npm run build
 

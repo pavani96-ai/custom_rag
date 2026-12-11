@@ -11,6 +11,18 @@ FILE_SIGNATURES: dict[str, tuple[bytes, ...]] = {
     ".jpeg": (b"\xff\xd8\xff",),
 }
 
+# File types the layout ingestor reads (PDF, Office, and web pages); every other text type goes to
+# the plain reader, and images and scans go to Document AI.
+LAYOUT_SUFFIXES = frozenset({".pdf", ".docx", ".pptx", ".html"})
+
+# The file suffix of a web link's download, from its Content-Type, when its address has none.
+LINK_CONTENT_TYPES: dict[str, str] = {
+    "application/pdf": ".pdf", "text/html": ".html", "text/plain": ".txt",
+    "text/markdown": ".md",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation": ".pptx",
+}
+
 # Collection roles that may change documents and settings.
 WRITE_ROLES = frozenset({"owner", "editor"})
 # The Authorization header scheme for Google ID tokens.

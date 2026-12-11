@@ -18,14 +18,16 @@ name their stage with `llm_stage`.
 
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any
 
+import aiohttp
 import httpx
 import psycopg
 import redis
+from google.api_core import exceptions
 from llama_index.core.instrumentation import get_dispatcher
 from llama_index.core.instrumentation.event_handlers import BaseEventHandler
 from llama_index.core.instrumentation.events import BaseEvent
@@ -52,6 +54,8 @@ from app.observability.logs import get_logger
 METER_NAME = "rag"
 CLOUD_EXPORT_INTERVAL_MS = 60_000
 MS_PER_SECOND = 1000
+# HTTP statuses that mean the provider's deadline passed (Vertex answers 504 DEADLINE_EXCEEDED).
+TIMEOUT_CODES = frozenset({408, 504})
 TOKENS_PER_MILLION = 1_000_000
 
 logger = get_logger(__name__)
@@ -62,6 +66,13 @@ _started = False
 REQUEST_BUCKETS = (0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60)
 STAGE_BUCKETS = (0.001, 0.005, 0.01, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 300)
 FIRST_TOKEN_BUCKETS = (0.1, 0.25, 0.5, 1, 1.5, 2, 3, 5, 10, 30)
+STEP_BUCKETS = (1, 2, 3, 4, 5, 6, 8, 10, 15, 20, 30)
+# Duration histograms of the agents: seconds, as above (long ones like stages, short like requests).
+AGENT_BUCKETS = {
+    "agent_question_duration": STAGE_BUCKETS, "agent_node_duration": STAGE_BUCKETS,
+    "agent_worker_duration": STAGE_BUCKETS, "agent_http_duration": REQUEST_BUCKETS,
+    "agent_question_steps": STEP_BUCKETS,
+}
 
 
 class RagMetrics:
@@ -84,6 +95,10 @@ class RagMetrics:
         )
         self.job_outcomes: Counter = meter.create_counter(
             "rag_job_outcomes", description="Worker task outcomes by task name."
+        )
+        self.sufficiency_checks: Counter = meter.create_counter(
+            "rag_sufficiency_checks",
+            description="Multihop passage checks by outcome: enough, retried, or failed.",
         )
         self.provider_errors: Counter = meter.create_counter(
             "rag_provider_errors", description="Failed provider calls by provider and kind."
@@ -114,6 +129,40 @@ class RagMetrics:
         )
         self.table_query_failures: Counter = meter.create_counter(
             "rag_table_query_failures", description="Failed table SQL attempts by reason."
+        )
+        self._create_agent_instruments(meter)
+
+    def _create_agent_instruments(self, meter: Meter) -> None:
+        """Create the QueryMesh agents' instruments (names start with `agent_`)."""
+        self.agent_questions: Counter = meter.create_counter(
+            "agent_questions", description="Research questions by how they ended."
+        )
+        self.agent_question_duration: Histogram = meter.create_histogram(
+            "agent_question_duration", unit="s", description="Research question duration."
+        )
+        self.agent_question_steps: Histogram = meter.create_histogram(
+            "agent_question_steps", description="Graph steps one research question used."
+        )
+        self.agent_node_duration: Histogram = meter.create_histogram(
+            "agent_node_duration", unit="s", description="Duration of one graph node by outcome."
+        )
+        self.agent_worker_calls: Counter = meter.create_counter(
+            "agent_worker_calls", description="Worker skill runs by worker, skill, and outcome."
+        )
+        self.agent_worker_duration: Histogram = meter.create_histogram(
+            "agent_worker_duration", unit="s", description="Duration of one worker skill run."
+        )
+        self.agent_http_calls: Counter = meter.create_counter(
+            "agent_http_calls", description="Agent calls to the RAG API and arXiv by status class."
+        )
+        self.agent_http_duration: Histogram = meter.create_histogram(
+            "agent_http_duration", unit="s", description="Duration of one agent HTTP call."
+        )
+        self.agent_papers: Counter = meter.create_counter(
+            "agent_papers", description="arXiv papers the agents ingested, by outcome."
+        )
+        self.agent_cache: Counter = meter.create_counter(
+            "agent_cache", description="Agent answer cache lookups and stores by result."
         )
 
 
@@ -154,6 +203,10 @@ def bucket_views() -> list[View]:
             instrument_name="rag_chat_first_token",
             aggregation=ExplicitBucketHistogramAggregation(FIRST_TOKEN_BUCKETS),
         ),
+        *[
+            View(instrument_name=name, aggregation=ExplicitBucketHistogramAggregation(buckets))
+            for name, buckets in AGENT_BUCKETS.items()
+        ],
     ]
 
 
@@ -227,6 +280,11 @@ def record_job_outcome(task: str, outcome: str) -> None:
     _instruments.job_outcomes.add(1, {"task": task, "outcome": outcome})
 
 
+def record_sufficiency(outcome: str) -> None:
+    """Count one multihop passage check: 'enough', 'retried' (facts missing), or 'failed'."""
+    _instruments.sufficiency_checks.add(1, {"outcome": outcome})
+
+
 def record_provider_error(provider: str, error: BaseException) -> None:
     """Count one failed provider call. The kind is 'timeout' or 'error', never the message."""
     _instruments.provider_errors.add(1, {"provider": provider, "kind": error_kind(error)})
@@ -243,7 +301,7 @@ def record_rate_limited(provider: str) -> None:
 
 
 def record_query_route(route: str) -> None:
-    """Count one question by its route: hybrid, sql, summary, multistep, off_topic, or chat."""
+    """Count one question by its route (hybrid, sql, summary, multistep, off_topic, blocked)."""
     _instruments.query_routes.add(1, {"route": route})
 
 
@@ -269,10 +327,16 @@ def llm_cost_usd(
 
 
 def error_kind(error: BaseException) -> str:
-    """Classify a provider failure as 'timeout' or 'error' for the error counter."""
-    if isinstance(error, (TimeoutError, httpx.TimeoutException)):
+    """Classify a provider failure as 'timeout' or 'error' for the error counter.
+
+    A Vertex deadline arrives as HTTP 504 (SDK errors) or DeadlineExceeded (gRPC), and a call past
+    its own timeout as a plain TimeoutError, httpx's timeout, or aiohttp's.
+    """
+    if isinstance(error, (TimeoutError, httpx.TimeoutException, aiohttp.ServerTimeoutError)):
         return "timeout"
-    return "error"
+    if isinstance(error, exceptions.DeadlineExceeded):
+        return "timeout"
+    return "timeout" if getattr(error, "code", None) in TIMEOUT_CODES else "error"
 
 
 def _seconds(duration_ms: float) -> float:
@@ -286,7 +350,7 @@ def record_answer_outcome(route: str, outcome: str) -> None:
 
 
 def record_ingest_path(path: str) -> None:
-    """Count one indexed text document by its reader: docling, plain, ocr, or no_text."""
+    """Count one indexed text document by its reader: layout, plain, ocr, or no_text."""
     _instruments.ingest_paths.add(1, {"path": path})
 
 
@@ -298,6 +362,59 @@ def record_summary_cache(hit: bool) -> None:
 def record_table_query_failure(reason: str) -> None:
     """Count one failed table SQL attempt: guard, timeout, sql_error, not_found, or no_rows."""
     _instruments.table_query_failures.add(1, {"reason": reason})
+
+
+# The QueryMesh agents. Labels are bounded sets: outcomes, node and worker names, status classes.
+
+
+def record_agent_question(outcome: str, duration_ms: float, steps: int) -> None:
+    """Count one research question and time it.
+
+    The outcome is `answered`, the cap that ended it (`limited_by`), `blocked`, `not_research`,
+    or `error` (the gateway's failure).
+    """
+    _instruments.agent_questions.add(1, {"outcome": outcome})
+    _instruments.agent_question_duration.record(_seconds(duration_ms), {"outcome": outcome})
+    _instruments.agent_question_steps.record(steps)
+
+
+def record_agent_failure() -> None:
+    """Count one research question that ended in an error, with no duration or steps."""
+    _instruments.agent_questions.add(1, {"outcome": "error"})
+
+
+def record_agent_node(node: str, outcome: str, duration_ms: float) -> None:
+    """Time one graph node run; the outcome is `ok` or `error`."""
+    attributes = {"node": node, "outcome": outcome}
+    _instruments.agent_node_duration.record(_seconds(duration_ms), attributes)
+
+
+def record_agent_worker(
+    worker: str, skill: str, transport: str, outcome: str, duration_ms: float
+) -> None:
+    """Count and time one skill run on a worker; the outcome is `ok`, `budget`, or `error`."""
+    attributes = {"worker": worker, "skill": skill, "transport": transport, "outcome": outcome}
+    _instruments.agent_worker_calls.add(1, attributes)
+    timing = {"worker": worker, "skill": skill}
+    _instruments.agent_worker_duration.record(_seconds(duration_ms), timing)
+
+
+def record_agent_http(service: str, operation: str, status: int | None, duration_ms: float) -> None:
+    """Count and time one agent call to `rag` or `arxiv`; no status means a transport failure."""
+    status_class = "transport" if status is None else f"{status // 100}xx"
+    attributes = {"service": service, "operation": operation}
+    _instruments.agent_http_calls.add(1, {**attributes, "status_class": status_class})
+    _instruments.agent_http_duration.record(_seconds(duration_ms), attributes)
+
+
+def record_agent_paper(status: str) -> None:
+    """Count one paper's ingest outcome: ingested, skipped, failed, or timeout."""
+    _instruments.agent_papers.add(1, {"status": status})
+
+
+def record_agent_cache(result: str) -> None:
+    """Count one answer cache event: hit, miss, stored, or not_stored."""
+    _instruments.agent_cache.add(1, {"result": result})
 
 
 # Scrape-time gauges: ingestion queue depth and corpus state.
@@ -314,7 +431,12 @@ FRESHNESS_SQL = (
 
 
 def register_api_gauges(settings: Settings) -> None:
-    """Register the scrape-time gauges. Call once per process, after the meter provider is set."""
+    """Register the scrape-time gauges. Call once per process, after the meter provider is set.
+
+    OpenTelemetry calls these callbacks (plain functions) on the metric reader's own thread at
+    scrape time, never on the event loop, so they use the sync Redis and `Db` clients with short
+    timeouts; the request path never calls them.
+    """
     meter = otel_metrics.get_meter(METER_NAME)
     meter.create_observable_gauge(
         "rag_ingest_queue_depth", callbacks=[_queue_depth_callback(settings)], unit="{job}",
@@ -438,6 +560,19 @@ def stream_text(llm: LLM, prompt: str, stage: str) -> Iterator[str]:
     return (response.delta for response in stream if response.delta)
 
 
+async def astream_text(llm: LLM, prompt: str, stage: str) -> AsyncIterator[str]:
+    """Stream one completion under a stage label as text pieces, without blocking.
+
+    The stage is set only while the stream is created, as in stream_text: the usage event that
+    reads it is emitted then.
+    """
+    with llm_stage(stage):
+        stream = await llm.astream_complete(prompt)
+    async for response in stream:
+        if response.delta:
+            yield response.delta
+
+
 def current_stage() -> str:
     """Return the stage label of the model calls made now."""
     return _stage.get()
@@ -458,6 +593,26 @@ def model_prices(settings: Settings, model: str) -> tuple[float, float]:
     return 0.0, 0.0
 
 
+def _call_cost(
+    settings: Settings, model: str, input_tokens: int, output_tokens: int, cached_tokens: int,
+) -> float:
+    """Return one call's USD cost; cached input tokens are billed at a fraction of the price."""
+    saved = cached_tokens * (1 - settings.gemini_cached_input_price_factor)
+    billed_input = max(0.0, input_tokens - saved)
+    return llm_cost_usd(billed_input, output_tokens, *model_prices(settings, model))
+
+
+def call_cost_usd(settings: Settings, model: str, raw: object) -> float:
+    """Return the cost of a finished call from its raw response; 0 when it reports no tokens."""
+    # Imported here for the same reason as in _record_end: rag.providers imports this module.
+    from app.rag.providers.llm import cached_input_tokens, token_usage
+
+    usage = token_usage(raw)
+    if usage is None:
+        return 0.0
+    return _call_cost(settings, model, usage[0], usage[1], cached_input_tokens(raw))
+
+
 def record_call(
     stage: str, model: str, input_tokens: int | None, output_tokens: int | None,
     duration_ms: float | None = None, cached_tokens: int = 0,
@@ -469,10 +624,7 @@ def record_call(
     """
     cost = None
     if input_tokens is not None and output_tokens is not None:
-        settings = get_settings()
-        saved = cached_tokens * (1 - settings.gemini_cached_input_price_factor)
-        billed_input = max(0.0, input_tokens - saved)
-        cost = llm_cost_usd(billed_input, output_tokens, *model_prices(settings, model))
+        cost = _call_cost(get_settings(), model, input_tokens, output_tokens, cached_tokens)
         record_llm_usage(model, stage, input_tokens, output_tokens, cost)
     logger.info(
         "llm_usage", stage=stage, model=model.removeprefix(MODEL_PREFIX), input_tokens=input_tokens,

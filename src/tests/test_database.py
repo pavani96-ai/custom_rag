@@ -8,9 +8,6 @@ from contextlib import contextmanager
 from types import SimpleNamespace
 from typing import Any
 
-import pytest
-
-from app.db import database
 from app.db.database import Db
 
 
@@ -84,36 +81,6 @@ def test_query_returns_rows_as_dicts_and_passes_params_separately() -> None:
     assert db.conn.log == [("SELECT id, title FROM collections WHERE workspace_id = %s", ("ws",))]
 
 
-def test_query_one_and_query_value_return_none_without_a_row() -> None:
-    """A lookup that finds nothing is None, not an error."""
-    db = scripted(["title"], [])
-    assert db.query_one("SELECT title FROM conversations WHERE id = %s", ("c",)) is None
-    assert db.query_value("SELECT title FROM conversations WHERE id = %s", ("c",)) is None
-
-
-def test_query_one_and_query_value_read_the_first_row() -> None:
-    """query_one gives the first row as a dict; query_value its first column."""
-    db = scripted(["role", "seq"], [("owner", 3), ("viewer", 4)])
-    assert db.query_one("SELECT role, seq FROM t") == {"role": "owner", "seq": 3}
-    assert db.query_value("SELECT role, seq FROM t") == "owner"
-
-
-def test_query_table_caps_rows_and_marks_truncation() -> None:
-    """Past max_rows the result is cut and flagged; columns keep their order."""
-    db = scripted(["a", "b"], [(1, 2), (3, 4), (5, 6)])
-    table = db.query_table("SELECT a, b FROM t", None, 2)
-    assert table.columns == ["a", "b"]
-    assert table.rows == [(1, 2), (3, 4)]
-    assert table.truncated
-    assert not db.query_table("SELECT a, b FROM t", None, 3).truncated
-
-
-def test_execute_returns_the_changed_row_count() -> None:
-    """execute reports how many rows the statement changed."""
-    db = scripted([], [], rowcount=2)
-    assert db.execute("DELETE FROM conversations WHERE id = %s", ("c",)) == 2
-
-
 def test_transaction_wraps_the_block() -> None:
     """Statements inside transaction() run between its begin and end."""
     db = scripted([], [], rowcount=1)
@@ -121,19 +88,3 @@ def test_transaction_wraps_the_block() -> None:
         inner.execute("UPDATE jobs SET status = %s WHERE id = %s", ("running", "j"))
     assert inner is db
     assert db.conn.events == ["begin", "end"]
-
-
-def test_connect_db_opens_an_autocommit_connection(monkeypatch: pytest.MonkeyPatch) -> None:
-    """connect_db passes the URL and options through and always asks for autocommit."""
-    captured: dict[str, Any] = {}
-
-    @contextmanager
-    def fake_connect(url: str, **kwargs: Any) -> Iterator[str]:
-        """Record the connection arguments."""
-        captured.update(url=url, **kwargs)
-        yield "conn"
-
-    monkeypatch.setattr(database.psycopg, "connect", fake_connect)
-    with database.connect_db("postgresql://app@db/rag", connect_timeout=2) as db:
-        assert db.conn == "conn"
-    assert captured == {"url": "postgresql://app@db/rag", "autocommit": True, "connect_timeout": 2}

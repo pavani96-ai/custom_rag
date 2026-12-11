@@ -31,7 +31,7 @@ from app.config.settings import Settings
 from app.db.database import Db
 from app.db.dataset_access import ensure_collection_role, grant_table
 from app.exception_handling.exceptions import DatasetLimitError
-from app.observability import get_logger
+from app.observability.logs import get_logger
 
 # Parsing: uploads into typed sheets.
 

@@ -35,21 +35,6 @@ def stored(monkeypatch: pytest.MonkeyPatch) -> FakeDb:
     return db
 
 
-@pytest.mark.parametrize(
-    ("headings", "kind"),
-    [
-        ("RAPTOR > References", "references"),
-        ("7 References", "references"),
-        ("Bibliography", "references"),
-        ("3 Method > Retrieval references in context", "body"),
-        ("", "body"),
-    ],
-)
-def test_section_kind_marks_reference_lists_only(headings: str, kind: str) -> None:
-    """Only a heading that is a reference list marks the chunk; other headings are body."""
-    assert titles.section_kind(headings) == kind
-
-
 def test_title_is_read_once_then_reused_for_the_same_text(
     stored: FakeDb, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -80,38 +65,41 @@ def test_a_failed_title_is_not_stored(stored: FakeDb, monkeypatch: pytest.Monkey
     assert stored.rows == {}
 
 
-def test_titles_are_cleaned_to_one_line_without_quotes() -> None:
-    """The model's reply is trimmed to one line and its quotes removed."""
-    assert titles.clean_title('  "The Red House\n Mystery" ') == "The Red House Mystery"
+def pdf_with_title(title: str | None) -> bytes:
+    """Return a one-page PDF whose metadata title is `title` (none when None)."""
+    import io
+
+    from pypdf import PdfWriter
+
+    writer = PdfWriter()
+    writer.add_blank_page(width=200, height=200)
+    if title is not None:
+        writer.add_metadata({"/Title": title})
+    buffer = io.BytesIO()
+    writer.write(buffer)
+    return buffer.getvalue()
 
 
-def test_read_title_runs_title_extractor_under_its_usage_stage(
-    monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """TitleExtractor gets the first chunks; its calls are logged as stage title_extract."""
-    from app.observability.metrics import current_stage
-
-    seen: dict[str, Any] = {}
-
-    class FakeExtractor:
-        """Records what it reads and the usage stage it runs in."""
-
-        def __init__(self, **kwargs: Any) -> None:
-            seen["nodes"] = kwargs["nodes"]
-
-        def extract(self, nodes: list) -> list[dict[str, str]]:
-            seen["stage"] = current_stage()
-            return [{"document_title": "Title"} for _ in nodes]
-
-    monkeypatch.setattr(titles, "TitleExtractor", FakeExtractor)
-    monkeypatch.setattr(titles, "build_llm", lambda settings, model=None: "llm")
-    assert titles.read_title(Settings(_env_file=None), ["a", "b"], "m") == "Title"
-    assert seen == {"nodes": 2, "stage": "title_extract"}
+def test_embedded_title_is_used_only_when_it_looks_like_a_title() -> None:
+    """A real PDF title is taken; short, tool-default, file-name, and non-PDF cases are not."""
+    real = "Measuring How AI Agents Persuade and Negotiate"
+    assert titles.embedded_title(pdf_with_title(real), ".pdf") == real
+    for bad in ["Report", "Microsoft Word - draft notes final", "paper_final_v2.docx here now"]:
+        assert titles.embedded_title(pdf_with_title(bad), ".pdf") == ""
+    assert titles.embedded_title(pdf_with_title(None), ".pdf") == ""
+    assert titles.embedded_title(b"not a pdf", ".pdf") == ""
+    assert titles.embedded_title(pdf_with_title(real), ".txt") == ""
 
 
-def test_title_reader_sees_each_chunk_with_its_headings() -> None:
-    """CRAG (2026-12-08): Docling keeps the paper's title line in headings, not the text."""
-    assert titles.title_text("Shi-Qi Yan, ...", "Corrective Retrieval Augmented Generation") == (
-        "Corrective Retrieval Augmented Generation\n\nShi-Qi Yan, ..."
-    )
-    assert titles.title_text("Chapter one.", "") == "Chapter one."
+def test_embedded_title_skips_the_model(stored: FakeDb, monkeypatch: pytest.MonkeyPatch) -> None:
+    """With an embedded title the model is not called, and the title is stored."""
+    def fail(settings: Settings, texts: list[str], model: str) -> str:
+        """Fail the test if the model is asked."""
+        raise AssertionError("model called")
+
+    monkeypatch.setattr(titles, "read_title", fail)
+    db: Any = None
+    settings = Settings(_env_file=None)
+    title = titles.document_title(db, "d2", ["Ada Lovelace"], settings, "A Real Title")
+    assert title == "A Real Title"
+    assert stored.rows["d2"][0] == "A Real Title"

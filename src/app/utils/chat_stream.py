@@ -2,10 +2,10 @@
 
 import json
 import re
-from collections.abc import Iterator
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
 
-from llama_index.llms.google_genai import GoogleGenAI
+from llama_index.core.llms import LLM
 
 from app.guardrails.untrusted import model_text
 from app.observability.metrics import llm_stage
@@ -145,15 +145,15 @@ class CitationMarkerFilter:
         return emitted
 
 
-def stream_answer(llm: GoogleGenAI, contents: str, instruction: str) -> Iterator[str]:
-    """Yield answer text as the model produces it. Callers join the pieces.
+async def stream_answer(llm: LLM, contents: str, instruction: str) -> AsyncIterator[str]:
+    """Yield answer text as the model produces it, without blocking. Callers join the pieces.
 
     Token usage is logged by the usage handler when the stream ends (app.observability.metrics).
     """
     messages = make_messages(instruction, contents)
     with llm_stage("chat"):
-        stream = llm.stream_chat(messages)
-    for chunk in stream:
+        stream = await llm.astream_chat(messages)
+    async for chunk in stream:
         if chunk.delta:
             yield chunk.delta
 
@@ -175,7 +175,13 @@ def cited_passages(sources: list[CitedPassage], ids: list[int]) -> list[CitedPas
     return [sources[index - 1] for index in ids]
 
 
-def raise_in_stream(error: BaseException) -> Iterator[str]:
+async def raise_in_stream(error: BaseException) -> AsyncIterator[str]:
     """A stream that raises the error, so the chat sends it as an error event."""
     raise error
-    yield ""  # pragma: no cover  (makes this a generator)
+    yield ""  # pragma: no cover  (makes this an async generator)
+
+
+async def text_stream(*pieces: str) -> AsyncIterator[str]:
+    """A stream that yields the given pieces of text, in order."""
+    for piece in pieces:
+        yield piece

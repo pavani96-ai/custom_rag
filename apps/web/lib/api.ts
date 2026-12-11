@@ -3,6 +3,7 @@
  * throws an Error whose message is safe to show to the user.
  */
 
+import { authedFetch } from "./auth";
 import type { IngestResult, JobStatus, UploadResult } from "./upload-state";
 
 /** A passage as returned by the API. Text is a snapshot taken when the answer was saved. */
@@ -53,6 +54,8 @@ export interface CollectionForm {
   instructions: string;
   format: AnswerFormat;
   length: AnswerLength;
+  /** QueryMesh may answer over this collection and add arXiv papers to it. */
+  research: boolean;
 }
 
 /**
@@ -83,7 +86,7 @@ export async function errorMessage(response: Response): Promise<string> {
 
 /** Send a request and parse the JSON response, or throw with a readable message. */
 async function requestJson<T>(url: string, init: RequestInit): Promise<T> {
-  const response = await fetch(url, init);
+  const response = await authedFetch(url, init);
   if (!response.ok) {
     throw new Error(await errorMessage(response));
   }
@@ -104,6 +107,7 @@ export async function createCollection(
       description: form.description,
       instructions: form.instructions,
       response_preferences: { format: form.format, length: form.length },
+      research: form.research,
     }),
   });
 }
@@ -147,6 +151,8 @@ export interface CollectionSummary {
   id: string;
   workspace_id: string;
   title: string;
+  /** True when QueryMesh may answer over the collection and add arXiv papers to it. */
+  research: boolean;
 }
 
 /** List the workspace's collections, newest first. Returns an empty list when the ID is blank. */
@@ -168,6 +174,58 @@ export async function collectionTitle(
 ): Promise<string> {
   const collections = await listCollections(base, workspaceId);
   return collections.find((collection) => collection.id === collectionId)?.title ?? "";
+}
+
+/** The title and research flag of one collection; blank and false when it is not listed. */
+export async function collectionInfo(
+  base: string,
+  workspaceId: string,
+  collectionId: string,
+): Promise<{ title: string; research: boolean }> {
+  const collections = await listCollections(base, workspaceId);
+  const found = collections.find((collection) => collection.id === collectionId);
+  return { title: found?.title ?? "", research: found?.research ?? false };
+}
+
+/** Turn the collection's research flag on or off. Owners and editors only. */
+export async function setCollectionResearch(
+  base: string,
+  collectionId: string,
+  research: boolean,
+): Promise<CollectionSummary> {
+  return requestJson<CollectionSummary>(`${base}/collections/${collectionId}/research`, {
+    method: "PUT",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ research }),
+  });
+}
+
+/** One table query the API ran for an answer: the SQL as written and its result. */
+export interface ExecutedQuery {
+  sql: string;
+  columns: string[];
+  rows: unknown[][];
+}
+
+/** The answer of /ask: the text, its cited passages, and the route that produced it. */
+export interface AskAnswer {
+  answer: string;
+  sources: CitedPassage[];
+  route: string | null;
+  executed_sql: ExecutedQuery[] | null;
+}
+
+/** Ask one question through the router (no streaming, nothing saved) and return the route too. */
+export async function askCollection(
+  base: string,
+  collectionId: string,
+  query: string,
+): Promise<AskAnswer> {
+  return requestJson<AskAnswer>(`${base}/collections/${collectionId}/ask?include_sql=true`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ query }),
+  });
 }
 
 /** List the user's saved conversations in the collection, newest first. */
@@ -198,6 +256,31 @@ export function originalUrl(
   page: number,
 ): string {
   return `${base}/collections/${collectionId}/documents/${documentId}/original#page=${page}`;
+}
+
+/**
+ * Open the cited page of a stored original in a new tab. A plain link cannot carry the bearer
+ * token, so the file is fetched with it and shown from a blob URL. Throws with a readable message.
+ */
+export async function openOriginal(
+  base: string,
+  collectionId: string,
+  documentId: string,
+  page: number,
+): Promise<void> {
+  const tab = window.open("", "_blank");
+  if (tab) {
+    tab.opener = null;
+  }
+  const response = await authedFetch(originalUrl(base, collectionId, documentId, page));
+  if (!response.ok) {
+    tab?.close();
+    throw new Error(await errorMessage(response));
+  }
+  const blobUrl = URL.createObjectURL(await response.blob());
+  if (tab) {
+    tab.location.href = `${blobUrl}#page=${page}`;
+  }
 }
 
 /** Read the status of one ingest job. The upload page polls this until the file finishes. */
@@ -235,13 +318,75 @@ export async function reingestDocument(
   );
 }
 
+/** Delete one document with its text, tables, and stored file. The API answers 204. */
+export async function deleteDocument(
+  base: string,
+  collectionId: string,
+  documentId: string,
+): Promise<void> {
+  const response = await authedFetch(
+    `${base}/collections/${collectionId}/documents/${documentId}`,
+    { method: "DELETE" },
+  );
+  if (!response.ok) {
+    throw new Error(await errorMessage(response));
+  }
+}
+
+/** Delete a whole collection with its documents, text, tables, and conversations (204). */
+export async function deleteCollection(base: string, collectionId: string): Promise<void> {
+  const response = await authedFetch(`${base}/collections/${collectionId}`, { method: "DELETE" });
+  if (!response.ok) {
+    throw new Error(await errorMessage(response));
+  }
+}
+
+/** A collection's embedding model, the models on offer, and the progress of a change. */
+export interface EmbeddingProfileView {
+  profile: string;
+  options: string[];
+  target: string | null;
+  status: string | null;
+  done: number;
+  total: number;
+}
+
+/** Read the collection's embedding model and the progress of a change to another. */
+export async function getEmbeddingProfile(
+  base: string,
+  collectionId: string,
+): Promise<EmbeddingProfileView> {
+  const response = await authedFetch(`${base}/collections/${collectionId}/embedding-profile`);
+  if (!response.ok) {
+    throw new Error(await errorMessage(response));
+  }
+  return (await response.json()) as EmbeddingProfileView;
+}
+
+/** Rebuild the collection's vectors with another embedding model (202; runs in the background). */
+export async function changeEmbeddingProfile(
+  base: string,
+  collectionId: string,
+  profile: string,
+): Promise<EmbeddingProfileView> {
+  const response = await authedFetch(`${base}/collections/${collectionId}/embedding-profile`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ profile }),
+  });
+  if (!response.ok) {
+    throw new Error(await errorMessage(response));
+  }
+  return (await response.json()) as EmbeddingProfileView;
+}
+
 /** Delete one of the user's conversations. The API answers 204 with no body. */
 export async function deleteConversation(
   base: string,
   collectionId: string,
   conversationId: string,
 ): Promise<void> {
-  const response = await fetch(
+  const response = await authedFetch(
     `${base}/collections/${collectionId}/conversations/${conversationId}`,
     { method: "DELETE" },
   );

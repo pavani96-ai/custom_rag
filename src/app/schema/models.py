@@ -1,3 +1,5 @@
+
+
 """Pydantic models for HTTP requests and responses, and provider response payloads."""
 
 from datetime import datetime
@@ -26,6 +28,14 @@ class CollectionIn(BaseModel):
     description: str = Field(default="", max_length=2000)
     instructions: str = Field(default="", max_length=8000)
     response_preferences: ResponsePreferences = Field(default_factory=ResponsePreferences)
+    # QueryMesh may answer over this collection and add arXiv papers to it.
+    research: bool = False
+
+
+class MeOut(BaseModel):
+    """The signed-in caller as the API resolved them (a verified token's user, or the dev user)."""
+
+    user_id: UUID
 
 
 class CollectionOut(BaseModel):
@@ -34,6 +44,36 @@ class CollectionOut(BaseModel):
     id: UUID
     workspace_id: UUID
     title: str
+    research: bool
+
+
+class EmbeddingProfileIn(BaseModel):
+    """Move a collection to this embedding profile (model:dimension, from the offered list)."""
+
+    profile: str = Field(min_length=1, max_length=120)
+
+
+class EmbeddingProfileOut(BaseModel):
+    """The collection's embedding profile, the profiles on offer, and a rebuild's progress."""
+
+    profile: str
+    options: list[str]
+    target: str | None = None
+    status: str | None = None
+    done: int = 0
+    total: int = 0
+
+
+class CollectionResearchIn(BaseModel):
+    """Turn a collection's research flag on or off."""
+
+    research: bool
+
+
+class LinkUpload(BaseModel):
+    """A web link to download and store as one document."""
+
+    url: str = Field(min_length=8, max_length=2048)
 
 
 class UploadResult(BaseModel):
@@ -76,12 +116,11 @@ class SearchIn(BaseModel):
 
     query: str = Field(min_length=1, max_length=2000)
     top_k: int = Field(default=5, ge=1, le=40)
-    # Set by the router for a question that needs several linked facts: the graph branch then
-    # reads more chunks with its multihop weight. Plain callers leave it off.
+    # Set by the router for a question that needs several linked facts: a small model checks the
+    # first search's passages and a missing fact is searched for on its own, and the graph branch
+    # reads more chunks with its multihop weight. /search honors it too (the QueryMesh agents
+    # send it). Plain callers leave it off.
     multihop: bool = False
-    # Set by the router for a question across several documents: each ready text document is
-    # searched on its own and keeps a few passages (spread search, 2026-12-08).
-    spread: bool = False
     # Search only this ready document (the router sets it when the question names a document).
     document_id: UUID | None = None
 
@@ -159,7 +198,7 @@ class Answer(BaseModel):
     sources: list[CitedPassage]
     retrieved_contexts: list[CitedPassage] | None = None
     route: Literal[
-        "hybrid", "sql", "summary", "multistep", "off_topic", "small_talk"
+        "hybrid", "sql", "summary", "multistep", "off_topic", "small_talk", "blocked"
     ] | None = None
     standalone_question: str | None = None
     executed_sql: list[ExecutedQuery] | None = None
@@ -229,7 +268,7 @@ class ConversationDetail(BaseModel):
     messages: list[MessageOut]
 
 
-RouteKind = Literal["hybrid", "sql", "summary", "multistep", "off_topic"]
+RouteKind = Literal["hybrid", "sql", "summary", "multistep", "off_topic", "blocked"]
 
 
 class DatasetSummary(BaseModel):
@@ -293,10 +332,11 @@ class SummaryFocus(BaseModel):
     generic: bool
 
 
-class QuestionParts(BaseModel):
-    """The short search questions a multi-part question splits into, one per fact it asks for."""
+class Sufficiency(BaseModel):
+    """The check of a multihop question's passages: enough, or the facts still missing."""
 
-    parts: list[str]
+    sufficient: bool
+    missing: list[str]
 
 
 class QueryPlan(BaseModel):
@@ -317,6 +357,14 @@ class RouteAnswers(SystemOneResponse):
     join_dataset: ChoiceAnswer | None = None
     document: ChoiceAnswer | None = None
     multihop: ChoiceAnswer | None = None
+    whole_document: ChoiceAnswer | None = None
+    injection: ChoiceAnswer | None = None
+
+
+class AnswerRailAnswers(SystemOneResponse):
+    """The answer rail's TypeSafe response: one yes/no choice, "yes" blocks the answer."""
+
+    block: ChoiceAnswer
 
 
 class RouteDecision(BaseModel):
@@ -328,6 +376,7 @@ class RouteDecision(BaseModel):
     multistep: several parts, or one part needs another's answer, from tables, documents, or
     both. Answered by plan-and-execute.
     off_topic: about nothing in the collection; refused with no search (2026-12-08).
+    blocked: the router's injection choice said yes; refused with no search (2026-12-08).
     """
 
     route: RouteKind
@@ -340,5 +389,3 @@ class RouteDecision(BaseModel):
     # True when the answer needs facts linked across the text. Document search then reads more
     # graph chunks (not a route: the question still uses hybrid search).
     multihop: bool = False
-    # True for a question across several documents: hybrid search keeps passages from each one.
-    spread: bool = False

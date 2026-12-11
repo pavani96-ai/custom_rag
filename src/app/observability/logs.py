@@ -8,12 +8,15 @@ trace field and a severity field.
 import logging
 import sys
 from collections.abc import MutableMapping
-from typing import Any
+from typing import Any, TextIO
 
 import structlog
 from opentelemetry import trace
 
+from app.config.settings import get_settings
+
 Processor = Any
+_configured = False
 
 
 def add_trace_context(
@@ -43,9 +46,17 @@ def make_gcp_fields(project: str) -> Processor:
     return add_gcp_fields
 
 
-def configure_logging(level: str, gcp_project: str = "") -> None:
-    """Send every log line to stdout as one JSON object."""
-    logging.basicConfig(format="%(message)s", stream=sys.stdout, level=level.upper(), force=True)
+def configure_logging(level: str, gcp_project: str = "", stream: TextIO | None = None) -> None:
+    """Send every log line to stream (stdout unless a CLI keeps stdout for its output) as JSON.
+
+    stdout is looked up here, not in the signature, so a test that swaps sys.stdout sees the logs.
+    App code does not call this: `get_logger` does, with the settings.
+    """
+    global _configured
+    _configured = True
+    logging.basicConfig(
+        format="%(message)s", stream=stream or sys.stdout, level=level.upper(), force=True
+    )
     structlog.configure(
         processors=[
             structlog.contextvars.merge_contextvars, structlog.stdlib.add_log_level,
@@ -59,15 +70,34 @@ def configure_logging(level: str, gcp_project: str = "") -> None:
     )
 
 
-def get_logger(name: str) -> Any:
-    """Return a structured logger for the named module."""
-    return structlog.stdlib.get_logger(name)
+def ensure_logging_configured() -> None:
+    """Set logging up from settings (LOG_LEVEL, GOOGLE_CLOUD_PROJECT, LOG_STREAM) once."""
+    global _configured
+    if _configured:
+        return
+    settings = get_settings()
+    stream = sys.stderr if settings.log_stream == "stderr" else sys.stdout
+    configure_logging(settings.log_level, settings.google_cloud_project, stream)
+
+
+def get_logger(name: str) -> structlog.stdlib.BoundLogger:
+    """Return the logger for a module: call it as `logger = get_logger(__name__)`.
+
+    The first call sets logging up from settings, so no entry point has to.
+    """
+    ensure_logging_configured()
+    return structlog.get_logger(name)
 
 
 def start_log_context(**fields: Any) -> None:
     """Start a fresh log context (one request or job): drop old fields and bind these to every
     log line that follows."""
     structlog.contextvars.clear_contextvars()
+    structlog.contextvars.bind_contextvars(**fields)
+
+
+def bind_log_context(**fields: Any) -> None:
+    """Add fields to the current log context without dropping the ones already bound."""
     structlog.contextvars.bind_contextvars(**fields)
 
 

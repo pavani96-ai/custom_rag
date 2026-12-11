@@ -1,51 +1,21 @@
 """Pure ingest steps: read document pages, split them into chunks, and derive stable chunk IDs."""
 
-import json
-import re
 import tempfile
 from dataclasses import dataclass
-from functools import lru_cache
 from pathlib import Path
 from typing import Any
 from uuid import NAMESPACE_URL, uuid5
 
-from docling.datamodel.base_models import FormatToExtensions, InputFormat
-from docling.datamodel.pipeline_options import PdfPipelineOptions
-from docling.document_converter import DocumentConverter, ImageFormatOption, PdfFormatOption
-from docling_core.transforms.chunker.hierarchical_chunker import (
-    ChunkingDocSerializer,
-    ChunkingSerializerProvider,
-)
-from docling_core.transforms.chunker.hybrid_chunker import HybridChunker
-from docling_core.transforms.serializer.base import BaseDocSerializer
-from docling_core.transforms.serializer.markdown import MarkdownTableSerializer
-from docling_core.types.doc import DoclingDocument
 from llama_index.core import Document, SimpleDirectoryReader
 from llama_index.core.ingestion import IngestionPipeline
 from llama_index.core.node_parser import SentenceSplitter
 from llama_index.core.schema import BaseNode
-from llama_index.node_parser.docling import DoclingNodeParser
-from llama_index.readers.docling import DoclingReader
 
 from app.config.settings import Settings
-from app.rag.structured.table_query import TableCard
+from app.rag.prompts.patterns import LAYOUT_SUFFIXES
+from app.rag.providers.layout_reader import read_layout
+from app.rag.structured.table_cards import TableCard
 from app.utils.fingerprint import fingerprint
-
-# Every file type the installed Docling reads goes to Docling; only the rest use
-# SimpleDirectoryReader and SentenceSplitter (owner, 2026-12-08: "if and only if the document
-# cannot be handled by Docling"). The list comes from Docling, so a new Docling format needs no
-# change here. Docling reads .json only as its own document format, so .json is left out (a JSON
-# upload is a table file and never reaches the chunker).
-DOCLING_SUFFIXES = frozenset(
-    f".{extension}" for extensions in FormatToExtensions.values() for extension in extensions
-) - {".json"}
-# Docling reads .txt as Markdown, so plain-text titles ("CHAPTER XVII.") give it no structure,
-# only bigger chunks. A .txt goes to Docling only when it has Markdown headings (owner,
-# 2026-12-08: on the novel, Docling chunks passed 53 of 64 hand-graded questions, the sentence
-# splitter 58).
-MARKDOWN_HEADING = re.compile(rb"^#{1,6}[ \t]+\S", re.MULTILINE)
-TXT_MIN_HEADINGS = 2
-
 
 # tidy_text writes paragraph breaks as one blank line; the splitter prefers to cut there.
 PARAGRAPH_BREAK = "\n\n"
@@ -166,127 +136,121 @@ def _to_chunks(document_id: str, nodes: list[BaseNode]) -> list[Chunk]:
     return chunks
 
 
-def is_docling_suffix(suffix: str) -> bool:
-    """Return True when the installed Docling reads files with this suffix."""
-    return suffix.lower() in DOCLING_SUFFIXES
+def uses_layout_reader(suffix: str) -> bool:
+    """Return True when the layout ingestor reads this file type (PDF, DOCX, PPTX, HTML)."""
+    return suffix.lower() in LAYOUT_SUFFIXES
 
 
-def uses_docling(suffix: str, data: bytes) -> bool:
-    """Return True when Docling chunks this file: a type it reads, and a .txt with headings."""
-    if not is_docling_suffix(suffix):
-        return False
-    return suffix.lower() != ".txt" or has_markdown_headings(data)
-
-
-def has_markdown_headings(data: bytes) -> bool:
-    """Return True when the text has at least TXT_MIN_HEADINGS Markdown heading lines."""
-    return len(MARKDOWN_HEADING.findall(data)) >= TXT_MIN_HEADINGS
-
-
-def build_docling_chunks(
+def build_layout_chunks(
     document_id: str, data: bytes, suffix: str, settings: Settings
 ) -> tuple[int, list[Chunk]]:
-    """Convert a file with DoclingReader, chunk it with HybridChunker, and return (pages, chunks).
+    """Read a file with the layout ingestor, chunk its blocks, and return (pages, chunks).
 
-    The bytes are written to a private temporary folder that is deleted before chunking.
+    Blocks under one heading on one page are joined up to LAYOUT_CHUNK_CHARS; a table is a chunk
+    of its own, split by rows with its header repeated when it is longer than that.
     """
-    with tempfile.TemporaryDirectory() as folder:
-        path = Path(folder) / f"original{suffix.lower()}"
-        path.write_bytes(data)
-        documents = _load_docling_documents(path)
-    nodes = _parse_docling_nodes(documents, settings)
-    chunks = _docling_chunks(document_id, nodes)
-    return _docling_page_count(documents), chunks
+    document = read_layout(data, suffix, settings)
+    pieces = [piece for block in document.chunks() for piece in _block_pieces(block, settings)]
+    chunks = _layout_chunks(document_id, _joined(pieces, settings.layout_chunk_chars))
+    return _layout_page_count(document.json), chunks
 
 
-def _load_docling_documents(path: Path) -> list[Document]:
-    """Convert one file with Docling and export it as its JSON document model."""
-    reader = DoclingReader(
-        doc_converter=_docling_converter(), export_type=DoclingReader.ExportType.JSON
+@dataclass(frozen=True)
+class _Piece:
+    """One layout block's text with the page and heading path it sits under."""
+
+    page: int
+    headings: str
+    text: str
+    is_table: bool = False
+
+
+def _block_pieces(block: Any, settings: Settings) -> list[_Piece]:
+    """Turn one paragraph, list item, or table block into pieces no longer than a chunk."""
+    page = block.page_idx + 1 if block.page_idx >= 0 else 1
+    headings = " > ".join(
+        parent.to_text() for parent in block.parent_chain() if parent.tag == "header"
     )
-    return reader.load_data(file_path=path)
+    if block.tag == "table":
+        return [
+            _Piece(page, headings, text, is_table=True)
+            for text in _table_texts(block, settings.layout_chunk_chars)
+        ]
+    text = block.to_text(include_children=True, recurse=True).strip()
+    if not text:
+        return []
+    return [_Piece(page, headings, part) for part in _split_long(text, settings)]
 
 
-@lru_cache(maxsize=1)
-def _docling_converter() -> DocumentConverter:
-    """Return a Docling converter with OCR off: it reads only a file's own text layer.
-
-    Scanned pages and images give no text here, so indexing sends them to Document AI, the
-    one OCR engine (2026-12-07, owner's decision; RapidOCR was removed).
-    """
-    options = PdfPipelineOptions(do_ocr=False)
-    return DocumentConverter(
-        format_options={
-            InputFormat.PDF: PdfFormatOption(pipeline_options=options),
-            InputFormat.IMAGE: ImageFormatOption(pipeline_options=options),
-        }
+def _split_long(text: str, settings: Settings) -> list[str]:
+    """Split a block longer than a chunk at sentence ends, as the plain reader does."""
+    if len(text) <= settings.layout_chunk_chars:
+        return [text]
+    splitter = SentenceSplitter(
+        chunk_size=settings.layout_chunk_chars, chunk_overlap=settings.chunk_overlap_chars,
+        tokenizer=list, paragraph_separator=PARAGRAPH_BREAK, include_prev_next_rel=False,
     )
+    return splitter.split_text(text)
 
 
-def _parse_docling_nodes(documents: list[Document], settings: Settings) -> list[BaseNode]:
-    """Split Docling documents into nodes, one per structure-aware chunk."""
-    chunker = _hybrid_chunker(settings.docling_tokenizer, settings.docling_max_tokens)
-    parser = DoclingNodeParser(chunker=chunker)
-    return parser.get_nodes_from_documents(documents)
+def _table_texts(table: Any, limit: int) -> list[str]:
+    """Return a table as Markdown, cut by rows into parts of at most limit characters.
 
-
-class MarkdownTableProvider(ChunkingSerializerProvider):
-    """Chunk serializer that writes tables as Markdown, with a header row over every column.
-
-    Docling's default writes each cell as "row, column = value", which loses which value
-    belongs to which column when header cells are merged. A Markdown table keeps every value
-    under its column heading.
+    Every part starts with the header row, so each value keeps its column heading.
     """
-
-    def get_serializer(self, doc: DoclingDocument) -> BaseDocSerializer:
-        """Return the chunking serializer with the Markdown table serializer."""
-        return ChunkingDocSerializer(doc=doc, table_serializer=MarkdownTableSerializer())
-
-
-@lru_cache(maxsize=4)
-def _hybrid_chunker(tokenizer: str, max_tokens: int) -> HybridChunker:
-    """Build the token-aware chunker once per tokenizer, since loading a tokenizer is slow.
-
-    Tables are written as Markdown, and a table split across chunks repeats its header row.
-    """
-    return HybridChunker(
-        tokenizer=tokenizer, max_tokens=max_tokens, serializer_provider=MarkdownTableProvider(),
-        repeat_table_header=True,
-    )
+    header = "\n".join(row.to_text() for row in table.headers).strip()
+    parts: list[str] = []
+    current = header
+    for row in table.rows:
+        line = row.to_text().strip()
+        if current != header and len(current) + len(line) + 1 > limit:
+            parts.append(current)
+            current = header
+        current = f"{current}\n{line}" if current else line
+    if current and current != header:
+        parts.append(current)
+    return parts or ([header] if header else [])
 
 
-def _docling_chunks(document_id: str, nodes: list[BaseNode]) -> list[Chunk]:
-    """Turn Docling nodes into chunks with stable IDs, numbered within each page."""
+def _joined(pieces: list[_Piece], limit: int) -> list[_Piece]:
+    """Join neighboring text pieces with the same page and headings, up to limit characters."""
+    joined: list[_Piece] = []
+    for piece in pieces:
+        last = joined[-1] if joined else None
+        if last and _can_join(last, piece, limit):
+            text = f"{last.text}{PARAGRAPH_BREAK}{piece.text}"
+            joined[-1] = _Piece(last.page, last.headings, text)
+        else:
+            joined.append(piece)
+    return joined
+
+
+def _can_join(last: _Piece, piece: _Piece, limit: int) -> bool:
+    """Return True when the piece continues the last one: same page and headings, still short."""
+    if last.is_table or piece.is_table:
+        return False
+    same_place = (last.page, last.headings) == (piece.page, piece.headings)
+    return same_place and len(last.text) + len(piece.text) + len(PARAGRAPH_BREAK) <= limit
+
+
+def _layout_chunks(document_id: str, pieces: list[_Piece]) -> list[Chunk]:
+    """Turn pieces into chunks with stable IDs, numbered within each page."""
     chunks: list[Chunk] = []
     next_index: dict[int, int] = {}
-    for node in nodes:
-        text = node.get_content()
-        if not normalize(text):
+    for piece in pieces:
+        if not normalize(piece.text):
             continue
-        page = _first_page(node.metadata)
-        index = next_index.get(page, 0)
-        headings = " > ".join(str(heading) for heading in node.metadata.get("headings") or [])
-        chunk_id = chunk_id_for(document_id, page, index, text)
-        chunks.append(Chunk(chunk_id, page, text, headings, position=len(chunks)))
-        next_index[page] = index + 1
+        index = next_index.get(piece.page, 0)
+        chunk_id = chunk_id_for(document_id, piece.page, index, piece.text)
+        chunks.append(Chunk(chunk_id, piece.page, piece.text, piece.headings, len(chunks)))
+        next_index[piece.page] = index + 1
     return chunks
 
 
-def _first_page(metadata: dict[str, Any]) -> int:
-    """Return the lowest page number in a chunk's provenance, or 1 when none is recorded."""
-    pages = [
-        prov.get("page_no")
-        for item in metadata.get("doc_items") or []
-        for prov in item.get("prov") or []
-    ]
-    numbers = [page for page in pages if isinstance(page, int)]
-    return min(numbers) if numbers else 1
+def _layout_page_count(blocks: list[dict[str, Any]]) -> int:
+    """Return the page count from the highest block page index, counting one for no pages.
 
-
-def _docling_page_count(documents: list[Document]) -> int:
-    """Return the page count recorded in the Docling JSON, counting one for a file without pages.
-
-    Blank pages still count, so this reads the document's page table, not the chunks.
+    Pages with no text have no blocks, so a document ending in blank pages counts short.
     """
-    counts = [len(json.loads(document.text).get("pages") or {}) for document in documents]
-    return max(sum(counts), 1)
+    pages = [block.get("page_idx", -1) for block in blocks]
+    return max(max(pages, default=-1) + 1, 1)

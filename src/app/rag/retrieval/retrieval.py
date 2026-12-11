@@ -1,84 +1,100 @@
-"""Retrieval steps: scoped vector and BM25 branches on the chunk index, fusion, reranking."""
+"""Retrieval steps: scoped vector, keyword and graph branches on Neo4j, fusion, reranking."""
 
-import contextvars
-from concurrent.futures import ThreadPoolExecutor
+import asyncio
+from collections.abc import Awaitable
 from itertools import zip_longest
 from typing import Any
 
-import requests
-from llama_index.core import VectorStoreIndex
+from google.api_core.exceptions import GoogleAPICallError
+from google.auth.exceptions import GoogleAuthError
 from llama_index.core.postprocessor.types import BaseNodePostprocessor
 from llama_index.core.schema import NodeWithScore, QueryBundle, TextNode
-from llama_index.core.vector_stores import FilterOperator, MetadataFilter, MetadataFilters
-from llama_index.postprocessor.jinaai_rerank import JinaRerank
-from opensearchpy import OpenSearch
 from pydantic import ConfigDict
 
 from app.config.settings import Settings
-from app.exception_handling.exceptions import RerankError
-from app.observability import get_logger
+from app.exception_handling.exceptions import RerankError, StaleIndexError
+from app.observability.logs import get_logger
 from app.observability.metrics import record_provider_retry, record_rate_limited
 from app.observability.tracing import record_step, timed_stage
-from app.rag.ingestion.keyword import bm25_search
-from app.rag.providers.embedder import JINA_PROVIDER
+from app.rag.providers import profiles
+from app.rag.providers.embedder import Embedder, VertexEmbedder
+from app.rag.providers.profiles import EmbeddingProfile
+from app.rag.providers.reranker import VERTEX_RANK_PROVIDER, AsyncVertexRerank
 from app.rag.retrieval.graph_retrieval import graph_search
-from app.rag.storage.vectorstore import load_neighbors, search_client
+from app.rag.storage.chunk_store import (
+    VECTOR_INDEX,
+    AsyncChunkStore,
+    get_async_chunk_store,
+    node_from_map,
+)
 from app.schema.models import CitedPassage, Passage
-from app.utils.retry import with_backoff
+from app.utils.concurrency import gather_all
+from app.utils.retry import awith_backoff
 
 logger = get_logger(__name__)
 
-def build_search_filters(collection_id: str, document_ids: list[str]) -> MetadataFilters:
-    """Scope a search to one collection and the given ready documents.
-
-    Reference-list chunks are searched like any other chunk: the section filter was removed
-    (owner, 2026-12-08); the graph still never reads them.
-    """
-    return MetadataFilters(filters=[
-        MetadataFilter(key="collection_id", value=collection_id),
-        MetadataFilter(key="source_document_id", value=document_ids, operator=FilterOperator.IN),
-    ])
+RERANK_ERRORS = (GoogleAPICallError, GoogleAuthError, ValueError, KeyError, TimeoutError)
+RATE_LIMITED = 429
 
 
-def fused_search(
-    index: VectorStoreIndex, client: OpenSearch, collection_id: str, document_ids: list[str],
-    top_k: int, query: str | QueryBundle, settings: Settings, multihop: bool = False,
+async def fused_search(
+    store: AsyncChunkStore, embedder: Embedder, collection_id: str, document_ids: list[str],
+    top_k: int, query: str, settings: Settings, multihop: bool = False,
+    query_embedding: list[float] | None = None, profile: EmbeddingProfile | None = None,
 ) -> list[NodeWithScore]:
-    """Run the vector, BM25 and (when its weight is above 0) graph branches at the same time.
+    """Run the vector, keyword and (when its weight is above 0) graph branches at the same time.
 
-    The branches are independent, so they run on threads. Each thread gets a copy of the
-    caller's context, so tracing spans and log fields stay attached. An error in the vector or
-    keyword branch is raised here; a graph error is logged and that branch counts as empty. A
-    multihop question uses the multihop graph weight and reads more graph chunks. A QueryBundle
-    with an embedding lets several searches share one query embedding (spread search).
+    A collection moved to another embedding profile (owner, 2026-12-11) has its question
+    embedded with that profile's model for the vector branch and searched in its index; the
+    graph branch keeps the default embedding, since entity vectors stay on the default profile.
+
+    The branches are independent asyncio tasks that share one query embedding (the caller may
+    pass it). An error in the vector or keyword
+    branch is raised here, once every branch has finished; a graph error is logged and that
+    branch counts as empty. A multihop question uses the multihop graph weight and reads more
+    graph chunks.
     """
-    bundle = query if isinstance(query, QueryBundle) else QueryBundle(query_str=query)
-    text = bundle.query_str
-    filters = build_search_filters(collection_id, document_ids)
     graph_weight = _graph_weight(settings, multihop)
-    with timed_stage("hybrid_search"), ThreadPoolExecutor(max_workers=3) as pool:
-        record_step(input=text)
-        vector = pool.submit(
-            contextvars.copy_context().run, _vector_branch, index, filters, top_k, bundle
-        )
-        keyword = pool.submit(
-            contextvars.copy_context().run, _keyword_branch, client, text, collection_id,
-            document_ids, top_k, settings,
-        )
-        graph = None
-        if graph_weight > 0:
-            graph = pool.submit(
-                contextvars.copy_context().run, _graph_branch, client, text, collection_id,
-                document_ids, multihop, settings,
-            )
-        branches = [vector.result(), keyword.result()]
+    with timed_stage("hybrid_search"):
+        record_step(input=query)
+        embedding = asyncio.ensure_future(_query_embedding(embedder, query, query_embedding))
+        vector = embedding if profile is None else _profile_embedding(profile, query, settings)
+        branches = [
+            _vector_branch(store, vector, collection_id, document_ids, top_k, profile),
+            _keyword_branch(store, query, collection_id, document_ids, top_k),
+        ]
         weights = [settings.retrieval_vector_weight, settings.retrieval_keyword_weight]
-        if graph is not None:
-            branches.append(graph.result())
+        if graph_weight > 0:
+            branches.append(
+                _graph_branch(store, embedding, collection_id, document_ids, multihop, settings)
+            )
             weights.append(graph_weight)
-        fused = weighted_fusion(branches, weights, top_k, settings.retrieval_rrf_k)
+        results = await gather_all(*branches)
+        fused = weighted_fusion(results, weights, top_k, settings.retrieval_rrf_k)
         record_step(output=_hits_view(fused))
     return fused
+
+
+def _profile_embedding(
+    profile: EmbeddingProfile, query: str, settings: Settings
+) -> "asyncio.Future[list[float]]":
+    """Start embedding the question with the profile's model; the future holds the vector."""
+    embedder = VertexEmbedder(profiles.settings_for(settings, profile), "query")
+    return asyncio.ensure_future(_first(embedder.aembed([query])))
+
+
+async def _first(vectors: "Awaitable[list[list[float]]]") -> list[float]:
+    """Return the first vector of an embedding call."""
+    return (await vectors)[0]
+
+
+async def _query_embedding(
+    embedder: Embedder, query: str, given: list[float] | None
+) -> list[float]:
+    """Return the question's embedding: the one the caller passed, else embed it once."""
+    if given is not None:
+        return given
+    return (await embedder.aembed([query]))[0]
 
 
 def _graph_weight(settings: Settings, multihop: bool) -> float:
@@ -88,45 +104,45 @@ def _graph_weight(settings: Settings, multihop: bool) -> float:
     return settings.retrieval_graph_weight
 
 
-def _graph_branch(
-    client: OpenSearch, query: str, collection_id: str, document_ids: list[str], multihop: bool,
-    settings: Settings,
+async def _graph_branch(
+    store: AsyncChunkStore, embedding: "asyncio.Future[list[float]]", collection_id: str,
+    document_ids: list[str], multihop: bool, settings: Settings,
 ) -> list[NodeWithScore]:
     """Run the graph search. Any failure is logged and gives no candidates, never an error."""
     top_k = settings.graph_multihop_top_k if multihop else settings.graph_top_k
     with timed_stage("graph_search"):
-        record_step(input=query)
         try:
-            matches = graph_search(
-                client, query, collection_id, document_ids, top_k, multihop, settings
+            matches = await graph_search(
+                store, await embedding, collection_id, document_ids, top_k, multihop, settings
             )
-        except Exception as error:  # the graph is an extra source; vector and BM25 still answer
+        except Exception as error:  # the graph is an extra source; vector and keyword still answer
             logger.warning("graph_branch_failed", error=type(error).__name__)
             return []
         record_step(output=_hits_view(matches))
         return matches
 
 
-def _vector_branch(
-    index: VectorStoreIndex, filters: MetadataFilters, top_k: int, query: QueryBundle
+async def _vector_branch(
+    store: AsyncChunkStore, embedding: "asyncio.Future[list[float]]", collection_id: str,
+    document_ids: list[str], top_k: int, profile: EmbeddingProfile | None = None,
 ) -> list[NodeWithScore]:
-    """Embed the query (unless the bundle has its embedding) and run the scoped k-NN search."""
+    """Run the scoped nearest-chunk search with the question's embedding."""
+    index = VECTOR_INDEX if profile is None else profile.index
     with timed_stage("vector_search"):
-        record_step(input=query.query_str)
-        retriever = index.as_retriever(similarity_top_k=top_k, filters=filters)
-        matches = retriever.retrieve(query)
+        matches = await store.vector_search(
+            await embedding, collection_id, document_ids, top_k, index
+        )
         record_step(output=_hits_view(matches))
         return matches
 
 
-def _keyword_branch(
-    client: OpenSearch, query: str, collection_id: str, document_ids: list[str], top_k: int,
-    settings: Settings,
+async def _keyword_branch(
+    store: AsyncChunkStore, query: str, collection_id: str, document_ids: list[str], top_k: int,
 ) -> list[NodeWithScore]:
-    """Run the scoped BM25 search."""
+    """Run the scoped keyword search."""
     with timed_stage("keyword_search"):
         record_step(input=query)
-        matches = bm25_search(client, query, collection_id, document_ids, top_k, settings)
+        matches = await store.keyword_search(query, collection_id, document_ids, top_k)
         record_step(output=_hits_view(matches))
         return matches
 
@@ -156,34 +172,38 @@ def weighted_fusion(
 
 
 def to_passage(match: NodeWithScore) -> Passage:
-    """Convert a retrieved node into the public passage model."""
+    """Convert a retrieved node into the public passage model.
+
+    Raises StaleIndexError for a chunk indexed under the older layout, which has no chunk ID,
+    filename, or page.
+    """
     meta = match.node.metadata
-    return Passage(
-        chunk_id=meta["chunk_id"], document_id=meta["source_document_id"],
-        filename=meta["filename"], page=meta["page"], text=match.node.get_content(),
-        score=match.get_score(), injection_risk=bool(meta.get("injection_risk", False)),
-        chunk_index=meta.get("chunk_index"), document_title=meta.get("document_title") or "",
-    )
+    try:
+        return Passage(
+            chunk_id=meta["chunk_id"], document_id=meta["source_document_id"],
+            filename=meta["filename"], page=meta["page"], text=match.node.get_content(),
+            score=match.get_score(), injection_risk=bool(meta.get("injection_risk", False)),
+            chunk_index=meta.get("chunk_index"), document_title=meta.get("document_title") or "",
+        )
+    except KeyError as error:
+        raise StaleIndexError(str(error)) from error
 
 
-def rerank_passages(
+async def rerank_passages(
     passages: list[Passage], query: str, top_n: int, settings: Settings, multihop: bool = False,
 ) -> list[CitedPassage]:
     """Rerank, add neighbors to the best passages, then keep what fits in the text budget.
 
     Neighbors are added before the budget, so a top passage keeps its neighbors ahead of
     lower-ranked passages (2026-12-08). A multihop question uses NEIGHBOR_CHUNKS_MULTIHOP.
-    Passages stay in rerank order for every question, spread ones included: a per-document
-    round-robin put a weak passage from an unrelated document early, and the budget walk stopped
-    at its negative score (chat kept 3-6 passages on broad questions, 2026-12-08). Spread
-    coverage comes from searching each document on its own. Citation IDs follow the kept order.
+    Passages stay in rerank order for every question. Citation IDs follow the kept order.
     """
     by_id = _unique_by_chunk(passages)
-    ranked = _ranked(by_id, query, top_n, settings)
-    return _cited_with_neighbors(ranked, by_id, settings, multihop)
+    ranked = await _ranked(by_id, query, top_n, settings)
+    return await _cited_with_neighbors(ranked, by_id, settings, multihop)
 
 
-def rerank_part_searches(
+async def rerank_part_searches(
     searches: list[tuple[str, list[Passage]]], top_n: int, settings: Settings,
     multihop: bool = False,
 ) -> list[CitedPassage]:
@@ -202,10 +222,10 @@ def rerank_part_searches(
         for chunk_id, passage in found.items():
             by_id.setdefault(chunk_id, passage)
         if found:
-            ranked = _ranked(found, query, top_n, settings)
+            ranked = await _ranked(found, query, top_n, settings)
             rankings.append([m for m in ranked if m.get_score() >= settings.rerank_min_score])
     merged = take_in_turn(rankings, top_n)
-    return _cited_with_neighbors(merged, by_id, settings, multihop)
+    return await _cited_with_neighbors(merged, by_id, settings, multihop)
 
 
 def take_in_turn(rankings: list[list[NodeWithScore]], limit: int) -> list[NodeWithScore]:
@@ -220,7 +240,7 @@ def take_in_turn(rankings: list[list[NodeWithScore]], limit: int) -> list[NodeWi
     return merged[:limit]
 
 
-def _ranked(
+async def _ranked(
     by_id: dict[str, Passage], query: str, top_n: int, settings: Settings
 ) -> list[NodeWithScore]:
     """Rerank the passages against the query, recorded as one rerank stage."""
@@ -230,19 +250,20 @@ def _ranked(
     ]
     with timed_stage("rerank"):
         record_step(input=query, metadata={"candidates": len(nodes)})
-        ranked = _run_rerank(nodes, query, top_n, settings)
+        ranked = await _run_rerank(nodes, query, top_n, settings)
         record_step(output=[_ranked_view(by_id[match.node.node_id], match) for match in ranked])
     return ranked
 
 
-def _cited_with_neighbors(
+async def _cited_with_neighbors(
     ranked: list[NodeWithScore], by_id: dict[str, Passage], settings: Settings, multihop: bool,
 ) -> list[CitedPassage]:
     """Add neighbors to the best ranked passages, keep what fits the budget, and number them."""
     window = settings.neighbor_chunks_multihop if multihop else settings.neighbor_chunks
-    expanded = NeighborPostprocessor(settings=settings, window=window).postprocess_nodes(
-        _with_metadata(ranked, by_id)
+    neighbors = NeighborPostprocessor(
+        settings=settings, store=get_async_chunk_store(settings), window=window
     )
+    expanded = await neighbors.apostprocess_nodes(_with_metadata(ranked, by_id))
     for match in expanded:
         if match.node.node_id not in by_id:
             by_id[match.node.node_id] = to_passage(match)
@@ -358,28 +379,30 @@ def _ranked_view(passage: Passage, match: NodeWithScore) -> dict[str, Any]:
     }
 
 
-def _run_rerank(
+async def _run_rerank(
     nodes: list[NodeWithScore], query: str, top_n: int, settings: Settings
 ) -> list[NodeWithScore]:
-    """Rank nodes with Jina's reranker. Raises RerankError on a missing key or failed call."""
-    key = settings.jina_api_key.get_secret_value().strip()
-    if not key:
-        raise RerankError("Set JINA_API_KEY in .env to enable reranking.")
-    reranker = JinaRerank(api_key=key, top_n=top_n, model=settings.jina_rerank_model)
+    """Rank nodes with Vertex AI's ranking model. Raises RerankError on a failed call."""
+    if not settings.google_cloud_project:
+        raise RerankError("Set GOOGLE_CLOUD_PROJECT and Vertex AI credentials to enable reranking.")
+    reranker = AsyncVertexRerank(
+        project=settings.google_cloud_project, top_n=top_n, model=settings.rerank_model,
+        timeout_s=settings.rerank_timeout_s,
+    )
     try:
-        return with_backoff(
-            lambda: reranker.postprocess_nodes(nodes, query_str=query),
+        return await awith_backoff(
+            lambda: reranker.apostprocess_nodes(nodes, query_str=query),
             settings.rerank_retry_attempts, settings.rerank_retry_base_s, on_retry=_rerank_retry,
         )
-    except (RuntimeError, KeyError, requests.RequestException) as error:
-        raise RerankError("Jina reranking request failed.") from error
+    except RERANK_ERRORS as error:
+        raise RerankError("Vertex reranking request failed.") from error
 
 
 def _rerank_retry(error: Exception) -> None:
     """Count and log a rerank call that is about to be retried (rate limit or network)."""
-    if "rate limit" in str(error).lower():
-        record_rate_limited(JINA_PROVIDER)
-    record_provider_retry(JINA_PROVIDER)
+    if getattr(error, "code", None) == RATE_LIMITED:
+        record_rate_limited(VERTEX_RANK_PROVIDER)
+    record_provider_retry(VERTEX_RANK_PROVIDER)
     logger.warning("rerank_retry", error=type(error).__name__)
 
 
@@ -404,6 +427,7 @@ class NeighborPostprocessor(BaseNodePostprocessor):
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
     settings: Settings
+    store: AsyncChunkStore
     # Chunks on each side; None means NEIGHBOR_CHUNKS (multihop questions pass a wider one).
     window: int | None = None
 
@@ -415,6 +439,12 @@ class NeighborPostprocessor(BaseNodePostprocessor):
     def _postprocess_nodes(
         self, nodes: list[NodeWithScore], query_bundle: QueryBundle | None = None
     ) -> list[NodeWithScore]:
+        """Refuse a sync call: neighbors are read with the async driver (no threads)."""
+        raise NotImplementedError("NeighborPostprocessor is async only; use apostprocess_nodes")
+
+    async def _apostprocess_nodes(
+        self, nodes: list[NodeWithScore], query_bundle: QueryBundle | None = None
+    ) -> list[NodeWithScore]:
         """Return the nodes with neighbors added beside the NEIGHBOR_TOP_N best short passages."""
         window = self.settings.neighbor_chunks if self.window is None else self.window
         top = self._needing_neighbors(nodes)
@@ -422,7 +452,7 @@ class NeighborPostprocessor(BaseNodePostprocessor):
             return nodes
         with timed_stage("neighbors"):
             record_step(input={"passages": len(top), "window": window})
-            found = self._fetch(_wanted(top, nodes, window))
+            found = await self._fetch(_wanted(top, nodes, window))
             merged = self._merge(nodes, found, window, {node.node.node_id for node in top})
             record_step(output={"added": len(merged) - len(nodes)})
         return merged
@@ -435,28 +465,15 @@ class NeighborPostprocessor(BaseNodePostprocessor):
             if len(node.node.get_content()) < limit
         ]
 
-    def _fetch(self, wanted: dict[str, set[int]]) -> dict[tuple[str, int], NodeWithScore]:
-        """Load the wanted chunks, one query per document, keyed by (document, position)."""
+    async def _fetch(self, wanted: dict[str, set[int]]) -> dict[tuple[str, int], NodeWithScore]:
+        """Load the wanted chunks, one query per document at the same time."""
+        reads = [self.store.neighbors(doc, sorted(positions)) for doc, positions in wanted.items()]
         found: dict[tuple[str, int], NodeWithScore] = {}
-        if not wanted:
-            return found
-        with search_client(self.settings) as client:
-            for document_id, positions in wanted.items():
-                sources = load_neighbors(client, document_id, sorted(positions), self.settings)
-                for source in sources:
-                    node = self._node(source)
-                    found[(document_id, int(node.metadata["chunk_index"]))] = NodeWithScore(
-                        node=node, score=0.0
-                    )
+        for document_id, chunks in zip(wanted, await gather_all(*reads), strict=True):
+            for chunk in chunks:
+                match = node_from_map(chunk)
+                found[(document_id, int(match.node.metadata["chunk_index"]))] = match
         return found
-
-    def _node(self, source: dict[str, Any]) -> TextNode:
-        """Build a node from one chunk's stored document."""
-        metadata = source["metadata"]
-        return TextNode(
-            id_=metadata["chunk_id"], text=source.get(self.settings.opensearch_text_field, ""),
-            metadata=metadata,
-        )
 
     def _merge(
         self, nodes: list[NodeWithScore], found: dict[tuple[str, int], NodeWithScore], window: int,

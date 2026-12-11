@@ -10,29 +10,41 @@ from fastapi import HTTPException, UploadFile
 from psycopg import errors
 
 from app.config.settings import Settings
-from app.db.database import Db
+from app.db.database import AsyncDb
 from app.db.jobs import RetryCandidate, find_retry_candidate
 from app.exception_handling.exceptions import OriginalNotStoredError
-from app.rag.storage.document_storage import (
-    ObjectStorage,
-    store_original,
-    validate_upload,
-)
-from app.rag.storage.vectorstore import count_chunks, search_client
+from app.rag.providers.web_fetch import LinkError, fetch_link
+from app.rag.storage import document_storage
+from app.rag.storage.chunk_store import get_async_chunk_store
 from app.schema.models import IngestItem, IngestOut, UploadResult
 from app.workers.ingest import QueueResult, queue_document, requeue_document
 
 
 async def process_upload(
-    storage: ObjectStorage, collection_id: UUID, upload: UploadFile, settings: Settings
+    storage: document_storage.ObjectStorage, collection_id: UUID, upload: UploadFile,
+    settings: Settings
 ) -> UploadResult:
     """Read one upload, reject it if invalid, otherwise store it."""
     filename = upload.filename or ""
     data = await upload.read(settings.max_upload_bytes + 1)
-    problem = validate_upload(filename, data, settings)
+    problem = document_storage.validate_upload(filename, data, settings)
     if problem:
         return UploadResult(filename=filename, status="failed", error=problem)
-    return store_original(storage, collection_id, filename, data)
+    return await document_storage.store_original(storage, collection_id, filename, data)
+
+
+async def process_link(
+    storage: document_storage.ObjectStorage, collection_id: UUID, link: str, settings: Settings
+) -> UploadResult:
+    """Download a web link, reject it if invalid, otherwise store it like an upload."""
+    try:
+        filename, data = await fetch_link(link, settings)
+    except LinkError as error:
+        return UploadResult(filename="link", status="failed", error=str(error))
+    problem = document_storage.validate_upload(filename, data, settings)
+    if problem:
+        return UploadResult(filename=filename, status="failed", error=problem)
+    return await document_storage.store_original(storage, collection_id, filename, data)
 
 
 def check_batch_size(files: list[UploadFile], settings: Settings) -> None:
@@ -51,21 +63,21 @@ def accepted_response(document_id: str, job_id: str, filename: str, status: str)
     )
 
 
-def queue_one(
-    db: Db, storage: ObjectStorage, collection_id: UUID, workspace_id: str,
+async def queue_one(
+    db: AsyncDb, storage: document_storage.ObjectStorage, collection_id: UUID, workspace_id: str,
     item: IngestItem,
 ) -> IngestOut:
     """Queue indexing for one stored original and return its job IDs. 409 if not stored."""
     try:
-        result = queue_document(db, storage, collection_id, workspace_id, item)
+        result = await queue_document(db, storage, collection_id, workspace_id, item)
     except OriginalNotStoredError as exc:
         detail = f"Original not stored: {item.filename}"
         raise HTTPException(status_code=409, detail=detail) from exc
     return accepted_response(result.document_id, result.job_id, result.filename, result.status)
 
 
-def retry_one(
-    db: Db, settings: Settings, collection_id: UUID, document_id: UUID,
+async def retry_one(
+    db: AsyncDb, settings: Settings, collection_id: UUID, document_id: UUID,
     reingest: bool = False,
 ) -> IngestOut:
     """Queue a document for indexing again. 404 if unknown, 409 if it cannot be queued.
@@ -74,22 +86,23 @@ def retry_one(
     (reingest=True) also accepts any ready document, to index it again with the current
     chunking, scan, and models. A document that is queued or running is always refused.
     """
-    candidate = find_retry_candidate(db, collection_id, document_id)
+    candidate = await find_retry_candidate(db, collection_id, document_id)
     if candidate is None:
         raise HTTPException(status_code=404, detail="Unknown document.")
-    if not (reingest and candidate.status == "ready") and not _is_retryable(candidate, settings):
+    reingestable = reingest and candidate.status == "ready"
+    if not reingestable and not await _is_retryable(candidate, settings):
         detail = "Only failed or empty documents can be retried."
         raise HTTPException(status_code=409, detail=detail)
-    result = _requeue_or_conflict(db, collection_id, candidate)
+    result = await _requeue_or_conflict(db, collection_id, candidate)
     return accepted_response(result.document_id, result.job_id, result.filename, result.status)
 
 
-def _requeue_or_conflict(
-    db: Db, collection_id: UUID, candidate: RetryCandidate
+async def _requeue_or_conflict(
+    db: AsyncDb, collection_id: UUID, candidate: RetryCandidate
 ) -> QueueResult:
     """Queue the document, mapping a duplicate or concurrent retry to 409."""
     try:
-        result = requeue_document(db, collection_id, candidate)
+        result = await requeue_document(db, collection_id, candidate)
     except errors.UniqueViolation as exc:
         detail = "This file is already indexed in this collection."
         raise HTTPException(status_code=409, detail=detail) from exc
@@ -98,14 +111,13 @@ def _requeue_or_conflict(
     return result
 
 
-def _is_retryable(candidate: RetryCandidate, settings: Settings) -> bool:
+async def _is_retryable(candidate: RetryCandidate, settings: Settings) -> bool:
     """Return True for a failed document, or a ready one with no searchable chunks."""
     if candidate.status == "failed":
         return True
-    return candidate.status == "ready" and _chunk_count(candidate.document_id, settings) == 0
+    return candidate.status == "ready" and await _chunk_count(candidate.document_id, settings) == 0
 
 
-def _chunk_count(document_id: str, settings: Settings) -> int:
-    """Count a document's chunks in OpenSearch. A missing index counts as zero."""
-    with search_client(settings) as client:
-        return count_chunks(client, document_id, settings) or 0
+async def _chunk_count(document_id: str, settings: Settings) -> int:
+    """Count a document's chunks in the chunk store."""
+    return await get_async_chunk_store(settings).count(document_id)

@@ -3,24 +3,12 @@
 from typing import Any
 
 from billiard.process import current_process
-from celery import Celery
-from celery.signals import (
-    setup_logging,
-    task_postrun,
-    task_prerun,
-    worker_process_init,
-    worker_process_shutdown,
-)
+from celery import Celery, signals
+from celery.schedules import crontab
 
 from app.config.settings import get_settings
-from app.observability import configure_logging, get_logger, start_log_context
+from app.observability import get_logger, start_log_context, tracing
 from app.observability.metrics import install_usage_logging, setup_metrics
-from app.observability.tracing import (
-    configure_langfuse,
-    configure_tracing,
-    flush_langfuse,
-    shutdown_langfuse,
-)
 
 logger = get_logger(__name__)
 
@@ -33,21 +21,25 @@ def create_celery() -> Celery:
     )
     app.conf.worker_hijack_root_logger = False
     app.conf.task_track_started = True
+    # Daily at 03:00 UTC (the worker runs with --beat): delete collections past the retention.
+    app.conf.beat_schedule = {
+        "expire-collections": {
+            "task": "ingestion.expire_collections", "schedule": crontab(hour=3, minute=0),
+        },
+    }
     return app
 
 
 celery_app = create_celery()
 
 
-@setup_logging.connect
+@signals.setup_logging.connect
 def use_json_logging(**_kwargs: Any) -> None:
-    """Replace Celery's default log setup with JSON logging."""
-    settings = get_settings()
-    configure_logging(settings.log_level, settings.google_cloud_project)
-    configure_tracing("rag-worker")
+    """Keep Celery's own log setup off (logging is already JSON) and start tracing."""
+    tracing.configure_tracing("rag-worker")
 
 
-@worker_process_init.connect
+@signals.worker_process_init.connect
 def start_child_metrics(**_kwargs: Any) -> None:
     """Install metrics inside each pool child. Children do not share memory with the parent.
 
@@ -58,19 +50,19 @@ def start_child_metrics(**_kwargs: Any) -> None:
     setup_metrics("rag-worker", port=settings.metrics_port + _pool_index())
     install_usage_logging()
     # Per child: the Langfuse exporter's background thread does not survive the fork.
-    configure_langfuse(settings)
+    tracing.configure_langfuse(settings)
 
 
-@task_postrun.connect
+@signals.task_postrun.connect
 def send_task_trace(**_kwargs: Any) -> None:
     """Send the finished task's trace now; a child can be replaced right after a task."""
-    flush_langfuse()
+    tracing.flush_langfuse()
 
 
-@worker_process_shutdown.connect
+@signals.worker_process_shutdown.connect
 def stop_child_tracing(**_kwargs: Any) -> None:
     """Send traces still queued when a pool child exits."""
-    shutdown_langfuse()
+    tracing.shutdown_langfuse()
 
 
 def _pool_index() -> int:
@@ -79,7 +71,7 @@ def _pool_index() -> int:
     return index if isinstance(index, int) else 0
 
 
-@task_prerun.connect
+@signals.task_prerun.connect
 def bind_job_context(task_id: str | None = None, task: Any = None, **_kwargs: Any) -> None:
     """Attach the job ID and task name to every log line from this task."""
     start_log_context(job_id=task_id, task_name=getattr(task, "name", None))

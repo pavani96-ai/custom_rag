@@ -1,0 +1,7 @@
+# NeMo Guardrails input rail for QueryMesh questions (owner, 2026-12-10): one custom action, no
+# model call, so no `models:` entry. The patterns are in agents/injection_patterns.py.
+rails:
+  input:
+    flows:
+      - check question patterns
+      - check chat message

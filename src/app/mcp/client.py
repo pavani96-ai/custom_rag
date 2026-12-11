@@ -13,16 +13,7 @@ import httpx
 from pydantic import TypeAdapter
 
 from app.config.settings import Settings
-from app.schema.models import (
-    Answer,
-    CollectionOut,
-    DocumentOut,
-    HistoryMessage,
-    IngestOut,
-    JobOut,
-    Passage,
-    UploadResult,
-)
+from app.schema import models
 
 
 class RagApiError(Exception):
@@ -81,52 +72,55 @@ class RagApiClient:
             raise RagApiError(f"RAG API error: {_error_detail(response)}")
         return response.json()
 
-    def list_collections(self, workspace_id: UUID) -> list[CollectionOut]:
+    def list_collections(self, workspace_id: UUID) -> list[models.CollectionOut]:
         """Return the workspace's collections, newest first."""
         body = self._request("GET", f"/workspaces/{workspace_id}/collections")
-        return TypeAdapter(list[CollectionOut]).validate_python(body)
+        return TypeAdapter(list[models.CollectionOut]).validate_python(body)
 
-    def list_documents(self, collection_id: UUID) -> list[DocumentOut]:
+    def list_documents(self, collection_id: UUID) -> list[models.DocumentOut]:
         """Return the collection's documents with their indexing status."""
         body = self._request("GET", f"/collections/{collection_id}/documents")
-        return TypeAdapter(list[DocumentOut]).validate_python(body)
+        return TypeAdapter(list[models.DocumentOut]).validate_python(body)
 
-    def search(self, collection_id: UUID, query: str, top_k: int) -> list[Passage]:
+    def search(self, collection_id: UUID, query: str, top_k: int) -> list[models.Passage]:
         """Return reranked passages for the query."""
         payload = {"query": query, "top_k": top_k}
         body = self._request("POST", f"/collections/{collection_id}/search", json=payload)
-        return TypeAdapter(list[Passage]).validate_python(body)
+        return TypeAdapter(list[models.Passage]).validate_python(body)
 
     def ask(
-        self, collection_id: UUID, question: str, history: list[HistoryMessage], show_sql: bool
-    ) -> Answer:
+        self, collection_id: UUID, question: str, history: list[models.HistoryMessage],
+        show_sql: bool
+    ) -> models.Answer:
         """Answer one question through the router (table, summary, multistep or documents)."""
         payload = {"query": question, "history": [m.model_dump() for m in history]}
         params = {"include_sql": "true"} if show_sql else {}
         path = f"/collections/{collection_id}/ask"
-        return Answer.model_validate(self._request("POST", path, json=payload, params=params))
+        return models.Answer.model_validate(
+            self._request("POST", path, json=payload, params=params)
+        )
 
-    def get_job(self, collection_id: UUID, job_id: UUID) -> JobOut:
+    def get_job(self, collection_id: UUID, job_id: UUID) -> models.JobOut:
         """Return the status of one ingest job."""
         body = self._request("GET", f"/collections/{collection_id}/jobs/{job_id}")
-        return JobOut.model_validate(body)
+        return models.JobOut.model_validate(body)
 
-    def upload(self, collection_id: UUID, path: Path) -> UploadResult:
+    def upload(self, collection_id: UUID, path: Path) -> models.UploadResult:
         """Store one local file as an original; nothing is indexed yet."""
         with path.open("rb") as handle:
             files = [("files", (path.name, handle))]
             body = self._request("POST", f"/collections/{collection_id}/uploads", files=files)
-        return TypeAdapter(list[UploadResult]).validate_python(body)[0]
+        return TypeAdapter(list[models.UploadResult]).validate_python(body)[0]
 
-    def ingest(self, collection_id: UUID, upload: UploadResult) -> IngestOut:
+    def ingest(self, collection_id: UUID, upload: models.UploadResult) -> models.IngestOut:
         """Queue indexing for one stored upload."""
         item = {"upload_id": upload.upload_id, "filename": upload.filename}
         path = f"/collections/{collection_id}/documents/ingest"
         body = self._request("POST", path, json={"documents": [item]})
-        return TypeAdapter(list[IngestOut]).validate_python(body)[0]
+        return TypeAdapter(list[models.IngestOut]).validate_python(body)[0]
 
-    def reindex(self, collection_id: UUID, document_id: UUID, replace: bool) -> IngestOut:
+    def reindex(self, collection_id: UUID, document_id: UUID, replace: bool) -> models.IngestOut:
         """Queue a document again: retry a failed one, or reingest it from its original."""
         action = "reingest" if replace else "retry"
         path = f"/collections/{collection_id}/documents/{document_id}/{action}"
-        return IngestOut.model_validate(self._request("POST", path))
+        return models.IngestOut.model_validate(self._request("POST", path))

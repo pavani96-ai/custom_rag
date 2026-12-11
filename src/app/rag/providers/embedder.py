@@ -1,21 +1,31 @@
-"""Embedding model for the hosted Jina API, built on LlamaIndex's Jina integration."""
+"""Embedding model on Vertex AI (Gemini embeddings), through the google-genai client.
 
-import time
+The worker uses the sync calls and the API's request path the async ones. Both retry a rate
+limit, a server error, or a timeout with `app/utils/retry.py`.
+"""
+
+from functools import cache
 from typing import Literal, Protocol
 
-import requests
+import aiohttp
+import httpx
 from fastapi import Depends
-from llama_index.embeddings.jinaai import JinaEmbedding
+from google import genai
+from google.auth.exceptions import GoogleAuthError
+from google.genai import errors, types
 
 from app.config.settings import Settings, get_settings
 from app.exception_handling.exceptions import EmbeddingError
-from app.observability.metrics import (
-    record_provider_error,
-    record_provider_retry,
-    record_rate_limited,
-)
+from app.observability import metrics
+from app.utils.retry import awith_backoff, with_backoff
 
-JINA_PROVIDER = "jina"
+VERTEX_EMBEDDING_PROVIDER = "vertex_embedding"
+# Gemini embedding task types: passages are stored with one, questions are searched with the other.
+TASK_TYPES = {"document": "RETRIEVAL_DOCUMENT", "query": "RETRIEVAL_QUERY"}
+EMBED_ERRORS = (
+    errors.APIError, GoogleAuthError, httpx.RequestError, aiohttp.ClientError, TimeoutError,
+)
+RATE_LIMITED = 429
 
 
 class Embedder(Protocol):
@@ -27,51 +37,100 @@ class Embedder(Protocol):
         """Return one vector per input text, in order."""
         ...
 
+    async def aembed(self, texts: list[str]) -> list[list[float]]:
+        """Return one vector per input text, in order, without blocking the event loop."""
+        ...
 
-class JinaEmbedder:
-    """Embed passages or queries with one Jina retrieval task, through LlamaIndex's client."""
+
+@cache
+def _client(project: str, location: str, timeout_ms: int) -> genai.Client:
+    """Return one Vertex AI client per project, location and timeout, shared by every embedder."""
+    return genai.Client(
+        vertexai=True, project=project, location=location,
+        http_options=types.HttpOptions(api_version="v1", timeout=timeout_ms),
+    )
+
+
+class VertexEmbedder:
+    """Embed passages ("document") or questions ("query") with a Gemini embedding model."""
 
     def __init__(
-        self, settings: Settings, task: Literal["retrieval.passage", "retrieval.query"]
+        self, settings: Settings, task: Literal["document", "query"],
+        vector_property: str = "embedding",
     ) -> None:
-        """Build the LlamaIndex client for this task from the configured model and size."""
-        self._api_key = settings.jina_api_key
-        self.dimension = settings.jina_embedding_dimension
-        self._attempts = settings.embed_rate_limit_attempts
-        self._wait_s = settings.embed_rate_limit_wait_s
-        self._model = JinaEmbedding(
-            api_key=self._api_key.get_secret_value().strip(), model=settings.jina_embedding_model,
-            task=task, dimensions=self.dimension,
+        """Keep the model, vector size, retry limits, and the task type for this embedder.
+
+        vector_property is the chunk property the vectors are stored under (the collection's
+        embedding profile; see providers/profiles.py).
+        """
+        self.vector_property = vector_property
+        self.dimension = settings.embedding_dimension
+        self._settings = settings
+        self._config = types.EmbedContentConfig(
+            task_type=TASK_TYPES[task], output_dimensionality=self.dimension
+        )
+
+    def _vertex_client(self) -> genai.Client:
+        """Return the shared client, or raise EmbeddingError when no project is set."""
+        settings = self._settings
+        if not settings.google_cloud_project:
+            raise EmbeddingError("Set GOOGLE_CLOUD_PROJECT and Vertex AI credentials.")
+        return _client(
+            settings.google_cloud_project, settings.embedding_location,
+            settings.embedding_timeout_ms,
         )
 
     def embed(self, texts: list[str]) -> list[list[float]]:
         """Return one vector per text, in order. Raises EmbeddingError on any failure."""
         if not texts:
             return []
-        if not self._api_key.get_secret_value().strip():
-            raise EmbeddingError("Set JINA_API_KEY in .env to enable embeddings.")
+        client = self._vertex_client()
         try:
-            return self._embed_with_retry(texts)
-        except (RuntimeError, KeyError, requests.RequestException) as error:
-            record_provider_error(JINA_PROVIDER, error)
-            raise EmbeddingError("Jina embedding request failed.") from error
+            response = with_backoff(
+                lambda: client.models.embed_content(
+                    model=self._settings.embedding_model, contents=texts, config=self._config
+                ),
+                self._settings.embedding_retry_attempts, self._settings.embedding_retry_base_s,
+                on_retry=_count_retry,
+            )
+        except EMBED_ERRORS as error:
+            metrics.record_provider_error(VERTEX_EMBEDDING_PROVIDER, error)
+            raise EmbeddingError("Vertex embedding request failed.") from error
+        return self._vectors(response, len(texts))
 
-    def _embed_with_retry(self, texts: list[str]) -> list[list[float]]:
-        """Call Jina, waiting out its per-minute token limit before retrying."""
-        for attempt in range(self._attempts):
-            try:
-                return self._model.get_text_embedding_batch(texts)
-            except RuntimeError as error:
-                if "rate limit" not in str(error).lower():
-                    raise
-                record_rate_limited(JINA_PROVIDER)
-                if attempt == self._attempts - 1:
-                    raise
-                record_provider_retry(JINA_PROVIDER)
-                time.sleep(self._wait_s)
-        raise RuntimeError("Jina retry loop ended without a result.")
+    async def aembed(self, texts: list[str]) -> list[list[float]]:
+        """Async twin of embed (the API's request path). Raises EmbeddingError on any failure."""
+        if not texts:
+            return []
+        client = self._vertex_client()
+        try:
+            response = await awith_backoff(
+                lambda: client.aio.models.embed_content(
+                    model=self._settings.embedding_model, contents=texts, config=self._config
+                ),
+                self._settings.embedding_retry_attempts, self._settings.embedding_retry_base_s,
+                on_retry=_count_retry,
+            )
+        except EMBED_ERRORS as error:
+            metrics.record_provider_error(VERTEX_EMBEDDING_PROVIDER, error)
+            raise EmbeddingError("Vertex embedding request failed.") from error
+        return self._vectors(response, len(texts))
+
+    def _vectors(self, response: types.EmbedContentResponse, expected: int) -> list[list[float]]:
+        """Return the response's vectors in order, or raise when the count or size is wrong."""
+        vectors = [list(item.values or []) for item in response.embeddings or []]
+        if len(vectors) != expected or any(len(v) != self.dimension for v in vectors):
+            raise EmbeddingError("Vertex embedding reply had the wrong number or size of vectors.")
+        return vectors
+
+
+def _count_retry(error: Exception) -> None:
+    """Count an embedding call that is about to be retried, and a rate limit among them."""
+    if getattr(error, "code", None) == RATE_LIMITED:
+        metrics.record_rate_limited(VERTEX_EMBEDDING_PROVIDER)
+    metrics.record_provider_retry(VERTEX_EMBEDDING_PROVIDER)
 
 
 def get_embedder(settings: Settings = Depends(get_settings)) -> Embedder:
     """Return the query embedder for the current settings. Used as a FastAPI dependency."""
-    return JinaEmbedder(settings, "retrieval.query")
+    return VertexEmbedder(settings, "query")

@@ -3,8 +3,7 @@
 The router may name one document (its section choice was removed, owner 2026-12-08). A named
 document narrows the search only when the question itself carries a word that marks that
 document: a word of its file name or title that no other document's file name or title has.
-A wrong pick by the router can then never hide the right document. A broad question (several
-documents) searches each document on its own (spread).
+A wrong pick by the router can then never hide the right document.
 """
 
 import re
@@ -26,12 +25,11 @@ COMMON_WORDS = frozenset(
 def search_options(
     decision: RouteDecision, documents: list[DocumentSummary], question: str
 ) -> dict[str, Any]:
-    """Return the SearchIn fields the decision sets: multihop, spread, named document."""
+    """Return the SearchIn fields the decision sets: multihop and the named document."""
     named = named_document(decision, documents, question)
     return {
         "multihop": decision.multihop,
-        "spread": decision.spread,
-        "document_id": None if named is None or decision.spread else named,
+        "document_id": named,
     }
 
 

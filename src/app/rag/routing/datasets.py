@@ -4,14 +4,14 @@ from collections import Counter
 from pathlib import PurePath
 from uuid import UUID
 
-from app.db.database import Db
+from app.db.database import AsyncDb
 from app.rag.structured.table_ingest import MAIN_TABLE, safe_name
 from app.schema.models import DatasetSummary
 
 
-def list_datasets(db: Db, collection_id: UUID) -> list[DatasetSummary]:
+async def list_datasets(db: AsyncDb, collection_id: UUID) -> list[DatasetSummary]:
     """Return every stored sheet in the collection, ordered by file and sheet name."""
-    rows = db.query(
+    rows = await db.query(
         """
         SELECT dt.table_name, dt.sheet_name, d.filename, dt.columns
         FROM dataset_tables dt

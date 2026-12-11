@@ -4,8 +4,8 @@ Spans are created in-process so log lines carry trace IDs; no exporter is attach
 LANGFUSE_TRACING_ENABLED is true, Langfuse gets one trace per `/ask` request or chat turn (a
 root `chain` observation with the question as input and the answer as output, the conversation
 as session, the user as user ID) and one per worker indexing job. Pipeline stages
-(`timed_stage`) become child observations, and every LlamaIndex model, embedding, and rerank
-call becomes a generation through the OpenInference instrumentor, with model and tokens.
+(`timed_stage`, including embedding and rerank) become child observations, and every LlamaIndex
+model call becomes a generation through the OpenInference instrumentor, with model and tokens.
 Embedding vectors and embedded chunk text are not sent. Langfuse adds its span processor to the
 app's global tracer provider (`configure_tracing` runs first), so log lines keep their trace
 IDs. Off by default: question text, retrieved passages, and table rows leave the process when
@@ -20,7 +20,7 @@ appends to the same list.
 import datetime
 import json
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar
 from decimal import Decimal
@@ -49,6 +49,12 @@ def configure_tracing(service_name: str) -> None:
         return
     provider = TracerProvider(resource=Resource.create({"service.name": service_name}))
     trace.set_tracer_provider(provider)
+
+
+def current_trace_id() -> str | None:
+    """Return the active span's trace ID as 32 hex characters, or None outside a span."""
+    context = trace.get_current_span().get_span_context()
+    return format(context.trace_id, "032x") if context.is_valid else None
 
 
 def get_tracer(name: str) -> Tracer:
@@ -86,11 +92,25 @@ ROOT_TYPE = "chain"
 # Observation type per pipeline stage; stages not listed are plain spans.
 STAGE_TYPES = {
     "hybrid_search": "retriever", "vector_search": "retriever", "keyword_search": "retriever",
-    "table_sql_run": "tool", "neighbors": "retriever", "guard_question": "guardrail",
-    "guard_answer": "guardrail", "scan_chunks": "guardrail",
+    "table_sql_run": "tool", "neighbors": "retriever", "rerank": "retriever",
+    "embed_chunks": "embedding", "guard_answer": "guardrail", "scan_chunks": "guardrail",
+    "sufficiency": "evaluator",
 }
-LLM_METHODS = ("complete", "chat", "stream_complete", "stream_chat", "acomplete", "achat")
+LLM_METHODS = (
+    "complete", "chat", "stream_complete", "stream_chat",
+    "acomplete", "achat", "astream_complete", "astream_chat",
+)
 INSTRUMENTOR_SCOPE = "openinference"
+# The agents' tracers are named after their modules (`agents.supervisor.research`). Langfuse
+# exports only LLM-instrumentor spans by default, so these scopes are added.
+AGENT_SCOPE = "agents."
+OBSERVATION_TYPE = "langfuse.observation.type"
+# Observation type by span-name prefix: a worker run is an agent, a graph node a chain, and the
+# calls out to other services are tools.
+AGENT_SPAN_TYPES = {
+    "worker.": "agent", "node.": "chain", "question": "chain", "ingest": "chain",
+    "mesh.call.": "tool", "a2a.send.": "tool", "rag.": "tool", "arxiv.": "tool",
+}
 DEFAULT_STAGE = "other"
 PROMPT_TOKENS = "llm.token_count.prompt"
 OUTPUT_TOKENS = "llm.token_count.completion"
@@ -119,6 +139,35 @@ class StageNameProcessor(SpanProcessor):
         model_call = scope.startswith(INSTRUMENTOR_SCOPE) and method in LLM_METHODS
         if model_call and stage != DEFAULT_STAGE:
             span.update_name(stage)
+
+    def on_end(self, span: ReadableSpan) -> None:
+        """Nothing to do when a span ends."""
+
+
+def is_agent_span(span: ReadableSpan) -> bool:
+    """True for a span made by a tracer in the `agents` package."""
+    scope = span.instrumentation_scope.name if span.instrumentation_scope else ""
+    return scope.startswith(AGENT_SCOPE)
+
+
+def export_span(span: ReadableSpan) -> bool:
+    """Langfuse's default filter plus the agents' own spans."""
+    from langfuse import is_default_export_span
+
+    return is_agent_span(span) or is_default_export_span(span)
+
+
+class AgentObservationProcessor(SpanProcessor):
+    """Gives each agent span a Langfuse observation type from its name (see AGENT_SPAN_TYPES)."""
+
+    def on_start(self, span: Span, parent_context: otel_context.Context | None = None) -> None:
+        """Set the type of an agent span; spans with an unlisted name stay plain spans."""
+        if not is_agent_span(span):
+            return
+        for prefix, kind in AGENT_SPAN_TYPES.items():
+            if span.name.startswith(prefix):
+                span.set_attribute(OBSERVATION_TYPE, kind)
+                return
 
     def on_end(self, span: ReadableSpan) -> None:
         """Nothing to do when a span ends."""
@@ -170,11 +219,13 @@ def configure_langfuse(settings: Settings) -> bool:
 
     _add_processor(StageNameProcessor(current_stage))
     _add_processor(ThinkingTokenProcessor())
+    _add_processor(AgentObservationProcessor())
     _environment = settings.langfuse_environment
     _client = Langfuse(
         public_key=settings.langfuse_public_key,
         secret_key=settings.langfuse_secret_key.get_secret_value(),
         base_url=settings.langfuse_base_url, environment=settings.langfuse_environment,
+        should_export_span=export_span,
     )
     # Vectors are noise in a trace; chunk text would copy every indexed document to Langfuse.
     config = TraceConfig(hide_embedding_vectors=True, hide_embeddings_text=True)
@@ -306,12 +357,12 @@ class RequestTrace:
             self._observation.update(output=output, metadata=metadata)
         self._observation.end()
 
-    def stream(self, frames: Iterator[str]) -> Iterator[str]:
+    async def stream(self, frames: AsyncIterator[str]) -> AsyncIterator[str]:
         """Yield SSE frames, producing each inside the trace; end it with the final frame."""
         try:
             while True:
                 with self.active():
-                    frame = next(frames, None)
+                    frame = await anext(frames, None)
                 if frame is None:
                     break
                 self._note_final(frame)
@@ -364,6 +415,22 @@ def job_trace(name: str, input: Any, *, metadata: dict[str, str]) -> Iterator["S
         except Exception as error:
             root.update(level="ERROR", status_message=type(error).__name__)
             raise
+
+
+@contextmanager
+def trace_details(metadata: dict[str, str], user_id: str | None = None) -> Iterator[None]:
+    """Add the user and metadata to the open trace from here on; does nothing when tracing is off.
+
+    For a job whose user is known only after it started (the research run asks the RAG first, as
+    a step of its own trace). Spans opened before this point do not get them.
+    """
+    if _client is None:
+        yield
+        return
+    from langfuse import propagate_attributes
+
+    with propagate_attributes(user_id=user_id, metadata=metadata):
+        yield
 
 
 class StepHandle:

@@ -6,7 +6,7 @@
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 
-import { collectionTitle, listCollections } from "../lib/api";
+import { collectionInfo, collectionTitle, listCollections, setCollectionResearch } from "../lib/api";
 
 const realFetch = globalThis.fetch;
 
@@ -56,4 +56,27 @@ test("the open collection's title is found in the workspace list", async () => {
     });
   assert.equal(await collectionTitle("http://api.test", "w1", "c1"), "Contracts");
   assert.equal(await collectionTitle("http://api.test", "w1", "missing"), "");
+});
+
+test("the research flag is read from the list and changed with a PUT", async () => {
+  const row = { id: "c1", workspace_id: "w1", title: "Papers", research: true };
+  const seen: { url: string; method: string; body: string }[] = [];
+  globalThis.fetch = async (input, init) => {
+    seen.push({ url: String(input), method: init?.method ?? "GET", body: String(init?.body ?? "") });
+    return new Response(JSON.stringify(init?.method === "PUT" ? row : [row]));
+  };
+  assert.deepEqual(await collectionInfo("http://api.test", "w1", "c1"), {
+    title: "Papers",
+    research: true,
+  });
+  assert.deepEqual(await collectionInfo("http://api.test", "w1", "other"), {
+    title: "",
+    research: false,
+  });
+  const updated = await setCollectionResearch("http://api.test", "c1", false);
+  assert.equal(updated.research, true);
+  const put = seen[seen.length - 1];
+  assert.equal(put.url, "http://api.test/collections/c1/research");
+  assert.equal(put.method, "PUT");
+  assert.deepEqual(JSON.parse(put.body), { research: false });
 });

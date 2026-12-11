@@ -1,6 +1,7 @@
 ---
 name: llama-index
 description: Use for any task that uses LlamaIndex here (ingestion, chunking, retrievers, fusion, reranking, LLM calls, chat messages). Applies this repo's pinned versions and conventions, and checks the installed API before relying on it.
+disable-model-invocation: true
 ---
 
 Use this skill whenever code touches `llama_index` in this repo. Read `.claude/skills/production-code/SKILL.md` too.

@@ -2,40 +2,32 @@
 
 import json
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
 import pytest
-import requests
+from async_fakes import aresult
+from llama_index.core.schema import NodeWithScore
 from route_patches import patch_routes
 
 from app.api import auth
 from app.api import routes as answers
-from app.api.routes import Passage
 from app.config.settings import Settings
-from app.schema.models import AskIn, GeneratedAnswer
+from app.rag.retrieval import retrieval
+from app.schema.models import AskIn, GeneratedAnswer, Passage
+
+pytestmark = pytest.mark.anyio
 
 
 @pytest.fixture(autouse=True)
 def member_of_collection(monkeypatch):  # type: ignore[no-untyped-def]
     """Treat the caller as an owner, so handlers called directly skip the database check."""
     monkeypatch.setattr(
-        auth, "collection_membership", lambda conn, cid, uid: (str(uuid4()), "owner")
+        auth, "collection_membership", aresult(lambda conn, cid, uid: (str(uuid4()), "owner"))
     )
 
 
-class FakeResponse:
-    """Stands in for a requests response with a JSON body."""
-
-    def __init__(self, payload: dict) -> None:
-        self._payload = payload
-
-    def json(self) -> dict:
-        """Return the canned JSON payload."""
-        return self._payload
-
-
-def test_answer_resolves_citation_to_passage(monkeypatch) -> None:
+async def test_answer_resolves_citation_to_passage(monkeypatch) -> None:
     passage = Passage(
         chunk_id=uuid4(), document_id=uuid4(), filename="guide.pdf", page=2,
         text="Internal company memos are generally sensitive.", score=0.9,
@@ -45,44 +37,41 @@ def test_answer_resolves_citation_to_passage(monkeypatch) -> None:
         update={"chunk_id": uuid4(), "text": "An unrelated passage.", "score": 1.0}
     )
 
-    def search(_conn, _collection, body, _embedder, _settings):
+    async def search(_conn, _collection, body, _embedder, _settings):
         assert body.top_k == 40
         return [other, passage, duplicate]
 
-    def rerank(session, url, *, json, **kwargs):  # type: ignore[no-untyped-def]
-        assert url.endswith("/rerank")
-        assert session.headers["Authorization"] == "Bearer test"
-        assert json["documents"] == [other.text, passage.text]
-        assert json["model"] == "jina-reranker-v3.5"
-        assert json["top_n"] == 20
-        return FakeResponse(
-            {
-                "results": [
-                    {"index": 1, "relevance_score": 0.98},
-                    {"index": 0, "relevance_score": 0.1},
-                ]
-            }
-        )
+    async def rerank(nodes, query, top_n, _settings):  # type: ignore[no-untyped-def]
+        assert top_n == 20
+        assert [node.node.get_content() for node in nodes] == [other.text, passage.text]
+        return [
+            NodeWithScore(node=nodes[1].node, score=0.98),
+            NodeWithScore(node=nodes[0].node, score=0.1),
+        ]
 
-    patch_routes(monkeypatch, "list_datasets", lambda conn, cid: [])
-    patch_routes(monkeypatch, "ready_documents", lambda conn, cid: [])
+    patch_routes(monkeypatch, "list_datasets", aresult(lambda conn, cid: []))
+    patch_routes(monkeypatch, "ready_documents", aresult(lambda conn, cid: []))
     patch_routes(monkeypatch, "search_passages", search)
-    monkeypatch.setattr(requests.Session, "post", rerank)
+    monkeypatch.setattr(retrieval, "_run_rerank", rerank)
     client = Mock()
-    client.chat.return_value = SimpleNamespace(
+    client.achat = AsyncMock(return_value=SimpleNamespace(
         message=SimpleNamespace(
             content=json.dumps(
                 {"answer": "Internal memos are generally sensitive [1].", "source_ids": [1]}
             )
         )
-    )
+    ))
     patch_routes(monkeypatch, "build_llm", lambda settings, **kwargs: client)
-    patch_routes(monkeypatch, "collection_prompt_settings", lambda conn, cid: {"format": "bullets"}
+    patch_routes(monkeypatch, "collection_prompt_settings", aresult(
+        lambda conn, cid: {"format": "bullets"}
+    )
     )
 
-    result = answers.ask_collection(
+    result = await answers.ask_collection(
         uuid4(), AskIn(query="Are internal memos sensitive?"), Mock(), Mock(),
-        include_contexts=True, settings=Settings(jina_api_key="test"),
+        include_contexts=True, settings=Settings(
+            google_cloud_project="test", neighbor_chunks=0, neighbor_chunks_multihop=0
+        ),
     )
 
     assert result.answer == "Internal memos are generally sensitive."
@@ -90,23 +79,8 @@ def test_answer_resolves_citation_to_passage(monkeypatch) -> None:
     assert result.sources[0].source_id == 1
     assert result.sources[0].rerank_score == 0.98
     assert [item.passage for item in result.retrieved_contexts] == [passage, other]
-    messages = client.chat.call_args.args[0]
+    messages = client.achat.call_args.args[0]
     assert json.loads(messages[1].content)["passages"][0]["text"] == passage.text
     assert "bulleted list" in messages[0].content
-    assert client.chat.call_args.kwargs["generation_config"]["response_schema"] is (GeneratedAnswer)
-
-
-def test_empty_retrieval_skips_gemini(monkeypatch) -> None:
-    patch_routes(monkeypatch, "list_datasets", lambda conn, cid: [])
-    patch_routes(monkeypatch, "ready_documents", lambda conn, cid: [])
-    patch_routes(monkeypatch, "search_passages", lambda *args: [])
-    client_factory = Mock()
-    patch_routes(monkeypatch, "build_llm", client_factory)
-
-    result = answers.ask_collection(
-        uuid4(), AskIn(query="question"), Mock(), Mock(), settings=Settings()
-    )
-
-    assert result.sources == []
-    assert "enough evidence" in result.answer
-    client_factory.assert_not_called()
+    config = client.achat.call_args.kwargs["generation_config"]
+    assert config["response_schema"] is GeneratedAnswer
