@@ -195,7 +195,7 @@ Built and run live, but not all of it accepted against its milestone checks ([do
 - **Workers.** Retrieval, grader, synthesizer, discovery, and ingestion run as separate Compose services (`worker-<name>`). Each skill is declared once and served as an MCP tool and an A2A skill; the gateway calls them over MCP, and the grader reaches Discovery, and Discovery reaches Ingestion, over A2A, with one trace and one remaining budget carried on every hop. The tools include `search_arxiv`, `get_paper`, `ingest_paper`, `ingest_status`, and `check_citations`. `AGENT_WORKERS=local` runs the same workers in one process (CLI, evals, tests).
 - **Answer cache.** The gateway keeps cited answers in Redis for an hour (`AGENT_CACHE_TTL_SECONDS`, 0 turns it off), keyed by the question, the collection, and the collection's document list, which is read through the RAG first so access checks still apply. It never stores refusals, capped answers, answers without citations, or answers that still have papers pending, and a Redis failure is just a miss. Checked live on 2026-12-10: a Self-RAG question took 10.9 s, the same question again 0.14 s.
 - **Screening and chat.** A question screen blocks listed injection patterns before any model call; greetings and questions about the assistant get a fixed reply; "which papers do you have" is answered from the document list.
-- **Gateway and Research mode.** `make research-up` starts the gateway on port 8100 (`POST /query/stream`, server-sent events); the web app's Research mode shows the run as a trail of steps, then the cited answer; the Mesh card says how many passages were kept and whether the answer cited any.
+- **Gateway and Research mode.** `make up` starts the gateway (`make research-up` rebuilds just it) on port 8100 (`POST /query/stream`, server-sent events); the web app's Research mode shows the run as a trail of steps, then the cited answer; the Mesh card says how many passages were kept and whether the answer cited any.
 - **Agent eval.** 40 questions in three modes. On 2026-12-10 the loop passed 0.775, with discovery 0.775 and direct RAG 0.55 (the loop's lead is the 8 injection rows the RAG's router refuses). The owner accepted the loop milestone with caveats.
 
 **Not done yet:** a Postgres checkpointer, saved research turns and follow-up rewriting, the supervisor's lookup route (built, off until it is evaluated), a real paper ingested end to end through the background queue, the five new paper tools checked live, and live checks of sign-in (mocked tests only). The 3 s arXiv limit is per process, so the discovery worker, the ingestion worker, and the queue task can together go faster than one request every 3 s.
@@ -211,7 +211,7 @@ Built and run live, but not all of it accepted against its milestone checks ([do
 | `/research?collection=<id>` | **Research** mode: a QueryMesh question with a run trail, a cited answer, and a source panel. |
 | `/ask?collection=<id>` | **Ask**: one question goes to the custom RAG (through the router, so a table question runs SQL) and to QueryMesh side by side. Each side shows how it worked and has its own cited answer; the two are not merged, and nothing is saved. |
 
-Research and Ask need the gateway (`make research-up`).
+Research and Ask need the gateway, which `make up` starts (`make research-up` starts it alone).
 
 **Sign-in (optional locally).** With no client ID the web app has no sign-in and the API acts as its dev user. To turn sign-in on, create an OAuth client ID (type "Web application", with the web app's address as an authorized JavaScript origin) in Google Cloud Console, then set the same ID as `GOOGLE_OAUTH_CLIENT_ID` (API) and `NEXT_PUBLIC_GOOGLE_CLIENT_ID` (web, read at build time, so rebuild the web image). Set `GATEWAY_REQUIRE_SIGN_IN=true` to make the gateway refuse requests without a token. The signed-in user also needs a row in `workspace_members` to see collections (nothing creates it automatically yet). This path has not been run against a real Google client yet.
 
@@ -371,19 +371,22 @@ Reproduce with the commands in [Use it](#use-it).
 | Web app | http://127.0.0.1:3000 |
 | API and its interactive docs | http://127.0.0.1:8000/docs |
 | MCP server (for agents) | http://127.0.0.1:8765/mcp, or `http://mcp:8765/mcp` on the `rag-mcp` Docker network |
-| QueryMesh gateway (after `make research-up`) | http://127.0.0.1:8100 |
+| QueryMesh gateway (started by `make up`) | http://127.0.0.1:8100 |
 | Flower (jobs) | http://127.0.0.1:5555 |
 | Grafana (dashboard "RAG overview") | http://127.0.0.1:3001 |
 | Prometheus | http://127.0.0.1:9090 |
+| Langfuse (model-call traces; hosted, opt-in) | https://cloud.langfuse.com |
 | Neo4j browser | http://127.0.0.1:7474 |
 
 PostgreSQL (5432), Redis (6379), and Neo4j Bolt (7687) are also bound to 127.0.0.1. Every port in Compose is local only.
+
+**Langfuse traces (off by default).** Langfuse is a hosted service, not part of Compose. Create a project at https://cloud.langfuse.com, copy its public and secret keys, and set `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY` and `LANGFUSE_TRACING_ENABLED=true` in `.env`, then run `make up`. A project in the US region needs `LANGFUSE_BASE_URL=https://us.cloud.langfuse.com`. The API, the Celery worker, the gateway and the worker services then send one trace per question, with the user and conversation ID in its metadata. Unlike the logs, Langfuse receives the raw question, passages and answer (the questions after PII masking), so leave it off for documents you do not want sent to a third party.
 
 ---
 
 ## Use it
 
-In the browser: open http://127.0.0.1:3000, create a collection, add files, and open a chat. Switch to Research for QueryMesh, or open `/ask?collection=<id>` to put both answers side by side (both need `make research-up`).
+In the browser: open http://127.0.0.1:3000, create a collection, add files, and open a chat. Switch to Research for QueryMesh, or open `/ask?collection=<id>` to put both answers side by side (both need the gateway, started by `make up`).
 
 From the command line:
 
@@ -399,7 +402,7 @@ QueryMesh (needs `make up`):
 ```bash
 make ask Q="What are activation functions used for?" COLLECTION_ID=<uuid>   # the research loop; prints the cited answer as JSON
 make ingest COLLECTION_ID=<uuid> INGEST_ARGS="--category cs.CL --days 7 --limit 5"   # fetch recent arXiv papers and ingest them
-make research-up                                   # start the gateway on :8100 for Research and Ask in the web app
+make research-up                                   # (re)start only the gateway on :8100 (`make up` already does)
 ```
 
 Other targets: `make migrate` (apply pending SQL migrations; `make up` runs it), `make down`, `make graph COLLECTION_ID=<uuid>` (build the knowledge graph for documents already indexed), `make metrics`.

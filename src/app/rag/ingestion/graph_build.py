@@ -170,7 +170,7 @@ def build_document_graph(
     graph_store.delete_document_graph(store, document_id)
     recorder = MentionRecorder()
     extractor = SimpleLLMPathExtractor(
-        llm=build_llm(settings, model=graph_model(settings)),
+        llm=build_llm(settings, model=graph_model(settings), fallback=False),
         max_paths_per_chunk=settings.graph_max_paths_per_chunk,
     )
     passage = VertexEmbedder(settings, "document")

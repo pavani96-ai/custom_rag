@@ -55,6 +55,8 @@ def agent_settings() -> Settings:
     return Settings(
         app_mode="local", rag_base_url="http://rag.test", rag_max_attempts=3,
         rag_backoff_initial_seconds=0.5, rag_backoff_max_seconds=8.0, rag_search_top_k=5,
+        agent_worker_backoff_initial_seconds=0.001, agent_worker_backoff_max_seconds=0.01,
+        agent_lookup_route=False,
     )
 
 

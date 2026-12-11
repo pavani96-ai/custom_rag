@@ -61,6 +61,11 @@ def guarded_node[S: Mapping[str, Any]](
                     span.set_attribute("node.step", usage.steps + 1)
                     update = await node(state)
                 outcome = "ok"
+            except Exception as exc:
+                logger.warning(
+                    "node_failed", node=name, step=usage.steps + 1, error=type(exc).__name__
+                )
+                raise
             finally:
                 duration_ms = round((time.perf_counter() - started) * 1000, 1)
                 record_agent_node(name, outcome, duration_ms)

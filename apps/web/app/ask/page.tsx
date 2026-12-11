@@ -25,6 +25,8 @@ import {
   lastGrade,
   limitNote,
   meshChip,
+  loadConversation,
+  saveConversation,
   streamResearch,
 } from "../../lib/research-stream";
 import { papersCited, routeLabel, sourceLines, sourceTally, sqlStatements } from "../../lib/unified";
@@ -204,6 +206,13 @@ export default function AskPage() {
     setCollectionId(collectionFromUrl());
   }, []);
 
+  // The sign-in screen replaces this page when a token expires; carry on the same conversation.
+  useEffect(() => {
+    if (collectionId) {
+      setMeshConversation(loadConversation(collectionId));
+    }
+  }, [collectionId]);
+
   useEffect(() => {
     if (!collectionId) {
       return;
@@ -238,6 +247,9 @@ export default function AskPage() {
         updateRun(id, (run) => ({ ...run, statuses: [...run.statuses, status] })),
       onDone: (value: ResearchDone) => {
         setMeshConversation(value.conversation_id);
+        if (value.conversation_id) {
+          saveConversation(collectionId, value.conversation_id);
+        }
         updateRun(id, (run) => ({ ...run, mesh: { state: "done", value } }));
       },
     };

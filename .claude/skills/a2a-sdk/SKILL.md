@@ -45,7 +45,7 @@ reaches workers over MCP instead (`fastmcp` skill). Read `add-a2a-delegation` fo
 - A task carries the caller's `Budget` (tool calls and cost left). A delegating worker passes `budget.after(...)` on and adds the callee's `tool_calls_used` and `cost_usd` to its own report. A worker with no budget refuses (`ensure_budget`).
 - Trace context goes in the HTTP `traceparent` header (`mesh.trace_headers()`), and `TraceMiddleware` joins it. The SDK adds its own spans between ours, so a test asserts the worker span **descends from** the `a2a.send.*` span, not that it is the direct child.
 - A failed delegation must not lose work already paid for: the grader keeps its grade and sets `peer_error`. Budget errors always propagate.
-- Timeouts come from settings (`AGENT_PEER_TIMEOUT_SECONDS`, connect `AGENT_WORKER_CONNECT_TIMEOUT_SECONDS`). No retries: a delegation may already have queued papers.
+- Timeouts come from settings (`AGENT_PEER_TIMEOUT_SECONDS`, connect `AGENT_WORKER_CONNECT_TIMEOUT_SECONDS`). A peer that could not be connected to is retried (`AGENT_WORKER_MAX_ATTEMPTS`, backoff `AGENT_WORKER_BACKOFF_*`; `WorkerUnreachableError`); a timeout after connecting is never retried: a delegation may already have queued papers.
 - A worker has no sign-in; it is reachable only on the Compose or cluster network (per-agent service tokens are milestone 7).
 
 ## Testing

@@ -5,7 +5,7 @@ import re
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 
-from llama_index.llms.google_genai import GoogleGenAI
+from llama_index.core.llms import LLM
 
 from app.guardrails.untrusted import model_text
 from app.observability.metrics import llm_stage
@@ -145,7 +145,7 @@ class CitationMarkerFilter:
         return emitted
 
 
-async def stream_answer(llm: GoogleGenAI, contents: str, instruction: str) -> AsyncIterator[str]:
+async def stream_answer(llm: LLM, contents: str, instruction: str) -> AsyncIterator[str]:
     """Yield answer text as the model produces it, without blocking. Callers join the pieces.
 
     Token usage is logged by the usage handler when the stream ends (app.observability.metrics).

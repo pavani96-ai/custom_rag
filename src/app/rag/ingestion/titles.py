@@ -113,7 +113,7 @@ def read_title(settings: Settings, texts: list[str], model: str) -> str:
     if not texts:
         return ""
     extractor = TitleExtractor(
-        llm=build_llm(settings, model=model), nodes=len(texts),
+        llm=build_llm(settings, model=model, fallback=False), nodes=len(texts),
         node_template=TITLE_NODE_PROMPT, combine_template=TITLE_COMBINE_PROMPT, num_workers=1,
     )
     try:

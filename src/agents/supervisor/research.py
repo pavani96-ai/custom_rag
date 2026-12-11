@@ -11,9 +11,10 @@ Every step calls a worker skill through a `Caller` (`agents/workers`): in this p
 (`RemoteMesh`). The supervisor holds no model and no client of its own. The grader may hand a
 missing-papers search to Discovery, and Discovery the queueing to Ingestion, over A2A (peer
 delegation: no supervisor hop); the supervisor sees only the grade report, which names the
-titles queued. With AGENT_LOOKUP_ROUTE on, a first step classifies the question and a simple
-lookup goes straight to the RAG's own answer; a question that only asks which papers exist is
-answered from the document list.
+titles queued. With AGENT_LOOKUP_ROUTE on (the default), a first step classifies the question:
+a simple lookup or a summary goes straight to the RAG's own answer, a multihop question runs
+the loop with a split search, the rest runs the loop; a question that only asks which papers
+exist is answered from the document list.
 
 The run does not wait for queued papers (owner, 2026-12-10: ingesting while the user waited
 took minutes): it answers from the passages it has and returns the titles in
@@ -33,7 +34,7 @@ from langgraph.errors import GraphRecursionError
 from langgraph.graph import END, START, StateGraph
 from opentelemetry import trace
 
-from agents.exceptions import BudgetExceededError, ModelOutputError, WorkerError
+from agents.exceptions import BudgetExceededError, ModelOutputError, RagError, WorkerError
 from agents.llm import prompts
 from agents.llm.schemas import ResearchModels
 from agents.middleware.limits import Limits
@@ -45,7 +46,7 @@ from agents.screening.chat_patterns import is_catalog_question
 from agents.screening.screen import screen_question
 from agents.supervisor.graph import LIMIT_REACHED, NO_PASSAGES, MeshGraph, cited_answer
 from agents.supervisor.schemas import ResearchDone, ResearchEvent, ResearchStatus
-from agents.supervisor.state import Citation, CitedAnswer, MeshState, Turn
+from agents.supervisor.state import Citation, CitedAnswer, MeshState, Route, Turn
 from agents.workers import contracts
 from agents.workers.runtime import Caller
 from agents.workers.wiring import build_local_mesh
@@ -88,14 +89,17 @@ def route_at_entry(
     return route_at_start(state, lookup_route)
 
 
-def fresh_input(question: str, collection_id: UUID, trace_id: str) -> MeshState:
+def fresh_input(
+    question: str, collection_id: UUID, trace_id: str, owner: str | None = None
+) -> MeshState:
     """Return the input of one question: every per-question field starts over.
 
     The conversation is one thread, so the saved state of the last question is still there when
-    the next one starts; only `history` and `summary` are meant to carry over.
+    the next one starts; only `history`, `summary` and `owner` are meant to carry over.
     """
     return {
         "question": question, "asked": question, "collection_id": collection_id,
+        "owner": owner or "",
         "trace_id": trace_id, "passages": [], "relevant": [], "queries": [], "steps": 0,
         "tool_calls": 0, "cost_usd": 0.0, "rewrites": 0, "discoveries": 0, "pending_papers": [],
         "missing": "",
@@ -109,9 +113,13 @@ def with_turn(state: MeshState, settings: Settings) -> list[Turn]:
     return [*state.get("history", []), turn]
 
 
+# Routes the RAG answers itself, with its own router (a summary reads the whole paper).
+ANSWERED_BY_RAG: frozenset[Route] = frozenset({"lookup", "summary"})
+
+
 def route_after_classify(state: MeshState) -> Literal["lookup", "retrieve"]:
-    """Send a simple lookup to the RAG's own answer; anything else to the research loop."""
-    return "lookup" if state.get("route") == "lookup" else "retrieve"
+    """Send a simple lookup or a summary to the RAG's own answer; anything else to the loop."""
+    return "lookup" if state.get("route") in ANSWERED_BY_RAG else "retrieve"
 
 
 def catalog_text(documents: list[DocumentOut]) -> str:
@@ -223,6 +231,7 @@ def build_supervisor_graph(
         task = contracts.SearchTask(
             budget=budget_of(state, settings), collection_id=state["collection_id"],
             query=current_query(state), top_k=settings.rag_search_top_k,
+            multihop=state.get("route") == "multihop",
         )
         report = await mesh.call(contracts.SEARCH, task)
         return {
@@ -427,9 +436,24 @@ async def pick_thread(
     return trace_id if previous not in (None, collection_id) else str(conversation_id)
 
 
+async def resolve_conversation(
+    graph: MeshGraph, conversation_id: UUID | None, owner: str | None
+) -> UUID:
+    """Return the conversation to use: the caller's own, or a new one.
+
+    A new conversation is started when none is given or when the given ID belongs to another
+    user (the same answer for both, so an ID never shows whether it exists). With no owner (the
+    CLI and evals) the ID is used as given.
+    """
+    if conversation_id is None:
+        return uuid4()
+    saved = (await saved_values(graph, conversation_id)).get("owner", "")
+    return uuid4() if owner and saved and saved != owner else conversation_id
+
+
 async def record_cached_turn(
     graph: MeshGraph, conversation_id: UUID | None, collection_id: UUID, question: str,
-    answer: CitedAnswer, settings: Settings,
+    answer: CitedAnswer, settings: Settings, owner: str | None = None,
 ) -> None:
     """Add a turn the answer cache served to the conversation, as the `remember` node would.
 
@@ -442,19 +466,43 @@ async def record_cached_turn(
         "question": question, "collection_id": collection_id, "trace_id": "", "answer": answer,
         "history": values.get("history", []),
     }
-    update = {"collection_id": collection_id, "history": with_turn(state, settings)}
+    update = {
+        "collection_id": collection_id, "history": with_turn(state, settings),
+        "owner": owner or values.get("owner", ""),
+    }
     await graph.aupdate_state(thread_config(str(conversation_id)), update, as_node="remember")
+
+
+async def record_failed_turn(
+    graph: MeshGraph, conversation_id: UUID, collection_id: UUID, question: str, error: Exception,
+    settings: Settings, owner: str | None = None,
+) -> None:
+    """Add a question that failed to the conversation, so a follow-up like "try again" has it.
+
+    The turn's answer is a fixed note naming the error type, never the error's text. Recording
+    is best effort: if the saver is down too, the original error is still the one raised.
+    """
+    note = CitedAnswer(text=prompts.FAILED_TURN.format(error=type(error).__name__), citations=[])
+    try:
+        await record_cached_turn(
+            graph, conversation_id, collection_id, question, note, settings, owner
+        )
+    except Exception as exc:  # the question's own error is the one to report
+        logger.warning("failed_turn_not_recorded", error=type(exc).__name__)
 
 
 async def stream_research(
     graph: MeshGraph, question: str, collection_id: UUID, settings: Settings,
-    conversation_id: UUID | None = None,
+    conversation_id: UUID | None = None, owner: str | None = None,
 ) -> AsyncIterator[ResearchEvent]:
     """Run one question through the research graph in its own trace, yielding progress.
 
     One ResearchStatus per finished step, then one ResearchDone. A cap or the recursion limit
-    ends the run with what passed grading so far. With a conversation ID (and a checkpointer) the
-    run continues that conversation's thread, so earlier turns can make a follow-up stand alone.
+    ends the run with what passed grading so far. A question that fails with an error is added to
+    the conversation as a failed turn before the error is raised (not one the RAG refused for the
+    token, such as an expired sign-in: the user asks again after signing in). With a conversation
+    ID (and a checkpointer) the run continues that conversation's thread, so earlier turns can
+    make a follow-up stand alone.
     """
     started = time.perf_counter()
     with tracer.start_as_current_span("question"):
@@ -469,7 +517,7 @@ async def stream_research(
             record_agent_question(limit, _elapsed_ms(started), 0)
             yield ResearchDone(trace_id, blocked, [])
             return
-        state = fresh_input(question, collection_id, trace_id)
+        state = fresh_input(question, collection_id, trace_id, owner)
         first: prompts.Step = "classify" if settings.agent_lookup_route else "retrieve"
         yield ResearchStatus("start", prompts.STARTED, first)
         thread = await pick_thread(graph, conversation_id, collection_id, trace_id)
@@ -485,6 +533,13 @@ async def stream_research(
             answer = limited_answer(exc.cap, state, settings)
         except GraphRecursionError:
             answer = limited_answer("recursion", state, settings)
+        except (RagError, ModelOutputError, WorkerError) as exc:
+            refused = isinstance(exc, RagError) and exc.status_code in prompts.REFUSED_STATUSES
+            if conversation_id is not None and thread == str(conversation_id) and not refused:
+                await record_failed_turn(
+                    graph, conversation_id, collection_id, question, exc, settings, owner
+                )
+            raise
     answer = answer.model_copy(update={"pending_papers": state.get("pending_papers", [])})
     outcome = answer.limited_by or "answered"
     record_agent_question(outcome, _elapsed_ms(started), state.get("steps", 0))

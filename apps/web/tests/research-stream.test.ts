@@ -12,7 +12,9 @@ import {
   dispatchResearchEvent,
   lastGrade,
   limitNote,
+  loadConversation,
   meshChip,
+  saveConversation,
   timelineLines,
 } from "../lib/research-stream";
 
@@ -124,4 +126,19 @@ test("the Mesh chip says none cited when the grader kept passages but the answer
   assert.equal(meshChip(null, 0), "Done");
   assert.equal(meshChip({ found: 46, kept: 46 }, 0), "Kept 46 of 46 · none cited");
   assert.equal(meshChip({ found: 8, kept: 3 }, 2), "Kept 3 of 8");
+});
+
+test("a collection's conversation ID is kept across the sign-in screen, and a bad value is ignored", () => {
+  const values = new Map<string, string>();
+  const storage = {
+    getItem: (key: string) => values.get(key) ?? null,
+    setItem: (key: string, value: string) => void values.set(key, value),
+  };
+  const id = "3f2b8c1e-5d4a-4b7e-9c61-0a1b2c3d4e5f";
+  assert.equal(loadConversation("col-1", storage), undefined);
+  saveConversation("col-1", id, storage);
+  assert.equal(loadConversation("col-1", storage), id);
+  assert.equal(loadConversation("col-2", storage), undefined);
+  values.set("knowledge-studio.mesh-conversation.col-3", "not-an-id");
+  assert.equal(loadConversation("col-3", storage), undefined);
 });

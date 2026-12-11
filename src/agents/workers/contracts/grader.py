@@ -1,11 +1,10 @@
 """Grader skills: grade passages (and ask Discovery for papers), rewrite, classify, and the
 conversation memory calls (condense a follow-up, summarize older turns)."""
 
-from typing import Literal
 from uuid import UUID
 
 from agents.retrieval.models import Passage
-from agents.supervisor.state import Turn
+from agents.supervisor.state import Route, Turn
 from agents.workers.contracts.base import Report, SkillSpec, Task
 
 
@@ -58,7 +57,7 @@ class ClassifyTask(Task):
 class ClassifyReport(Report):
     """The route."""
 
-    route: Literal["lookup", "research"] = "research"
+    route: Route = "research"
 
 
 GRADE = SkillSpec(

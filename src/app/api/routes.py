@@ -43,6 +43,12 @@ async def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
+@router.get("/me", response_model=models.MeOut)
+async def me(user_id: UUID = Depends(auth.current_user_id)) -> dict[str, UUID]:
+    """Return the caller's user ID: the token is verified, so the agents can trust it."""
+    return {"user_id": user_id}
+
+
 @router.post(
     "/workspaces/{workspace_id}/collections", status_code=201, response_model=models.CollectionOut
 )
@@ -162,6 +168,7 @@ async def search_collection(
 ) -> list[models.Passage]:
     """Rank passages from ready documents: semantic and keyword search, then reranking."""
     await auth.authorize_collection(db, collection_id, user_id)
+    body = answer_pipeline.mask_request(body, settings)
     trace = _trace("search-passages", body.query, collection_id, user_id, None)
     with _ended_on_error(trace), trace.active():
         passages = await search_reranked(db, collection_id, body, embedder, settings)
@@ -189,6 +196,7 @@ async def ask_collection(
     lists the table queries that ran and their rows (for evals).
     """
     await auth.authorize_collection(db, collection_id, user_id)
+    body = answer_pipeline.mask_request(body, settings)
     trace = _trace("answer-question", body.query, collection_id, user_id, body.conversation_id)
     reply = small_talk_reply(body.query)
     if reply is not None:
@@ -247,10 +255,11 @@ async def chat_stream(
     """Answer a question in a conversation, streaming text deltas as server-sent events.
 
     A follow-up is rewritten to stand on its own before routing and search (a first question
-    goes as it is); the turn is saved with the user's own words.
+    goes as it is); the turn is saved as sent to the models, with personal data masked.
     """
     clock = tracing.StageClock()
     workspace_id = await auth.authorize_collection(db, collection_id, user_id)
+    body = answer_pipeline.mask_request(body, settings)
     trace = _trace("chat-turn", body.query, collection_id, user_id, body.conversation_id)
     with _ended_on_error(trace), trace.active():
         turn = await answer_pipeline.open_chat_turn(

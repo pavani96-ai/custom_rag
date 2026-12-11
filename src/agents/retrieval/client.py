@@ -32,6 +32,7 @@ tracer = trace.get_tracer(__name__)
 PASSAGES = TypeAdapter(list[models.Passage])
 DOCUMENTS = TypeAdapter(list[models.DocumentOut])
 ANSWER = TypeAdapter(models.Answer)
+ME = TypeAdapter(models.MeOut)
 UPLOADS = TypeAdapter(list[models.UploadResult])
 INGESTED = TypeAdapter(list[models.IngestOut])
 INGEST_ONE = TypeAdapter(models.IngestOut)
@@ -51,11 +52,20 @@ class RagClient:
         self._tokens = tokens
         self._sleep = sleep
 
+    async def me(self, request_id: str) -> UUID:
+        """Return the caller's user ID; the RAG verifies the token to answer (401 if invalid)."""
+        data = await self._call("me", "GET", "/me", request_id, idempotent=True)
+        return _validate(ME, data, "me").user_id
+
     async def search(
-        self, collection_id: UUID, query: str, top_k: int, request_id: str
+        self, collection_id: UUID, query: str, top_k: int, request_id: str,
+        multihop: bool = False,
     ) -> list[models.Passage]:
-        """Return reranked passages for the query (read-only, so timeouts are retried)."""
-        body = models.SearchRequest(query=query, top_k=top_k).model_dump()
+        """Return reranked passages for the query (read-only, so timeouts are retried).
+
+        multihop asks the RAG to split the question into parts and search each one.
+        """
+        body = models.SearchRequest(query=query, top_k=top_k, multihop=multihop).model_dump()
         path = f"/collections/{collection_id}/search"
         data = await self._call("search", "POST", path, request_id, idempotent=True, json=body)
         return _validate(PASSAGES, data, "search")

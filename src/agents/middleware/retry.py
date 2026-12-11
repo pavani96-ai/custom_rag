@@ -11,6 +11,7 @@ from email.utils import parsedate_to_datetime
 
 import httpx
 
+from agents.exceptions import WorkerUnreachableError
 from app.observability.logs import get_logger
 
 RETRYABLE_STATUS = frozenset({429, 503})
@@ -108,3 +109,22 @@ async def _wait(
         wait_seconds=wait,
     )
     await sleep(wait)
+
+
+async def retry_unreached[T](
+    call: Callable[[], Awaitable[T]], policy: RetryPolicy, sleep: Sleep, *, service: str,
+    operation: str,
+) -> T:
+    """Await the call again while it raises WorkerUnreachableError, up to the attempt cap.
+
+    Only a call that never connected is repeated, so it is safe for any skill. Any other error,
+    and the last attempt's, is raised as it is. Each wait is logged with its reason.
+    """
+    for attempt in range(1, policy.max_attempts + 1):
+        try:
+            return await call()
+        except WorkerUnreachableError:
+            if attempt == policy.max_attempts:
+                raise
+            await _wait(policy, sleep, attempt, None, "unreachable", service, operation)
+    raise AssertionError("unreachable: the last attempt returns or raises")

@@ -45,7 +45,9 @@ class Turn(BaseModel):
 
 
 Decision = Literal["enough", "rewrite"]
-Route = Literal["lookup", "research"]
+# lookup and summary go to the RAG's own routed answer; multihop and research run the loop (a
+# multihop question searches by parts).
+Route = Literal["lookup", "summary", "multihop", "research"]
 
 
 class MeshState(TypedDict):
@@ -76,3 +78,6 @@ class MeshState(TypedDict):
     asked: NotRequired[str]  # the question as the user typed it (user text: never logged)
     history: NotRequired[list[Turn]]  # the last AGENT_HISTORY_TURNS turns, word for word
     summary: NotRequired[str]  # rolling summary of the older turns (model text: never logged)
+    # Who owns the conversation (the RAG-verified user ID; "" when no gateway sets one). A
+    # conversation ID used by someone else starts a conversation of its own.
+    owner: NotRequired[str]

@@ -20,6 +20,7 @@ up: env
 	$(COMPOSE) up -d --build
 	$(MAKE) prune-old
 	$(MAKE) migrate
+	$(MAKE) research-up
 
 # Remove images replaced by a rebuild and stopped containers, and trim the build cache to
 # BUILD_CACHE_KEEP (owner, 2026-12-09: wiping all of it made every `make check` download torch
@@ -125,7 +126,8 @@ agent-eval:
 		-m agents.evaluation.eval_cli /evals/agent/questions.json --mode $(MODE) --collection-id "$$COLLECTION_ID" $(AGENT_ARGS) \
 		> evals/agent/report-$(AGENT_RUN)-$(MODE).json
 
-# Start the QueryMesh gateway (http://127.0.0.1:8100) for the web app's Research mode.
+# Start the QueryMesh gateway (http://127.0.0.1:8100) and its workers for the web app's Research
+# mode. `make up` runs this last (owner, 2026-12-11); run it alone to rebuild just the gateway.
 research-up:
 	$(COMPOSE) --profile agents up -d --build gateway
 

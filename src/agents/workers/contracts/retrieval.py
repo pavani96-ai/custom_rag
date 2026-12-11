@@ -1,4 +1,4 @@
-"""Retrieval skills: search, ask, and list the collection's documents."""
+"""Retrieval skills: search, ask, list the collection's documents, and say who the caller is."""
 
 from uuid import UUID
 
@@ -14,6 +14,7 @@ class SearchTask(Task):
     collection_id: UUID
     query: str = Field(min_length=1, max_length=2000)
     top_k: int = Field(ge=1, le=40)
+    multihop: bool = False  # the question links several facts: the RAG searches its parts
 
 
 class SearchReport(Report):
@@ -47,6 +48,16 @@ class ListReport(Report):
     documents: list[DocumentOut] = []
 
 
+class WhoTask(Task):
+    """Ask the RAG who the signed-in caller is (the token travels in the request, not here)."""
+
+
+class WhoReport(Report):
+    """The caller's user ID, as the RAG verified it."""
+
+    user_id: UUID | None = None
+
+
 SEARCH = SkillSpec(
     "retrieval", "search",
     "Return the top reranked passages (filename, page, text) from the collection for a query.",
@@ -62,4 +73,9 @@ ASK = SkillSpec(
 LIST_PAPERS = SkillSpec(
     "retrieval", "list_papers", "List the collection's documents and their indexing status.",
     ListTask, ListReport,
+)
+
+WHO_AM_I = SkillSpec(
+    "retrieval", "who_am_i", "Return the user ID the RAG verified for the signed-in caller.",
+    WhoTask, WhoReport,
 )

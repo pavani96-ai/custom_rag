@@ -7,20 +7,24 @@ call thinks at `low` (owner, 2026-12-06).
 from google.genai import types
 from llama_index.core.llms import LLM
 
-from agents.llm.client import GeminiJson
+from agents.llm.client import FallbackLlm, GeminiJson
 from agents.llm.schemas import ResearchModels
 from app.config.gemini import build_gemini
 from app.config.settings import Settings
 
 
 def build_models(settings: Settings) -> ResearchModels:
-    """Return the grader model (small) and the answer model for the research loop."""
+    """Return the grader model (small) and the answer model for the research loop.
+
+    With MODEL_FALLBACK each one falls back to the other when the provider is out.
+    """
     grader = settings.agent_grader_model or settings.gemini_summary_model
     writer = settings.agent_answer_model or settings.gemini_model
-    return ResearchModels(
-        GeminiJson(_gemini(settings, grader), grader, settings),
-        GeminiJson(_gemini(settings, writer), writer, settings),
-    )
+    small = GeminiJson(_gemini(settings, grader), grader, settings)
+    large = GeminiJson(_gemini(settings, writer), writer, settings)
+    if settings.model_fallback and grader != writer:
+        return ResearchModels(FallbackLlm(small, large), FallbackLlm(large, small))
+    return ResearchModels(small, large)
 
 
 def _gemini(settings: Settings, model: str) -> LLM:

@@ -147,6 +147,26 @@ async def test_search_reranks_forty_candidates_to_top_k(monkeypatch: pytest.Monk
     assert [p.chunk_id for p in result] == [p.chunk_id for p in expected]
 
 
+async def test_a_multihop_search_takes_the_split_question_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """/search with multihop uses the router's split search and cuts it to top_k; without it the
+    plain search runs."""
+    sources = [CitedPassage(source_id=n, passage=passage_at(n), rerank_score=0.0) for n in range(9)]
+    asked: list[bool] = []
+
+    async def fake_retrieve(db: Any, cid: Any, body: Any, embedder: Any, settings: Any) -> list:
+        asked.append(body.multihop)
+        return sources
+
+    monkeypatch.setattr(hybrid_pipeline, "retrieve_sources", fake_retrieve)
+    result = await hybrid_pipeline.search_reranked(
+        Mock(), uuid4(), SearchIn(query="a and b", top_k=4, multihop=True), Mock(), get_settings()
+    )
+    assert asked == [True]
+    assert [p.chunk_id for p in result] == [s.passage.chunk_id for s in sources[:4]]
+
+
 def passage_at(n: int) -> Passage:
     """Build a passage whose chunk ID and score depend on n."""
     return Passage(

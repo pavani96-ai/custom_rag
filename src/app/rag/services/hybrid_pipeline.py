@@ -11,7 +11,7 @@ from uuid import UUID
 
 from fastapi import HTTPException
 from llama_index.core.base.llms.types import ChatResponse
-from llama_index.llms.google_genai import GoogleGenAI
+from llama_index.core.llms import LLM
 from neo4j.exceptions import DriverError, Neo4jError
 from pydantic import ValidationError
 
@@ -71,7 +71,15 @@ async def search_reranked(
     db: AsyncDb, collection_id: UUID, body: models.SearchIn, embedder: Embedder,
     settings: Settings,
 ) -> list[models.Passage]:
-    """Return the top body.top_k passages: fused candidates, reranked against the question."""
+    """Return the top body.top_k passages: fused candidates, reranked against the question.
+
+    A multihop request (the QueryMesh agents send one for a question that links several facts)
+    takes the router's path: the question split, each part searched and reranked, the rankings
+    taken in turn (retrieve_sources), cut to top_k.
+    """
+    if body.multihop:
+        sources = await retrieve_sources(db, collection_id, body, embedder, settings)
+        return [source.passage for source in sources[: body.top_k]]
     candidates = body.model_copy(update={"top_k": settings.rerank_candidates})
     passages = await search_passages(db, collection_id, candidates, embedder, settings)
     ranked = await rerank_sources(passages, body.query, body.top_k, settings, body.multihop)
@@ -167,7 +175,7 @@ async def generate_answer(
         raise HTTPException(status_code=502, detail="Gemini returned an invalid answer.") from None
 
 
-def _answer_llm(settings: Settings) -> GoogleGenAI:
+def _answer_llm(settings: Settings) -> LLM:
     """Return the answer model with the answer thinking level, for /ask and chat answers."""
     return build_llm(settings, thinking_level=settings.answer_thinking_level)
 
@@ -282,7 +290,7 @@ async def _part_passages(
 
 
 async def answer_deltas(
-    llm: GoogleGenAI | None, contents: str, sources: list[models.CitedPassage], instruction: str
+    llm: LLM | None, contents: str, sources: list[models.CitedPassage], instruction: str
 ) -> AsyncIterator[str]:
     """Yield answer text. With no passages there is nothing to send to the model."""
     if not sources or llm is None:

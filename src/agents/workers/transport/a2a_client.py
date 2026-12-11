@@ -3,9 +3,11 @@
 The peer's agent card is fetched once; the task is one DataPart `{"skill", "task"}` and the report
 comes back as the task's artifact. The trace context goes in `traceparent`; the budget is inside
 the task. A timeout, a refused task, or a peer that does not answer is a `WorkerError` naming the
-peer.
+peer; a peer that could not be connected to is tried again with backoff (as in `RemoteMesh`), a
+peer that timed out after connecting is not.
 """
 
+import asyncio
 from uuid import uuid4
 
 import httpx
@@ -15,6 +17,7 @@ from a2a.types import AgentCard, DataPart, Message, Part, Role, TaskState
 from opentelemetry import trace
 
 from agents.exceptions import WorkerError
+from agents.middleware.retry import Sleep, retry_unreached
 from agents.workers.contracts import Report, SkillSpec, Task
 from agents.workers.directory import worker_url
 from agents.workers.runtime import raise_failure
@@ -30,11 +33,14 @@ class A2aPeers:
     """Sends a skill to a peer worker as an A2A task. A worker's side of a delegation."""
 
     def __init__(
-        self, settings: Settings, transport: httpx.AsyncBaseTransport | None = None
+        self, settings: Settings, transport: httpx.AsyncBaseTransport | None = None,
+        sleep: Sleep = asyncio.sleep,
     ) -> None:
         """Keep the settings and the optional test transport; cards are fetched once each."""
         self._settings = settings
         self._transport = transport
+        self._retry = common.worker_retry_policy(settings)
+        self._sleep = sleep
         self._cards: dict[str, AgentCard] = {}
 
     async def call[T: Task, R: Report](self, spec: SkillSpec[T, R], task: T) -> R:
@@ -43,7 +49,10 @@ class A2aPeers:
             span.set_attribute("worker.name", spec.worker)
             span.set_attribute("worker.skill", spec.name)
             span.set_attribute("worker.transport", "a2a")
-            report = await self._send(spec, task)
+            report = await retry_unreached(
+                lambda: self._send(spec, task), self._retry, self._sleep,
+                service=spec.worker, operation=spec.name,
+            )
         if report.error is not None:
             raise_failure(report.error)
         return report
@@ -65,11 +74,13 @@ class A2aPeers:
                 client = a2a_client.ClientFactory(config).create(card)
                 return await self._first_report(client, spec, task, context)
         except (httpx.TimeoutException, a2a_client.A2AClientTimeoutError) as exc:
+            if common.never_arrived(exc):
+                raise common.unreachable(spec.worker, exc) from exc
             message = common.TIMED_OUT.format(worker=spec.worker, seconds=seconds)
             raise WorkerError(message) from exc
         except (a2a_client.A2AClientError, httpx.HTTPError, OSError) as exc:
             logger.warning("peer_call_failed", worker=spec.worker, error=type(exc).__name__)
-            raise WorkerError(common.UNREACHABLE.format(worker=spec.worker)) from exc
+            raise common.unreachable(spec.worker, exc) from exc
 
     async def _first_report[T: Task, R: Report](
         self, client: Client, spec: SkillSpec[T, R], task: T, context: a2a_client.ClientCallContext

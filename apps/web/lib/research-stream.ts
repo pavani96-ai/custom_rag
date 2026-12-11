@@ -189,6 +189,47 @@ export function dispatchResearchEvent(event: StreamEvent, handlers: ResearchHand
   }
 }
 
+/** sessionStorage key prefix of a collection's QueryMesh conversation ID. */
+export const CONVERSATION_KEY_PREFIX = "knowledge-studio.mesh-conversation.";
+const CONVERSATION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** The part of `Storage` the conversation helpers use (sessionStorage, or a fake in tests). */
+export interface ConversationStorage {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+}
+
+/** The browser's sessionStorage, or null where it is missing or blocked. */
+function browserStorage(): ConversationStorage | null {
+  try {
+    return typeof sessionStorage === "undefined" ? null : sessionStorage;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The collection's conversation ID kept for this browser tab, or undefined. It survives the
+ * sign-in screen that an expired token brings up, so the same conversation carries on after
+ * signing in again.
+ */
+export function loadConversation(
+  collectionId: string,
+  storage: ConversationStorage | null = browserStorage(),
+): string | undefined {
+  const stored = storage?.getItem(CONVERSATION_KEY_PREFIX + collectionId) ?? null;
+  return stored !== null && CONVERSATION_ID.test(stored) ? stored : undefined;
+}
+
+/** Keep the collection's conversation ID for this browser tab. */
+export function saveConversation(
+  collectionId: string,
+  conversationId: string,
+  storage: ConversationStorage | null = browserStorage(),
+): void {
+  storage?.setItem(CONVERSATION_KEY_PREFIX + collectionId, conversationId);
+}
+
 /** Ask one research question and stream its run. Resolves after the stream ends. */
 export async function streamResearch(
   base: string,

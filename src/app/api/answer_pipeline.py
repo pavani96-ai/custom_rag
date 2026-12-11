@@ -11,7 +11,7 @@ from uuid import UUID, uuid4
 
 import psycopg
 from fastapi import HTTPException
-from llama_index.llms.google_genai import GoogleGenAI
+from llama_index.core.llms import LLM
 
 from app.config.settings import Settings
 from app.db import conversations
@@ -28,8 +28,33 @@ from app.rag.providers.llm import GENERATION_ERRORS
 from app.rag.services.hybrid_pipeline import _answer_llm, answer_deltas, retrieve_for_question
 from app.schema import models
 from app.utils import chat_stream
+from app.utils.pii import mask_pii
 
 logger = get_logger(__name__)
+
+
+def mask_request[T: models.SearchIn | models.ChatIn](body: T, settings: Settings) -> T:
+    """Return the request with personal data masked in its question and in the earlier messages
+    a follow-up carries (MASK_PII), so the search, the models, the stored conversation, and the
+    traces only ever see placeholders. Logs the kinds and counts, never the text."""
+    if not settings.mask_pii:
+        return body
+    found: dict[str, int] = {}
+    query, counts = mask_pii(body.query)
+    update: dict[str, object] = {"query": query}
+    messages = []
+    for message in getattr(body, "history", []):
+        content, more = mask_pii(message.content)
+        messages.append(message.model_copy(update={"content": content}))
+        for kind, count in more.items():
+            found[kind] = found.get(kind, 0) + count
+    if messages:
+        update["history"] = messages
+    for kind, count in counts.items():
+        found[kind] = found.get(kind, 0) + count
+    if found:
+        logger.info("pii_masked", kinds=sorted(found), count=sum(found.values()))
+    return body.model_copy(update=update)
 
 
 async def resolve_conversation(
@@ -84,7 +109,7 @@ async def _record_memory_safely(
 
 
 async def turn_events(
-    *, llm: GoogleGenAI | None, settings: Settings, conversation_id: UUID, question: str,
+    *, llm: LLM | None, settings: Settings, conversation_id: UUID, question: str,
     contents: str, sources: list[models.CitedPassage], instruction: str,
     clock: StageClock | None = None,
 ) -> AsyncIterator[str]:
@@ -129,7 +154,7 @@ def _counted_noun(count: int, noun: str) -> str:
 
 
 async def _stream_deltas(
-    llm: GoogleGenAI | None, contents: str, sources: list[models.CitedPassage], instruction: str,
+    llm: LLM | None, contents: str, sources: list[models.CitedPassage], instruction: str,
     clock: StageClock, parts: list[str],
 ) -> AsyncIterator[str]:
     """Stream text deltas as SSE frames; every raw delta is also added to `parts`."""

@@ -25,12 +25,13 @@ class RetrievalWorker:
         return [
             BoundSkill(contracts.SEARCH, self.search), BoundSkill(contracts.ASK, self.ask),
             BoundSkill(contracts.LIST_PAPERS, self.list_papers),
+            BoundSkill(contracts.WHO_AM_I, self.who_am_i),
         ]
 
     async def search(self, task: contracts.SearchTask) -> contracts.SearchReport:
         """Return the ranked passages for the query."""
         passages = await self._rag.search(
-            task.collection_id, task.query, task.top_k, request_id()
+            task.collection_id, task.query, task.top_k, request_id(), task.multihop
         )
         return contracts.SearchReport(passages=passages)
 
@@ -43,6 +44,10 @@ class RetrievalWorker:
         """Return the collection's documents."""
         documents = await self._rag.list_documents(task.collection_id, request_id())
         return contracts.ListReport(documents=documents)
+
+    async def who_am_i(self, task: contracts.WhoTask) -> contracts.WhoReport:
+        """Return the caller's verified user ID."""
+        return contracts.WhoReport(user_id=await self._rag.me(request_id()))
 
 
 def request_id() -> str:

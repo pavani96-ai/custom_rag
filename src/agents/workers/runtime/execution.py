@@ -14,8 +14,10 @@ from opentelemetry import trace
 from agents.exceptions import BudgetExceededError
 from agents.workers.contracts import Budget, Report, SkillSpec, Task
 from agents.workers.runtime.errors import failure_of
+from app.observability.logs import get_logger
 from app.observability.metrics import record_agent_worker
 
+logger = get_logger(__name__)
 tracer = trace.get_tracer(__name__)
 
 Handler = Callable[[Task], Awaitable[Report]]
@@ -48,11 +50,13 @@ def ensure_budget(budget: Budget) -> None:
 async def run_skill(bound: BoundSkill, task: Task, transport: str) -> Report:
     """Run the handler inside its span after the budget check; exceptions propagate.
 
-    The run is counted and timed by worker, skill, and outcome (`ok`, `budget`, or `error`).
+    The run is counted and timed by worker, skill, and outcome (`ok`, `budget`, or `error`), and
+    logged once as `skill_finished` (an error carries its type, never its text).
     """
     spec = bound.spec
     started = time.perf_counter()
     outcome = "error"
+    error_type = None
     try:
         with tracer.start_as_current_span(f"worker.{spec.worker}.{spec.name}") as span:
             span.set_attribute("worker.name", spec.worker)
@@ -65,9 +69,16 @@ async def run_skill(bound: BoundSkill, task: Task, transport: str) -> Report:
     except BudgetExceededError:
         outcome = "budget"
         raise
+    except Exception as exc:
+        error_type = type(exc).__name__
+        raise
     finally:
         duration_ms = (time.perf_counter() - started) * 1000
         record_agent_worker(spec.worker, spec.name, transport, outcome, duration_ms)
+        logger.info(
+            "skill_finished", worker=spec.worker, skill=spec.name, transport=transport,
+            outcome=outcome, error=error_type, duration_ms=round(duration_ms, 1),
+        )
 
 
 async def serve_skill(bound: BoundSkill, task: Task, transport: str) -> Report:

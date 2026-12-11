@@ -86,3 +86,11 @@ async def test_invalid_token_is_401(monkeypatch) -> None:  # type: ignore[no-unt
     with pytest.raises(HTTPException) as caught:
         await verify_google_token("bad", settings)
     assert caught.value.status_code == 401
+
+
+def test_me_returns_the_callers_user_id(client: TestClient) -> None:
+    """/me answers with the user ID the verified token (or the dev user) resolved to."""
+    user = uuid4()
+    app.dependency_overrides[auth.current_user_id] = lambda: user
+    response = client.get("/me")
+    assert response.status_code == 200 and response.json() == {"user_id": str(user)}

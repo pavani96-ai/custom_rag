@@ -30,6 +30,12 @@ class CollectionIn(BaseModel):
     response_preferences: ResponsePreferences = Field(default_factory=ResponsePreferences)
 
 
+class MeOut(BaseModel):
+    """The signed-in caller as the API resolved them (a verified token's user, or the dev user)."""
+
+    user_id: UUID
+
+
 class CollectionOut(BaseModel):
     """Stored collection returned to the caller."""
 
@@ -84,8 +90,10 @@ class SearchIn(BaseModel):
 
     query: str = Field(min_length=1, max_length=2000)
     top_k: int = Field(default=5, ge=1, le=40)
-    # Set by the router for a question that needs several linked facts: the graph branch then
-    # reads more chunks with its multihop weight. Plain callers leave it off.
+    # Set by the router for a question that needs several linked facts: the question is split
+    # into parts, each searched and reranked, and the graph branch reads more chunks with its
+    # multihop weight. /search honors it too (the QueryMesh agents send it). Plain callers leave
+    # it off.
     multihop: bool = False
     # Search only this ready document (the router sets it when the question names a document).
     document_id: UUID | None = None

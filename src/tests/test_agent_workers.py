@@ -5,9 +5,9 @@ ASGI app, so a call goes through the real MCP and A2A code and the real HTTP fra
 mocked RAG, scripted models, and fake arXiv and registry (no real service).
 """
 
+import json
 from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, asynccontextmanager
-from typing import Literal
 from uuid import UUID
 
 import httpx
@@ -27,6 +27,7 @@ from agents.retrieval.auth import user_token_scope
 from agents.retrieval.factory import build_rag_client
 from agents.supervisor.research import build_research_graph, build_supervisor_graph, stream_research
 from agents.supervisor.schemas import ResearchDone, ResearchStatus
+from agents.supervisor.state import Route
 from agents.workers import contracts
 from agents.workers.directory import WORKER_NAMES, worker_url
 from agents.workers.runtime import failure_of, raise_failure
@@ -339,7 +340,7 @@ def ask_rag(seen: list[httpx.Request]) -> httpx.MockTransport:
 
 
 async def lookup_run(
-    settings: Settings, route: Literal["lookup", "research"], seen: list[httpx.Request]
+    settings: Settings, route: Route, seen: list[httpx.Request]
 ) -> tuple[list[str], ResearchDone]:
     """Run one question with the lookup route on and the grader classifying it as `route`."""
     on = settings.model_copy(update={"agent_lookup_route": True})
@@ -377,4 +378,110 @@ async def test_a_research_question_still_runs_the_loop_when_the_route_is_on(
     steps, done = await lookup_run(agent_settings, "research", seen)
     assert steps == ["start", "classify", "retrieve", "grade"]
     assert [r.url.path.rsplit("/", 1)[1] for r in seen] == ["search"]
+    assert json.loads(seen[0].content)["multihop"] is False
     assert done.answer.text == "CRAG [1]."
+
+
+async def test_a_summary_goes_to_the_rags_own_answer(agent_settings: Settings) -> None:
+    """Classified "summary", the question is answered by /ask alone (the RAG reads the whole
+    paper), like a lookup."""
+    seen: list[httpx.Request] = []
+    steps, done = await lookup_run(agent_settings, "summary", seen)
+    assert steps == ["start", "classify"]
+    assert [r.url.path.rsplit("/", 1)[1] for r in seen] == ["ask"]
+    assert done.answer.citations[0].marker == 1
+
+
+async def test_a_multihop_question_runs_the_loop_with_a_split_search(
+    agent_settings: Settings,
+) -> None:
+    """Classified "multihop", the loop searches with multihop on, so the RAG searches the parts."""
+    seen: list[httpx.Request] = []
+    steps, _ = await lookup_run(agent_settings, "multihop", seen)
+    assert steps == ["start", "classify", "retrieve", "grade"]
+    assert json.loads(seen[0].content)["multihop"] is True
+
+
+class FlakyRouter(HostRouter):
+    """Refuses the first `refusals` connections to every worker, then routes as usual."""
+
+    def __init__(self, refusals: int) -> None:
+        """Start with no apps and `refusals` refused connections left; count every attempt."""
+        super().__init__()
+        self.refusals = refusals
+        self.attempts = 0
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        """Refuse while refusals are left, else route by host:port."""
+        self.attempts += 1
+        if self.refusals > 0:
+            self.refusals -= 1
+            raise httpx.ConnectError("connection refused", request=request)
+        return await super().handle_async_request(request)
+
+
+async def test_a_worker_that_is_down_is_tried_again_and_a_late_start_is_reached(
+    agent_settings: Settings,
+) -> None:
+    """Connect failures are retried with backoff; the worker coming up in time answers; a worker
+    that stays down is tried the capped number of times, then is a clear error."""
+    waits: list[float] = []
+
+    async def sleep(seconds: float) -> None:
+        """Record the wait instead of sleeping."""
+        waits.append(seconds)
+
+    async with worker_services(
+        agent_settings, search_rag([]), ScriptedLlm(), ScriptedLlm(), idle_discovery()
+    ) as router:
+        flaky = FlakyRouter(refusals=2)
+        flaky.apps = router.apps
+        task = contracts.SearchTask(budget=BUDGET, collection_id=COLLECTION, query="crag", top_k=5)
+        mesh = RemoteMesh(agent_settings, transport=flaky, sleep=sleep)
+        report = await mesh.call(contracts.SEARCH, task)
+        assert len(report.passages) == 1 and len(waits) == 2
+        down = FlakyRouter(refusals=100)
+        with pytest.raises(WorkerError, match="retrieval worker did not answer"):
+            await RemoteMesh(agent_settings, transport=down, sleep=sleep).call(
+                contracts.SEARCH, task
+            )
+    assert down.attempts == agent_settings.agent_worker_max_attempts
+
+
+async def test_a_call_that_reached_the_worker_and_failed_is_not_repeated(
+    agent_settings: Settings,
+) -> None:
+    """A worker that answers with an error is raised at once, with no second attempt."""
+    seen: list[httpx.Request] = []
+    async with worker_services(
+        agent_settings, search_rag(seen), ScriptedLlm(), ScriptedLlm(), idle_discovery()
+    ) as router:
+        broke = contracts.Budget(tool_calls_left=0, cost_left_usd=0.5)
+        task = contracts.SearchTask(budget=broke, collection_id=COLLECTION, query="q", top_k=5)
+        counter = FlakyRouter(refusals=0)
+        counter.apps = router.apps
+        with pytest.raises(BudgetExceededError):
+            await RemoteMesh(agent_settings, transport=counter).call(contracts.SEARCH, task)
+    assert seen == []
+
+
+async def test_the_retrieval_worker_says_who_the_rag_verified(agent_settings: Settings) -> None:
+    """`who_am_i` asks the RAG's /me with the caller's token and returns the user ID it gave."""
+    user = "00000000-0000-4000-8000-0000000000aa"
+    seen: list[httpx.Request] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        """Answer /me with the verified user."""
+        seen.append(request)
+        return httpx.Response(200, json={"user_id": user})
+
+    async with worker_services(
+        agent_settings, httpx.MockTransport(handle), ScriptedLlm(), ScriptedLlm(),
+        idle_discovery(),
+    ) as router:
+        task = contracts.WhoTask(budget=BUDGET)
+        with user_token_scope("signed-in-token"):
+            report = await RemoteMesh(agent_settings, transport=router).call(
+                contracts.WHO_AM_I, task
+            )
+    assert str(report.user_id) == user and seen[0].url.path == "/me"

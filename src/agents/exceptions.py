@@ -43,3 +43,11 @@ class WorkerError(Exception):
 
     The message is safe to show: it names the worker and the problem, never user text.
     """
+
+
+class WorkerUnreachableError(WorkerError):
+    """No connection to a worker could be made, so the request never arrived and may be repeated.
+
+    A call that reached the worker and then timed out is a plain `WorkerError`: the worker may
+    have spent money on it, so it is not repeated.
+    """

@@ -59,6 +59,7 @@ x-app-env: &app-env
   TYPESAFE_API_KEY: ${TYPESAFE_API_KEY:-}
   TYPESAFE_ROUTER_MODEL: ${TYPESAFE_ROUTER_MODEL:-jev-latest}
   WEB_ORIGINS: ${WEB_ORIGINS:-http://127.0.0.1:3000,http://localhost:3000}
+  GOOGLE_OAUTH_CLIENT_ID: ${GOOGLE_OAUTH_CLIENT_ID:-}
 
 x-generation-env: &generation-env
   <<: *app-env
@@ -326,7 +327,6 @@ services:
       # the five workers inside the gateway process (set AGENT_WORKERS=local in .env to fall back).
       AGENT_WORKERS: ${AGENT_WORKERS:-remote}
       AGENT_WORKER_URLS: *agent-worker-urls
-      AGENT_LOOKUP_ROUTE: ${AGENT_LOOKUP_ROUTE:-false}
       # The answer cache (milestone 5): Redis, an exact-match answer kept this many seconds (0: off).
       REDIS_URL: redis://redis:6379/0
       AGENT_CACHE_TTL_SECONDS: ${AGENT_CACHE_TTL_SECONDS:-3600}

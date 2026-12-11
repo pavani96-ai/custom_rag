@@ -44,7 +44,7 @@ At the end of each session, add a dated entry to CHANGELOG.md. Move entries that
 ## Commands
 
 - `make env`: create `.env` from `.env.example` (then fill in the placeholders)
-- `make up` / `make down` / `make logs`: local stack via Compose (API on 127.0.0.1:8000, Flower on 127.0.0.1:5555)
+- `make up` / `make down` / `make logs`: local stack via Compose (API on 127.0.0.1:8000, Flower on 127.0.0.1:5555), then the QueryMesh gateway and workers (`make research-up`, 127.0.0.1:8100; owner, 2026-12-11)
 - `make check`: lint and tests for the API and agents, and typecheck and build for the web, all in Docker
 - `make ask Q="..." [COLLECTION_ID=<uuid>]`: ask the QueryMesh agents one question against the running API
 - `make ingest COLLECTION_ID=<uuid> [INGEST_ARGS="..."]`: fetch recent arXiv papers and ingest them through the running API

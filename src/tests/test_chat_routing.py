@@ -187,7 +187,7 @@ async def test_chat_stream_uses_document_path_otherwise(monkeypatch) -> None:
     monkeypatch.setattr(question_router, "routed_chat_answer", aresult(lambda *args: None))
     monkeypatch.setattr(answer_pipeline, "routed_chat_events", routed_events)
     monkeypatch.setattr(answer_pipeline, "chat_events", document_events)
-    body = SimpleNamespace(query="Why?", conversation_id=None)
+    body = models.ChatIn(query="Why?")
     await routes.chat_stream(uuid4(), body, Mock(), Mock(), chat_settings(), uuid4())
     document_events.assert_called_once()
     routed_events.assert_not_called()

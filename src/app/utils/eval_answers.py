@@ -167,7 +167,7 @@ def build_judge(settings: Settings) -> Any:
     Raises ValueError when JUDGE_OPENAI_MODEL is set but OPENAI_API_KEY is empty.
     """
     if not settings.judge_openai_model:
-        return build_llm(judge_settings(settings), settings.gemini_judge_model)
+        return build_llm(judge_settings(settings), settings.gemini_judge_model, fallback=False)
     key = settings.openai_api_key.get_secret_value().strip()
     if not key:
         raise ValueError("JUDGE_OPENAI_MODEL needs OPENAI_API_KEY.")

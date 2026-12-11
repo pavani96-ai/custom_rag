@@ -5,9 +5,11 @@ data from a model that has read user text and passages: it is never logged.
 """
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING
 
 from pydantic import BaseModel, ConfigDict, Field
+
+from agents.supervisor.state import Route
 
 if TYPE_CHECKING:  # client.py imports this module, so a runtime import would be circular
     from agents.llm.client import AgentLlm
@@ -80,7 +82,7 @@ class RouteChoice(BaseModel):
 
     model_config = ConfigDict(frozen=True)
 
-    route: Literal["lookup", "research"]
+    route: Route
 
 
 @dataclass(frozen=True)

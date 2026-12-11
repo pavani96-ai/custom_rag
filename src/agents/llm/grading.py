@@ -1,13 +1,13 @@
 """The grader and the query rewriter: small-model calls that decide what the loop does next."""
 
 from dataclasses import dataclass
-from typing import Literal
 
 from agents.exceptions import ModelOutputError
 from agents.llm import prompts
 from agents.llm.client import AgentLlm
 from agents.llm.schemas import ArxivQuery, GradeResult, QueryRewrite, RouteChoice
 from agents.retrieval.models import Passage
+from agents.supervisor.state import Route
 from app.config.settings import Settings
 
 GRADE_STAGE = "agent_grade"
@@ -106,8 +106,8 @@ async def write_arxiv_query(
 
 async def classify_question(
     llm: AgentLlm, question: str
-) -> tuple[Literal["lookup", "research"], float]:
-    """Ask the small model whether the question is a simple lookup or needs the research loop."""
+) -> tuple[Route, float]:
+    """Ask the small model what kind of question this is: lookup, summary, multihop, research."""
     prompt = prompts.CLASSIFY_PROMPT.format(data_note=prompts.DATA_NOTE, question=question)
     reply = await llm.reply(prompt, RouteChoice, CLASSIFY_STAGE)
     return reply.value.route, reply.cost_usd

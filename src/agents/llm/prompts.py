@@ -67,8 +67,14 @@ Recent turns:
 <question>{question}</question>
 
 If the question already stands on its own, return it unchanged. Otherwise rewrite it as one
-standalone question that names what "it", "they", "that paper" and similar words refer to. Do
-not answer it. Use at most {max_chars} characters. Reply with the question only."""
+standalone question that names what "it", "they", "that paper" and similar words refer to. If it
+asks to try again, restate the earlier question whose turn failed. Do not answer it. Use at
+most {max_chars} characters. Reply with the question only."""
+
+# The note stored as the answer of a turn that failed with an error (the error's type, no text).
+FAILED_TURN = (
+    "This question failed before an answer was produced ({error}). The user may ask again."
+)
 
 SUMMARIZE_PROMPT = """You keep a short running summary of a conversation about scientific papers.
 {data_note}
@@ -97,9 +103,15 @@ CLASSIFY_PROMPT = """You route a question about a collection of scientific paper
 
 <question>{question}</question>
 
-Choose "lookup" when one short search of the collection can answer it: a definition, a single
-fact or number, or what one named paper says. Choose "research" when the answer needs several
-papers compared, a method explained from its parts, or evidence gathered and checked."""
+Choose one:
+- "lookup": one short search of the collection can answer it: a definition, a single fact or
+  number, or what one named paper says.
+- "summary": it asks for a summary or overview of one whole paper, or a broad question that needs
+  all of one paper.
+- "multihop": the answer links several facts that sit in different places or papers, so each
+  part needs its own search (for example "which method that X builds on also does Y?").
+- "research": anything else: papers compared, a method explained from its parts, or evidence
+  gathered and checked."""
 
 ANSWER_PROMPT = """Answer the question using only the numbered passages below.
 {data_note}

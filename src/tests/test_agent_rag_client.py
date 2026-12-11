@@ -55,7 +55,14 @@ async def test_search_returns_validated_passages(agent_settings: Settings) -> No
     assert [p.page for p in passages] == [1, 2]
     sent = rag.requests[0]
     assert sent.url.path == f"/collections/{COLLECTION_ID}/search"
-    assert sent.read() == b'{"query":"q","top_k":5}'
+    assert sent.read() == b'{"query":"q","top_k":5,"multihop":false}'
+
+
+async def test_a_multihop_search_sends_the_flag(agent_settings: Settings) -> None:
+    """multihop=True reaches the RAG, which then searches the question's parts."""
+    rag = Recorder(httpx.Response(200, json=[passage_json(1)]))
+    await client_for(rag, agent_settings, []).search(COLLECTION, "q", 5, REQUEST_ID, True)
+    assert rag.requests[0].read() == b'{"query":"q","top_k":5,"multihop":true}'
 
 
 async def test_429_is_retried_after_retry_after(agent_settings: Settings) -> None:

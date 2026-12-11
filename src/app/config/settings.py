@@ -526,6 +526,13 @@ class Settings(BaseSettings):
     agent_max_steps: int = Field(14, ge=1, validation_alias="AGENT_MAX_STEPS")
     # Stop questions that carry an order for the assistant (prompt injection) before any model call.
     agent_injection_screen: bool = Field(True, validation_alias="AGENT_INJECTION_SCREEN")
+    # Mask emails, phone and card numbers, SSNs, IPs, and pasted keys in a question (RAG routes
+    # and the QueryMesh gateway) before any model, search, cache, history, or Langfuse sees it.
+    mask_pii: bool = Field(True, validation_alias="MASK_PII")
+    # When a Gemini call fails for a passing reason (429, 5xx, timeout) after the SDK's retries,
+    # try the other model once: the answer model and the small model back each other up. The
+    # RAG's eval judge never falls back, so its grades stay comparable.
+    model_fallback: bool = Field(True, validation_alias="MODEL_FALLBACK")
     agent_max_tool_calls: int = Field(20, ge=1, validation_alias="AGENT_MAX_TOOL_CALLS")
     agent_max_cost_usd: float = Field(0.50, gt=0, validation_alias="AGENT_MAX_COST_USD")
     # The gateway's exact-match answer cache in Redis (milestone 5): seconds an answer is kept
@@ -619,9 +626,10 @@ class Settings(BaseSettings):
     # the calling process (the CLI, evals, tests); "remote" calls them as services over MCP, and
     # they call each other over A2A. AGENT_WORKER_URLS is the one registry of where each worker
     # listens (JSON; Compose overrides the hosts). The timeouts bound one MCP tool call and one
-    # A2A hop; connecting gets its own short limit. AGENT_LOOKUP_ROUTE turns on the supervisor's
-    # lookup-or-research classification (one small-model call per question; off until agent-eval
-    # shows it helps).
+    # A2A hop; connecting gets its own short limit. AGENT_LOOKUP_ROUTE is the supervisor's
+    # classification of a question (one small-model call): a lookup or a summary goes to the
+    # RAG's own answer, a multihop question runs the loop with a split search, the rest runs
+    # the loop (on since 2026-12-11, owner; set it false to skip the call).
     agent_workers: Literal["local", "remote"] = Field("local", validation_alias="AGENT_WORKERS")
     agent_worker_urls: dict[str, str] = Field(
         default={
@@ -640,7 +648,19 @@ class Settings(BaseSettings):
     agent_worker_connect_timeout_seconds: float = Field(
         5.0, gt=0, validation_alias="AGENT_WORKER_CONNECT_TIMEOUT_SECONDS"
     )
-    agent_lookup_route: bool = Field(False, validation_alias="AGENT_LOOKUP_ROUTE")
+    # A call that could not connect to a worker (down, restarting) is tried again: attempts in
+    # all, and the doubling wait between them (first wait, longest wait). A call that reached the
+    # worker and then timed out is never repeated.
+    agent_worker_max_attempts: int = Field(
+        3, ge=1, le=6, validation_alias="AGENT_WORKER_MAX_ATTEMPTS"
+    )
+    agent_worker_backoff_initial_seconds: float = Field(
+        1.0, gt=0, validation_alias="AGENT_WORKER_BACKOFF_INITIAL_SECONDS"
+    )
+    agent_worker_backoff_max_seconds: float = Field(
+        8.0, gt=0, validation_alias="AGENT_WORKER_BACKOFF_MAX_SECONDS"
+    )
+    agent_lookup_route: bool = Field(True, validation_alias="AGENT_LOOKUP_ROUTE")
     # Daily arXiv fetch (Celery beat in the agents scheduler): hour and minute in UTC.
     arxiv_daily_hour_utc: int = Field(3, ge=0, le=23, validation_alias="ARXIV_DAILY_HOUR_UTC")
     arxiv_daily_minute_utc: int = Field(0, ge=0, le=59, validation_alias="ARXIV_DAILY_MINUTE_UTC")

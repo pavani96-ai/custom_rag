@@ -19,6 +19,12 @@ class RagModel(BaseModel):
     model_config = ConfigDict(extra="ignore", frozen=True)
 
 
+class MeOut(RagModel):
+    """The caller, as the RAG verified them (from /me)."""
+
+    user_id: UUID
+
+
 class Passage(RagModel):
     """One ranked chunk from /search."""
 
@@ -67,6 +73,7 @@ class SearchRequest(RagModel):
 
     query: str = Field(min_length=1, max_length=2000)
     top_k: int = Field(5, ge=1, le=40)
+    multihop: bool = False
 
 
 class AskRequest(RagModel):

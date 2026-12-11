@@ -143,7 +143,7 @@ def build_answer_cache(settings: Settings, documents: DocumentLister) -> AnswerC
 
 async def stream_cached(
     cache: AnswerCache | None, graph: MeshGraph, question: str, collection_id: UUID,
-    settings: Settings, conversation_id: UUID | None = None,
+    settings: Settings, conversation_id: UUID | None = None, owner: str | None = None,
 ) -> AsyncIterator[ResearchEvent]:
     """Yield the stored answer when there is one, else run the question and store its answer.
 
@@ -153,7 +153,7 @@ async def stream_cached(
     """
     if cache is None or await has_history(graph, conversation_id):
         async for event in stream_research(
-            graph, question, collection_id, settings, conversation_id
+            graph, question, collection_id, settings, conversation_id, owner
         ):
             yield event
         return
@@ -166,11 +166,13 @@ async def stream_cached(
     if hit is not None:
         logger.info("agent_cache", result="hit")
         await record_cached_turn(
-            graph, conversation_id, collection_id, question, hit.answer, settings
+            graph, conversation_id, collection_id, question, hit.answer, settings, owner
         )
         yield ResearchDone(trace_id, hit.answer, hit.relevant)
         return
-    async for event in stream_research(graph, question, collection_id, settings, conversation_id):
+    async for event in stream_research(
+        graph, question, collection_id, settings, conversation_id, owner
+    ):
         if isinstance(event, ResearchDone):
             stored = await cache.put(key, event)
             record_agent_cache("stored" if stored else "not_stored")
