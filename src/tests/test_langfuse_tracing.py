@@ -62,6 +62,27 @@ def _json(span: ReadableSpan, key: str) -> Any:
         return raw
 
 
+async def test_a_job_trace_takes_the_user_once_known_and_nests_earlier_steps(
+    exporter: InMemorySpanExporter,
+) -> None:
+    """A step run before the user is known is a child of the job's trace, not a trace of its
+    own; the root and the later steps carry the user."""
+    with tracing.job_trace("research", {"question": "q"}, metadata={"collection_id": "c"}):
+        with tracing._client.start_as_current_observation(name="who_am_i"):
+            pass
+        with tracing.trace_details({"conversation_id": "k"}, user_id="user-1"):
+            with tracing._client.start_as_current_observation(name="classify"):
+                pass
+    spans = _spans(exporter)
+    root = spans["research"]
+    assert {spans["who_am_i"].context.trace_id, spans["classify"].context.trace_id} == {
+        root.context.trace_id
+    }
+    assert spans["who_am_i"].parent.span_id == root.context.span_id
+    assert spans["classify"].attributes["user.id"] == "user-1"
+    assert "user.id" not in spans["who_am_i"].attributes
+
+
 async def test_one_root_per_request_with_nested_stages(exporter: InMemorySpanExporter) -> None:
     """The root holds the question, answer, user, and session; stages nest under it, typed."""
     trace = start_request_trace(

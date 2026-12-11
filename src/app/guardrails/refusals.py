@@ -19,5 +19,11 @@ FIXED_REPLY_OUTCOMES = {
 
 
 def answer_outcome(answer: str) -> str:
-    """Return how an answer ended: one of FIXED_REPLY_OUTCOMES' values, or "answered"."""
-    return FIXED_REPLY_OUTCOMES.get(answer.strip(), "answered")
+    """Return how an answer ended: one of FIXED_REPLY_OUTCOMES' values, or "answered".
+
+    A no-evidence reply may carry the collection's file names after it, so it matches by prefix.
+    """
+    text = answer.strip()
+    if text.startswith(INSUFFICIENT_EVIDENCE):
+        return "insufficient_evidence"
+    return FIXED_REPLY_OUTCOMES.get(text, "answered")

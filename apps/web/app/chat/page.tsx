@@ -6,7 +6,6 @@
  */
 
 import {
-  type ChangeEvent,
   type FormEvent,
   type KeyboardEvent,
   useEffect,
@@ -18,24 +17,14 @@ import {
   type ChatMessage,
   type CitedPassage,
   type ConversationSummary,
-  type DocumentView,
   collectionTitle as fetchCollectionTitle,
   deleteConversation,
   getConversation,
   listConversations,
-  listDocuments,
-  ingestUpload,
-  reingestDocument,
   resolveWorkspaceId,
-  uploadFiles,
 } from "../../lib/api";
-import {
-  addFilesToCollection,
-  anyInProgress,
-  canReingest,
-  statusLabel,
-} from "../../lib/documents";
 import { AnswerText, SourcePanel } from "../components/answer";
+import { DocumentsPanel } from "../components/documents-panel";
 import { StudioShell } from "../components/studio-shell";
 import { useElapsed } from "../components/use-elapsed";
 import {
@@ -55,119 +44,6 @@ const EXPORT_CONCURRENCY = 6;
 /** Read the collection ID from the page URL, or an empty string when it is missing. */
 function collectionFromUrl(): string {
   return new URLSearchParams(window.location.search).get("collection") ?? "";
-}
-
-/** Lists the collection's documents with their status and a button to index each one again. */
-function DocumentsPanel({ base, collectionId }: { base: string; collectionId: string }) {
-  const [documents, setDocuments] = useState<DocumentView[]>([]);
-  const [message, setMessage] = useState<string | null>(null);
-
-  /** Reload the list; a failed read shows a message instead of breaking the page. */
-  async function refresh(): Promise<void> {
-    try {
-      setDocuments(await listDocuments(base, collectionId));
-      setMessage(null);
-    } catch (caught) {
-      setMessage(caught instanceof Error ? caught.message : "Documents could not load.");
-    }
-  }
-
-  useEffect(() => {
-    void refresh();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [base, collectionId]);
-
-  useEffect(() => {
-    if (!anyInProgress(documents)) {
-      return undefined;
-    }
-    const timer = setTimeout(() => void refresh(), 3000);
-    return () => clearTimeout(timer);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [documents]);
-
-  const [adding, setAdding] = useState(false);
-  const [notice, setNotice] = useState<string | null>(null);
-
-  /** Upload the picked files into this collection, queue them, then refresh the list. */
-  async function addFiles(event: ChangeEvent<HTMLInputElement>): Promise<void> {
-    const files = Array.from(event.currentTarget.files ?? []);
-    event.currentTarget.value = "";
-    if (files.length === 0) {
-      return;
-    }
-    setAdding(true);
-    setMessage(null);
-    setNotice(null);
-    try {
-      const api = { uploadFiles, ingestUpload };
-      const problems = await addFilesToCollection(api, base, collectionId, files);
-      const queued = files.length - problems.length;
-      const plural = queued === 1 ? "" : "s";
-      setNotice(queued > 0 ? `${queued} file${plural} queued for indexing.` : null);
-      setMessage(problems.length > 0 ? problems.join(" ") : null);
-    } catch (caught) {
-      setMessage(caught instanceof Error ? caught.message : "Files could not be added.");
-    } finally {
-      setAdding(false);
-    }
-    await refresh();
-  }
-
-  /** Queue one document again, then refresh so its status shows as queued. */
-  async function reingest(documentId: string): Promise<void> {
-    try {
-      await reingestDocument(base, collectionId, documentId);
-      setMessage(null);
-    } catch (caught) {
-      setMessage(caught instanceof Error ? caught.message : "Reingest could not start.");
-    }
-    await refresh();
-  }
-
-  return (
-    <details className="documents">
-      <summary>Documents ({documents.length})</summary>
-      <label className={adding ? "add-files busy" : "add-files"}>
-        <input
-          type="file"
-          multiple
-          className="visually-hidden"
-          onChange={(event) => void addFiles(event)}
-          disabled={adding}
-        />
-        {adding ? "Adding files…" : "Add files"}
-      </label>
-      {notice ? (
-        <p className="notice" role="status">
-          {notice}
-        </p>
-      ) : null}
-      {message ? <p role="alert">{message}</p> : null}
-      <ul className="document-list" aria-label="Documents">
-        {documents.map((item) => (
-          <li key={item.document_id} className={`document-row state-${item.status}`}>
-            <span className="status-dot" aria-hidden="true" />
-            <span className="document-text">
-              <span className="file-name" title={item.filename}>
-                {item.filename}
-              </span>
-              <span className="document-status">{statusLabel(item)}</span>
-            </span>
-            <button
-              type="button"
-              className="button-quiet"
-              disabled={!canReingest(item)}
-              onClick={() => void reingest(item.document_id)}
-              aria-label={`Index ${item.filename} again`}
-            >
-              Reindex
-            </button>
-          </li>
-        ))}
-      </ul>
-    </details>
-  );
 }
 
 /** Save Markdown text as a file through a temporary download link. */

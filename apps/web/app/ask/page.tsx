@@ -14,7 +14,7 @@ import {
   type CitedPassage,
   apiBase,
   askCollection,
-  collectionTitle as fetchCollectionTitle,
+  collectionInfo,
   resolveWorkspaceId,
 } from "../../lib/api";
 import {
@@ -29,7 +29,18 @@ import {
   saveConversation,
   streamResearch,
 } from "../../lib/research-stream";
-import { papersCited, routeLabel, sourceLines, sourceTally, sqlStatements } from "../../lib/unified";
+import {
+  type AskRun,
+  type Side,
+  loadAskRuns,
+  papersCited,
+  routeLabel,
+  saveAskRuns,
+  sourceLines,
+  sourceTally,
+  sqlStatements,
+  waitingNote,
+} from "../../lib/unified";
 import { AnswerText, SourcePanel } from "../components/answer";
 import { RunView, seconds } from "../components/run-trail";
 import { StudioShell } from "../components/studio-shell";
@@ -39,22 +50,10 @@ const EXAMPLES = [
   "Which documents mention a deadline, and what does each one say?",
 ];
 
-/** One side of a run: still working, finished with a value, or failed with a message. */
-type Side<T> =
-  | { state: "working" }
-  | { state: "done"; value: T }
-  | { state: "error"; message: string };
-
-/** One question of this session with both sides' progress. */
-interface AskRun {
-  id: number;
-  question: string;
-  rag: Side<AskAnswer>;
-  statuses: ResearchStatus[];
-  mesh: Side<ResearchDone>;
-  startedAt: number;
-  elapsedMs: number | null;
-}
+/** Shown in the QueryMesh card when the collection is not a research collection. */
+const MESH_OFF =
+  "Query Mesh is off for this collection: it adds arXiv papers to the collection it answers " +
+  "over. Turn on \"Research collection\" on the Query Mesh page to use it here.";
 
 /** Read the collection ID from the page URL, or an empty string when it is missing. */
 function collectionFromUrl(): string {
@@ -177,7 +176,9 @@ function Answers({ run, onSelect }: { run: AskRun; onSelect: (c: CitedPassage) =
           ) : null}
         </div>
       ) : null}
-      {!finished ? <p className="ask-note">Waiting for both sides…</p> : null}
+      {!finished ? <p className="ask-note">
+          {waitingNote(rag.state === "working", mesh.state === "working")}
+        </p> : null}
       {finished ? (
         <p className="ask-note">
           {sourceTally(ragSources.length, meshSources.length)} · Each claim links to its source
@@ -191,6 +192,8 @@ function Answers({ run, onSelect }: { run: AskRun; onSelect: (c: CitedPassage) =
 export default function AskPage() {
   const [collectionId, setCollectionId] = useState("");
   const [collectionTitle, setCollectionTitle] = useState("");
+  // Whether QueryMesh may use this collection; null until it has loaded.
+  const [research, setResearch] = useState<boolean | null>(null);
   const [runs, setRuns] = useState<AskRun[]>([]);
   const [activeId, setActiveId] = useState<number | null>(null);
   const [selected, setSelected] = useState<CitedPassage | null>(null);
@@ -207,20 +210,41 @@ export default function AskPage() {
   }, []);
 
   // The sign-in screen replaces this page when a token expires; carry on the same conversation.
+  // The collection whose kept runs are on screen; nothing is saved before they are restored
+  // (state, not a ref, so the first save runs on the render that holds the restored runs).
+  const [restoredFor, setRestoredFor] = useState("");
+
+  // Coming back to this page, or a reload, shows the finished questions again: they are kept
+  // in this tab's sessionStorage, next to the QueryMesh conversation ID.
   useEffect(() => {
     if (collectionId) {
       setMeshConversation(loadConversation(collectionId));
+      const kept = loadAskRuns(collectionId);
+      setRuns(kept);
+      setActiveId(kept.length > 0 ? kept[kept.length - 1].id : null);
+      setRestoredFor(collectionId);
     }
   }, [collectionId]);
+
+  // Keep the finished runs (the ones still working are skipped) for the next visit.
+  useEffect(() => {
+    if (collectionId && restoredFor === collectionId) {
+      saveAskRuns(collectionId, runs);
+    }
+  }, [collectionId, restoredFor, runs]);
 
   useEffect(() => {
     if (!collectionId) {
       return;
     }
     const workspaceId = resolveWorkspaceId(process.env.NEXT_PUBLIC_WORKSPACE_ID);
-    // The name is a label only: when it cannot load, the page works without it.
-    fetchCollectionTitle(base, workspaceId, collectionId)
-      .then(setCollectionTitle)
+    // The name is a label only. When the flag cannot load, QueryMesh is still asked and the
+    // gateway refuses a collection that is not a research collection.
+    collectionInfo(base, workspaceId, collectionId)
+      .then((info) => {
+        setCollectionTitle(info.title);
+        setResearch(info.research);
+      })
       .catch(() => setCollectionTitle(""));
   }, [base, collectionId]);
 
@@ -273,13 +297,16 @@ export default function AskPage() {
     setBusy(true);
     setSelected(null);
     setDraft("");
+    // A collection that is not a research collection gets the custom RAG only.
+    const meshOff = research === false;
     const fresh: AskRun = {
-      id, question: query, rag: { state: "working" }, statuses: [], mesh: { state: "working" },
+      id, question: query, rag: { state: "working" }, statuses: [],
+      mesh: meshOff ? { state: "error", message: MESH_OFF } : { state: "working" },
       startedAt: id, elapsedMs: null,
     };
     setRuns((previous) => [...previous, fresh]);
     setActiveId(id);
-    await Promise.all([askRag(id, query), askMesh(id, query)]);
+    await Promise.all([askRag(id, query), meshOff ? Promise.resolve() : askMesh(id, query)]);
     updateRun(id, (run) => ({ ...run, elapsedMs: Date.now() - id }));
     setBusy(false);
   }
@@ -358,6 +385,9 @@ export default function AskPage() {
 
           {active ? (
             <>
+              <p className="ask-asked">
+                <span>You asked</span> {active.question}
+              </p>
               <div className="ask-panels">
                 <RagCard side={active.rag} />
                 <MeshCard run={active} />

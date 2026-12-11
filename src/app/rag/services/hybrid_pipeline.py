@@ -16,7 +16,7 @@ from neo4j.exceptions import DriverError, Neo4jError
 from pydantic import ValidationError
 
 from app.config.settings import Settings
-from app.db.collections import ready_document_ids
+from app.db.collections import ready_document_ids, ready_documents
 from app.db.conversations import collection_prompt_settings
 from app.db.database import AsyncDb
 from app.exception_handling.exceptions import EmbeddingError, RerankError
@@ -29,6 +29,7 @@ from app.rag.providers.embedder import Embedder
 from app.rag.providers.llm import GENERATION_ERRORS, ajson_chat, build_llm, make_messages
 from app.rag.providers.reranker import VERTEX_RANK_PROVIDER
 from app.rag.retrieval import retrieval
+from app.rag.routing.catalog import no_evidence_text
 from app.rag.storage.chunk_store import get_async_chunk_store
 from app.schema import models
 from app.utils.chat_stream import stream_answer, strip_citation_markers
@@ -290,11 +291,12 @@ async def _part_passages(
 
 
 async def answer_deltas(
-    llm: LLM | None, contents: str, sources: list[models.CitedPassage], instruction: str
+    llm: LLM | None, contents: str, sources: list[models.CitedPassage], instruction: str,
+    empty_reply: str = prompts.INSUFFICIENT_EVIDENCE,
 ) -> AsyncIterator[str]:
     """Yield answer text. With no passages there is nothing to send to the model."""
     if not sources or llm is None:
-        yield prompts.INSUFFICIENT_EVIDENCE
+        yield empty_reply
         return
     async for piece in stream_answer(llm, contents, instruction):
         yield piece
@@ -312,12 +314,21 @@ async def answer_documents(
     sources = await retrieve_sources(db, collection_id, body, embedder, settings, split)
     if not sources:
         return models.Answer(
-            answer=prompts.INSUFFICIENT_EVIDENCE, sources=[],
+            answer=await no_evidence_reply(db, collection_id, settings), sources=[],
             retrieved_contexts=[] if include_contexts else None,
         )
     with timed_stage("generation"):
         generated = await generate_answer(db, collection_id, body.query, sources, settings)
-    return answer_from_generated(generated, sources, include_contexts)
+    answer = answer_from_generated(generated, sources, include_contexts)
+    if answer.answer == prompts.INSUFFICIENT_EVIDENCE:
+        answer.answer = await no_evidence_reply(db, collection_id, settings)
+    return answer
+
+
+async def no_evidence_reply(db: AsyncDb, collection_id: UUID, settings: Settings) -> str:
+    """Return the no-evidence reply with the collection's file names (owner, 2026-12-11)."""
+    documents = await ready_documents(db, collection_id)
+    return no_evidence_text(documents, settings.no_evidence_documents)
 
 
 # Question split: a multihop question becomes short parts, each searched and reranked.

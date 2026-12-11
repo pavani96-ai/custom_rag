@@ -58,6 +58,18 @@ class WhoReport(Report):
     user_id: UUID | None = None
 
 
+class CollectionTask(Task):
+    """Ask whether a collection is a research collection."""
+
+    collection_id: UUID
+
+
+class CollectionReport(Report):
+    """Whether QueryMesh may answer over the collection and add arXiv papers to it."""
+
+    research: bool = False
+
+
 SEARCH = SkillSpec(
     "retrieval", "search",
     "Return the top reranked passages (filename, page, text) from the collection for a query.",
@@ -78,4 +90,10 @@ LIST_PAPERS = SkillSpec(
 WHO_AM_I = SkillSpec(
     "retrieval", "who_am_i", "Return the user ID the RAG verified for the signed-in caller.",
     WhoTask, WhoReport,
+)
+
+GET_COLLECTION = SkillSpec(
+    "retrieval", "get_collection",
+    "Return whether the collection is a research collection (QueryMesh may use it).",
+    CollectionTask, CollectionReport,
 )

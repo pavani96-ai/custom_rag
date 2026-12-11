@@ -25,6 +25,8 @@ class FakeCursor:
         """Keep the rows."""
         self.rows = rows
 
+    rowcount = 2
+
     async def fetchall(self) -> list[dict[str, object]]:
         """Return the rows."""
         return self.rows
@@ -77,10 +79,20 @@ def test_papers_already_in_the_registry_are_dropped() -> None:
     assert [(p.arxiv_id, p.version) for p in kept] == [("2411.00001", 2), ("2411.00002", 1)]
 
 
-async def test_the_registry_reads_the_ingested_pairs() -> None:
-    """ingested() returns (arxiv_id, version) pairs from the query."""
-    registry = PaperRegistry(FakeConn())  # type: ignore[arg-type]
-    assert await registry.ingested() == {("2411.00001", 1)}
+async def test_held_count_reads_one_collections_count() -> None:
+    """held_count() counts the collection's done, queued and ingesting papers."""
+    conn = FakeConn()
+    registry = PaperRegistry(conn)  # type: ignore[arg-type]
+    assert await registry.held_count(COLLECTION) == 4
+    assert conn.statements[0][1] == (COLLECTION, list(HELD_STATUSES))
+
+
+async def test_reconcile_marks_papers_whose_document_is_gone() -> None:
+    """reconcile() updates one collection's in-RAG rows against the listed document IDs."""
+    conn = FakeConn()
+    registry = PaperRegistry(conn)  # type: ignore[arg-type]
+    assert await registry.reconcile(COLLECTION, [DOCUMENT]) == 2
+    assert conn.statements[0] == ("UPDATE", (COLLECTION, ["ingested", "duplicate"], [DOCUMENT]))
 
 
 async def test_a_recorded_success_supersedes_older_versions_and_a_failure_does_not() -> None:
@@ -90,6 +102,8 @@ async def test_a_recorded_success_supersedes_older_versions_and_a_failure_does_n
     await registry.record([outcome("ingested"), outcome("failed", "2411.00002")], COLLECTION)
     verbs = [verb for verb, _ in conn.statements]
     assert verbs == ["INSERT", "UPDATE", "INSERT"]
+    # The older versions are superseded in this collection only.
+    assert conn.statements[1][1][2] == COLLECTION
 
 
 def test_the_registry_runs_as_its_own_role() -> None:
@@ -112,11 +126,11 @@ def test_the_daily_schedule_comes_from_settings(agent_settings: Settings) -> Non
 
 
 async def test_held_pairs_ask_for_queued_and_ingesting_papers_too() -> None:
-    """held() reads the done statuses plus queued and ingesting; ingested() only the done ones."""
+    """held() reads one collection's done, queued and ingesting papers: another's do not count."""
     conn = FakeConn()
     registry = PaperRegistry(conn)  # type: ignore[arg-type]
-    assert await registry.held() == {("2411.00001", 1)}
-    assert conn.statements[0][1] == (list(HELD_STATUSES),)
+    assert await registry.held(COLLECTION) == {("2411.00001", 1)}
+    assert conn.statements[0][1] == (COLLECTION, list(HELD_STATUSES))
     assert {"queued", "ingesting", "ingested", "duplicate"} == set(HELD_STATUSES)
 
 

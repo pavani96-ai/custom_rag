@@ -12,6 +12,10 @@ FORMAT_RULE = (
     "^ for powers and sqrt(...) for roots. Never drop a formula that the context contains."
 )
 INSUFFICIENT_EVIDENCE = "The retrieved passages do not provide enough evidence to answer."
+# A no-evidence reply also names what the collection holds, so "list the documents" still gets
+# the list (owner, 2026-12-11). Plain text from the documents table: no model call, no citation.
+DOCUMENT_LIST_REPLY = "{evidence} This collection holds {count} {noun}: {names}{more}."
+DOCUMENT_LIST_MORE = ", and {count} more"
 # Off-topic questions are never answered from general knowledge (owner, 2026-12-07).
 OFF_TOPIC_REPLY = "This question is outside the documents in this collection."
 # Polite fixed replies to a message that is only small talk; nothing is searched (owner,

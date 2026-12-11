@@ -13,14 +13,17 @@ missing-papers search to Discovery, and Discovery the queueing to Ingestion, ove
 delegation: no supervisor hop); the supervisor sees only the grade report, which names the
 titles queued. With AGENT_LOOKUP_ROUTE on (the default), a first step classifies the question:
 a simple lookup or a summary goes straight to the RAG's own answer, a multihop question runs
-the loop with a split search, the rest runs the loop; a question that only asks which papers
+the loop with a split search, the rest runs the loop, and a question that is not about the
+papers at all (off_topic, including a request for harm) is refused after that one call, with no
+search; a question that only asks which papers
 exist is answered from the document list.
 
 The run does not wait for queued papers (owner, 2026-12-10: ingesting while the user waited
-took minutes): it answers from the passages it has and returns the titles in
-`CitedAnswer.pending_papers`, so the user can ask again once they are in. The caps of
-`guarded_node` and LangGraph's recursion limit end every run; a run stopped by a cap answers
-with the passages that passed grading and says so.
+took minutes): it writes no answer from the passages it has. The answer is a notice that the
+answer is not in the collection and the named papers are being added, and the titles are in
+`CitedAnswer.pending_papers`, so the user can ask again once they are in (owner, 2026-12-11).
+The caps of `guarded_node` and LangGraph's recursion limit end every run; a run stopped by a
+cap answers with the passages that passed grading and says so.
 """
 
 import time
@@ -117,9 +120,12 @@ def with_turn(state: MeshState, settings: Settings) -> list[Turn]:
 ANSWERED_BY_RAG: frozenset[Route] = frozenset({"lookup", "summary"})
 
 
-def route_after_classify(state: MeshState) -> Literal["lookup", "retrieve"]:
-    """Send a simple lookup or a summary to the RAG's own answer; anything else to the loop."""
-    return "lookup" if state.get("route") in ANSWERED_BY_RAG else "retrieve"
+def route_after_classify(state: MeshState) -> Literal["lookup", "retrieve", "off_topic"]:
+    """Refuse an off-topic question; send a lookup or a summary to the RAG; the rest to the loop."""
+    route = state.get("route")
+    if route == "off_topic":
+        return "off_topic"
+    return "lookup" if route in ANSWERED_BY_RAG else "retrieve"
 
 
 def catalog_text(documents: list[DocumentOut]) -> str:
@@ -139,6 +145,19 @@ def catalog_text(documents: list[DocumentOut]) -> str:
     if others:
         lines.append(prompts.CATALOG_UNREADY.format(count=others, noun=plural("document", others)))
     return "\n".join(lines)
+
+
+def papers_queued_answer(papers: list[str]) -> CitedAnswer:
+    """Return the notice that the answer is not in the passages and papers are being added.
+
+    `papers` are the labels Discovery made (title, arXiv ID, link); each shows on its own line so
+    the user can check what was added.
+    """
+    lines = "\n".join(prompts.PAPER_LINE.format(label=label) for label in papers)
+    text = prompts.PAPERS_QUEUED.format(
+        count=len(papers), noun=plural("paper", len(papers)), papers=lines
+    )
+    return CitedAnswer(text=text, citations=[], limited_by="papers", pending_papers=papers)
 
 
 def plural(noun: str, count: int) -> str:
@@ -210,6 +229,13 @@ def build_supervisor_graph(
         task = contracts.ClassifyTask(budget=budget_of(state, settings), question=state["question"])
         report = await mesh.call(contracts.CLASSIFY, task)
         return {"route": report.route, "cost_usd": state.get("cost_usd", 0.0) + report.cost_usd}
+
+    @guarded_node("off_topic", limits)
+    async def off_topic(state: MeshState) -> StateUpdate:
+        """Refuse a question that is not about the papers: no search, no model call."""
+        return {"answer": CitedAnswer(
+            text=prompts.OFF_TOPIC_ANSWER, citations=[], limited_by="not_research"
+        )}
 
     @guarded_node("lookup", limits)
     async def lookup(state: MeshState) -> StateUpdate:
@@ -289,7 +315,13 @@ def build_supervisor_graph(
 
     @guarded_node("synthesize", limits)
     async def synthesize(state: MeshState) -> StateUpdate:
-        """Write the answer from the kept passages, or say there is nothing to answer from."""
+        """Write the answer from the kept passages, or say there is nothing to answer from.
+
+        When Discovery queued papers the passages do not hold the answer: the answer is only the
+        notice to ask again once the papers are indexed, with no model call.
+        """
+        if state.get("pending_papers"):
+            return {"answer": papers_queued_answer(state["pending_papers"])}
         relevant = state.get("relevant", [])
         if not relevant:
             return {"answer": CitedAnswer(text=NO_PASSAGES, citations=[])}
@@ -306,8 +338,7 @@ def build_supervisor_graph(
             return {"answer": rejected}
         if report.outcome == "unusable" or report.answer is None:
             return {"answer": limited_answer("answer", state, settings, prompts.ANSWER_FAILED)}
-        limited_by = "papers" if state.get("pending_papers") else "rewrites" if missing else None
-        answer = report.answer.model_copy(update={"limited_by": limited_by})
+        answer = report.answer.model_copy(update={"limited_by": "rewrites" if missing else None})
         return {"answer": answer, "cost_usd": state.get("cost_usd", 0.0) + report.cost_usd}
 
     @guarded_node("catalog", limits)
@@ -373,10 +404,13 @@ def build_supervisor_graph(
     if settings.agent_lookup_route:
         graph.add_node("classify", classify)
         graph.add_node("lookup", lookup)
+        graph.add_node("off_topic", off_topic)
         graph.add_conditional_edges(
-            "classify", route_after_classify, {"lookup": "lookup", "retrieve": "retrieve"}
+            "classify", route_after_classify,
+            {"lookup": "lookup", "retrieve": "retrieve", "off_topic": "off_topic"},
         )
         graph.add_edge("lookup", "remember")
+        graph.add_edge("off_topic", "remember")
     entries = (
         {"catalog": "catalog", "classify": "classify", "retrieve": "retrieve"}
         if settings.agent_lookup_route else {"catalog": "catalog", "retrieve": "retrieve"}
@@ -564,8 +598,9 @@ def progress_after(
     """
     found = len(state.get("passages", []))
     if node == "classify":
-        lookup = route_after_classify(state) == "lookup"
-        following: prompts.Step = "lookup" if lookup else "retrieve"
+        following: prompts.Step = {
+            "lookup": "lookup", "retrieve": "retrieve", "off_topic": "synthesize"
+        }[route_after_classify(state)]
         return [ResearchStatus("classify", prompts.CLASSIFIED, following)]
     if node == "retrieve":
         text = prompts.SEARCHED.format(found=found)

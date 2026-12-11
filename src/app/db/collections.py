@@ -9,31 +9,63 @@ from app.schema.models import CollectionIn, DocumentOut, DocumentSummary
 
 
 async def insert_collection(db: AsyncDb, workspace_id: UUID, body: CollectionIn) -> dict:
-    """Insert a collection row and return its id, workspace, and title."""
+    """Insert a collection row and return its id, workspace, title, and research flag."""
     return await db.query_one(
         """
         INSERT INTO collections
-            (id, workspace_id, title, description, instructions, response_preferences)
-        VALUES (gen_random_uuid(), %s, %s, %s, %s, %s)
-        RETURNING id, workspace_id, title
+            (id, workspace_id, title, description, instructions, response_preferences, research)
+        VALUES (gen_random_uuid(), %s, %s, %s, %s, %s, %s)
+        RETURNING id, workspace_id, title, research
         """,
         (
             workspace_id, body.title, body.description, body.instructions,
-            Jsonb(body.response_preferences.model_dump()),
+            Jsonb(body.response_preferences.model_dump()), body.research,
         ),
     )
 
 
 async def list_collections(db: AsyncDb, workspace_id: UUID) -> list[dict]:
-    """Return the workspace's collections, newest first, as id, workspace, and title."""
+    """Return the workspace's collections, newest first, as id, workspace, title, and research."""
     return await db.query(
         """
-        SELECT id, workspace_id, title
+        SELECT id, workspace_id, title, research
         FROM collections
         WHERE workspace_id = %s
         ORDER BY created_at DESC
         """,
         (workspace_id,),
+    )
+
+
+async def expired_collection_ids(db: AsyncDb, retention_days: int) -> list[UUID]:
+    """Return the IDs of collections created more than `retention_days` days ago, oldest first."""
+    rows = await db.query(
+        """
+        SELECT id FROM collections
+        WHERE created_at < now() - make_interval(days => %s)
+        ORDER BY created_at
+        """,
+        (retention_days,),
+    )
+    return [row["id"] for row in rows]
+
+
+async def get_collection(db: AsyncDb, collection_id: UUID) -> dict | None:
+    """Return one collection's id, workspace, title, and research flag, or None."""
+    return await db.query_one(
+        "SELECT id, workspace_id, title, research FROM collections WHERE id = %s",
+        (collection_id,),
+    )
+
+
+async def set_collection_research(db: AsyncDb, collection_id: UUID, research: bool) -> dict | None:
+    """Set the collection's research flag and return the collection, or None when unknown."""
+    return await db.query_one(
+        """
+        UPDATE collections SET research = %s, updated_at = now() WHERE id = %s
+        RETURNING id, workspace_id, title, research
+        """,
+        (research, collection_id),
     )
 
 

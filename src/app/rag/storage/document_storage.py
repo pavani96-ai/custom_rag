@@ -80,6 +80,10 @@ class ObjectStorage(Protocol):
         """Async twin of exists, for the API request path."""
         ...
 
+    async def adelete(self, key: str) -> None:
+        """Remove the object under the key. A key that is not stored is not an error."""
+        ...
+
 
 def validate_key(key: str) -> None:
     """Reject absolute paths and parent-directory segments in storage keys."""
@@ -132,6 +136,13 @@ class LocalStorage:
         """Return True when root/key is a file."""
         return self.exists(key)
 
+    async def adelete(self, key: str) -> None:
+        """Remove root/key. A missing file is fine; local disk work is short, so it runs inline."""
+        try:
+            self._path(key).unlink(missing_ok=True)
+        except OSError as error:
+            raise StorageError(f"could not delete {key}") from error
+
 
 class CloudStorage:
     """Placeholder for the Google Cloud Storage adapter. Not implemented yet."""
@@ -158,6 +169,10 @@ class CloudStorage:
 
     async def aexists(self, key: str) -> bool:
         """Cloud lookups are not built yet."""
+        raise NotImplementedError("Cloud Storage adapter is not implemented yet")
+
+    async def adelete(self, key: str) -> None:
+        """Cloud deletes are not built yet."""
         raise NotImplementedError("Cloud Storage adapter is not implemented yet")
 
 

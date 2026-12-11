@@ -33,7 +33,7 @@ from agents.supervisor import checkpoints
 from agents.supervisor.graph import MeshGraph
 from agents.supervisor.research import build_supervisor_graph, resolve_conversation
 from agents.supervisor.schemas import ResearchDone, ResearchStatus
-from agents.workers.contracts import LIST_PAPERS, WHO_AM_I, Budget, ListTask, WhoTask
+from agents.workers import contracts
 from agents.workers.runtime import Caller
 from agents.workers.wiring import build_mesh
 from app.config.settings import Settings, get_settings
@@ -45,6 +45,7 @@ from app.utils.pii import mask_pii
 logger = get_logger(__name__)
 
 UserResolver = Callable[[], Awaitable[UUID]]
+CollectionCheck = Callable[[UUID], Awaitable[bool]]
 
 
 def sse_frame(event: str, data: dict[str, Any]) -> str:
@@ -114,37 +115,50 @@ async def research_frames(
     conversation and is bound to every log line of the run; a conversation ID that belongs to
     someone else is not used: the question starts a new one.
     The run is one Langfuse trace: the question in, the answer out, an error marking it ERROR.
+    The identity check is a step of that trace, and the user joins it once known.
     The `done` frame carries the `conversation_id` to send with the next question.
     """
     query, found = mask_pii(body.query) if settings.mask_pii else (body.query, {})
     if found:
         logger.info("pii_masked", kinds=sorted(found), count=sum(found.values()))
-    owner = str(await resolver()) if resolver is not None else None
-    conversation_id = await resolve_conversation(graph, body.conversation_id, owner)
-    metadata = {"collection_id": str(body.collection_id), "conversation_id": str(conversation_id)}
-    if owner is not None:
-        start_log_context(user_id=owner, conversation_id=str(conversation_id))
-        metadata["user_id"] = owner
+    metadata = {"collection_id": str(body.collection_id)}
     with tracing.job_trace("research", {"question": query}, metadata=metadata) as step:
-        events = stream_cached(
-            cache, graph, query, body.collection_id, settings, conversation_id, owner
-        )
-        async for event in events:
-            if isinstance(event, ResearchStatus):
-                yield sse_frame("status", status_payload(event))
-            else:
-                step.finish({"answer": event.answer.text, "limited_by": event.answer.limited_by})
-                payload = {**done_payload(event), "conversation_id": str(conversation_id)}
-                yield sse_frame("done", payload)
+        owner = str(await resolver()) if resolver is not None else None
+        conversation_id = await resolve_conversation(graph, body.conversation_id, owner)
+        details = {"conversation_id": str(conversation_id)}
+        if owner is not None:
+            start_log_context(user_id=owner, conversation_id=str(conversation_id))
+            details["user_id"] = owner
+        with tracing.trace_details(details, user_id=owner):
+            events = stream_cached(
+                cache, graph, query, body.collection_id, settings, conversation_id, owner
+            )
+            async for event in events:
+                if isinstance(event, ResearchStatus):
+                    yield sse_frame("status", status_payload(event))
+                else:
+                    answer = event.answer
+                    step.finish({"answer": answer.text, "limited_by": answer.limited_by})
+                    payload = {**done_payload(event), "conversation_id": str(conversation_id)}
+                    yield sse_frame("done", payload)
 
 
 async def query_events(
     graph: MeshGraph, body: QueryRequest, settings: Settings, token: str | None = None,
     cache: AnswerCache | None = None, resolver: UserResolver | None = None,
+    research_check: CollectionCheck | None = None,
 ) -> AsyncIterator[str]:
-    """Run the question as the token's user and yield its events; a failure is one `error` event."""
+    """Run the question as the token's user and yield its events; a failure is one `error` event.
+
+    A collection that is not a research collection gets one `error` event and nothing runs: Query
+    Mesh adds arXiv papers to the collection it answers over (`research_check`; none in tests).
+    """
     try:
         with user_token_scope(token):
+            if research_check is not None and not await research_check(body.collection_id):
+                logger.info("collection_not_research")
+                yield sse_frame("error", {"detail": prompts.NOT_A_RESEARCH_COLLECTION})
+                return
             async for frame in research_frames(graph, body, settings, cache, resolver):
                 yield frame
     except (RagError, ModelOutputError) as exc:
@@ -165,8 +179,8 @@ def user_resolver(mesh: Caller, settings: Settings) -> UserResolver:
 
     async def who_am_i() -> UUID:
         """Return the user ID the RAG verified for this request's token."""
-        budget = Budget(tool_calls_left=1, cost_left_usd=settings.agent_max_cost_usd)
-        report = await mesh.call(WHO_AM_I, WhoTask(budget=budget))
+        budget = contracts.Budget(tool_calls_left=1, cost_left_usd=settings.agent_max_cost_usd)
+        report = await mesh.call(contracts.WHO_AM_I, contracts.WhoTask(budget=budget))
         if report.user_id is None:
             raise RagError("RAG me returned no user")
         return report.user_id
@@ -174,13 +188,27 @@ def user_resolver(mesh: Caller, settings: Settings) -> UserResolver:
     return who_am_i
 
 
+def collection_checker(mesh: Caller, settings: Settings) -> CollectionCheck:
+    """Return the function that asks the RAG whether a collection is a research collection."""
+
+    async def is_research(collection_id: UUID) -> bool:
+        """Return the collection's research flag, read as the signed-in caller."""
+        budget = contracts.Budget(tool_calls_left=1, cost_left_usd=settings.agent_max_cost_usd)
+        task = contracts.CollectionTask(budget=budget, collection_id=collection_id)
+        report = await mesh.call(contracts.GET_COLLECTION, task)
+        return report.research
+
+    return is_research
+
+
 def document_lister(mesh: Caller, settings: Settings) -> DocumentLister:
     """Return the function that lists a collection's documents through the retrieval worker."""
 
     async def list_documents(collection_id: UUID) -> list[DocumentOut]:
         """List the documents as the signed-in caller (the RAG checks access)."""
-        budget = Budget(tool_calls_left=1, cost_left_usd=settings.agent_max_cost_usd)
-        report = await mesh.call(LIST_PAPERS, ListTask(budget=budget, collection_id=collection_id))
+        budget = contracts.Budget(tool_calls_left=1, cost_left_usd=settings.agent_max_cost_usd)
+        task = contracts.ListTask(budget=budget, collection_id=collection_id)
+        report = await mesh.call(contracts.LIST_PAPERS, task)
         return report.documents
 
     return list_documents
@@ -203,13 +231,14 @@ async def open_saver(stack: AsyncExitStack, settings: Settings) -> AsyncPostgres
 
 def create_app(
     settings: Settings, graph: MeshGraph | None = None, cache: AnswerCache | None = None,
-    resolver: UserResolver | None = None,
+    resolver: UserResolver | None = None, research_check: CollectionCheck | None = None,
 ) -> FastAPI:
     """Build the gateway. Without a graph it builds one over the configured RAG and Gemini.
 
     The answer cache is the one given, or (when the gateway builds its own graph) the Redis
     cache unless AGENT_CACHE_TTL_SECONDS is 0. The user resolver is the one given, or (with its
-    own graph) the retrieval worker's `who_am_i`.
+    own graph) the retrieval worker's `who_am_i`. The research check is the one given, or the
+    retrieval worker's `get_collection`.
     """
 
     @asynccontextmanager
@@ -221,6 +250,7 @@ def create_app(
         setup = build_mesh(settings)
         app.state.cache = build_answer_cache(settings, document_lister(setup.mesh, settings))
         app.state.resolver = user_resolver(setup.mesh, settings)
+        app.state.research_check = collection_checker(setup.mesh, settings)
         try:
             async with AsyncExitStack() as stack:
                 saver = await open_saver(stack, settings)
@@ -238,6 +268,7 @@ def create_app(
     app.state.graph = graph
     app.state.cache = cache
     app.state.resolver = resolver
+    app.state.research_check = research_check
     origins = [item.strip() for item in settings.web_origins.split(",") if item.strip()]
     app.add_middleware(
         CORSMiddleware, allow_origins=origins, allow_methods=prompts.CORS_METHODS,
@@ -259,7 +290,8 @@ def create_app(
     ) -> StreamingResponse:
         """Stream one research run as server-sent events, calling the RAG as the caller."""
         events = query_events(
-            app.state.graph, body, settings, token, app.state.cache, app.state.resolver
+            app.state.graph, body, settings, token, app.state.cache, app.state.resolver,
+            app.state.research_check,
         )
         return StreamingResponse(
             events, media_type="text/event-stream", headers={"Cache-Control": "no-cache"}

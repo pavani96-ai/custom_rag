@@ -1547,3 +1547,27 @@ ul.ask-chips[aria-label="Earlier questions"] {
     height: auto;
   }
 }
+
+/* A checkbox with its label on one line (the research-collection flag). */
+.check-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+}
+
+.check-row input {
+  width: auto;
+  margin: 0;
+}
+
+.ask-asked {
+  margin: 0.75rem 0 0;
+  font-weight: 600;
+}
+
+.ask-asked span {
+  margin-right: 0.5rem;
+  font-weight: 400;
+  color: var(--muted, #667085);
+}

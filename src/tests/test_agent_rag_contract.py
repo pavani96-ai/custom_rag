@@ -18,6 +18,7 @@ RESPONSES = [
     (models.Passage, "Passage"), (models.CitedPassage, "CitedPassage"), (models.Answer, "Answer"),
     (models.DocumentOut, "DocumentOut"), (models.UploadResult, "UploadResult"),
     (models.IngestOut, "IngestOut"), (models.JobOut, "JobOut"), (models.MeOut, "MeOut"),
+    (models.CollectionOut, "CollectionOut"),
 ]
 
 

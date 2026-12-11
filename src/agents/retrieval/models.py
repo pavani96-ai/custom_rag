@@ -25,6 +25,15 @@ class MeOut(RagModel):
     user_id: UUID
 
 
+class CollectionOut(RagModel):
+    """One collection, with whether QueryMesh may answer over it (from GET /collections/<id>)."""
+
+    id: UUID
+    workspace_id: UUID
+    title: str
+    research: bool
+
+
 class Passage(RagModel):
     """One ranked chunk from /search."""
 

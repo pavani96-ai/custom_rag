@@ -54,6 +54,8 @@ export interface CollectionForm {
   instructions: string;
   format: AnswerFormat;
   length: AnswerLength;
+  /** QueryMesh may answer over this collection and add arXiv papers to it. */
+  research: boolean;
 }
 
 /**
@@ -105,6 +107,7 @@ export async function createCollection(
       description: form.description,
       instructions: form.instructions,
       response_preferences: { format: form.format, length: form.length },
+      research: form.research,
     }),
   });
 }
@@ -148,6 +151,8 @@ export interface CollectionSummary {
   id: string;
   workspace_id: string;
   title: string;
+  /** True when QueryMesh may answer over the collection and add arXiv papers to it. */
+  research: boolean;
 }
 
 /** List the workspace's collections, newest first. Returns an empty list when the ID is blank. */
@@ -169,6 +174,30 @@ export async function collectionTitle(
 ): Promise<string> {
   const collections = await listCollections(base, workspaceId);
   return collections.find((collection) => collection.id === collectionId)?.title ?? "";
+}
+
+/** The title and research flag of one collection; blank and false when it is not listed. */
+export async function collectionInfo(
+  base: string,
+  workspaceId: string,
+  collectionId: string,
+): Promise<{ title: string; research: boolean }> {
+  const collections = await listCollections(base, workspaceId);
+  const found = collections.find((collection) => collection.id === collectionId);
+  return { title: found?.title ?? "", research: found?.research ?? false };
+}
+
+/** Turn the collection's research flag on or off. Owners and editors only. */
+export async function setCollectionResearch(
+  base: string,
+  collectionId: string,
+  research: boolean,
+): Promise<CollectionSummary> {
+  return requestJson<CollectionSummary>(`${base}/collections/${collectionId}/research`, {
+    method: "PUT",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ research }),
+  });
 }
 
 /** One table query the API ran for an answer: the SQL as written and its result. */
@@ -287,6 +316,29 @@ export async function reingestDocument(
     `${base}/collections/${collectionId}/documents/${documentId}/reingest`,
     { method: "POST" },
   );
+}
+
+/** Delete one document with its text, tables, and stored file. The API answers 204. */
+export async function deleteDocument(
+  base: string,
+  collectionId: string,
+  documentId: string,
+): Promise<void> {
+  const response = await authedFetch(
+    `${base}/collections/${collectionId}/documents/${documentId}`,
+    { method: "DELETE" },
+  );
+  if (!response.ok) {
+    throw new Error(await errorMessage(response));
+  }
+}
+
+/** Delete a whole collection with its documents, text, tables, and conversations (204). */
+export async function deleteCollection(base: string, collectionId: string): Promise<void> {
+  const response = await authedFetch(`${base}/collections/${collectionId}`, { method: "DELETE" });
+  if (!response.ok) {
+    throw new Error(await errorMessage(response));
+  }
 }
 
 /** Delete one of the user's conversations. The API answers 204 with no body. */

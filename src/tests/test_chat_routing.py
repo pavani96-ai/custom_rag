@@ -211,3 +211,4 @@ async def test_chat_off_topic_is_refused_with_no_search(monkeypatch) -> None:
     )
     assert result.route == "off_topic"
     assert await collect(result.deltas) == [prompts.OFF_TOPIC_REPLY]
+

@@ -1,9 +1,10 @@
 """The registry of ingested arXiv papers (milestone 2): `agents.papers` in PostgreSQL.
 
-One row per (arxiv_id, version). The ingestion worker records each outcome here, so a paper is
-never ingested twice and a failed PDF shows with its error. The same table is the queue for
-papers a question asked for (2026-12-10): `queue` adds them as `queued`, the ingest task
-`claim`s them and records the outcome. The agents use their own schema and
+One row per (arxiv_id, version, collection): a paper is held for one collection, not for all of
+them (owner, 2026-12-11; migration 0017). The ingestion worker records each outcome here, so a
+paper is never ingested twice into a collection and a failed PDF shows with its error. The same
+table is the queue for papers a question asked for (2026-12-10): `queue` adds them as `queued`,
+the ingest task `claim`s them and records the outcome. The agents use their own schema and
 role (owner, 2026-12-09, an exception to "all SQL through Db"): the connection switches to
 `agents_rw`, which can reach nothing but `agents.papers` (migration 0014). Every statement is
 parameterized.
@@ -51,17 +52,11 @@ class PaperRegistry:
         """Close the connection."""
         await self._conn.close()
 
-    async def ingested(self) -> set[tuple[str, int]]:
-        """Return the (arxiv_id, version) pairs that are already in the RAG."""
-        return await self._pairs(prompts.DONE_STATUSES)
-
-    async def held(self) -> set[tuple[str, int]]:
-        """Return the pairs in the RAG or queued or being ingested: none is listed again."""
-        return await self._pairs(prompts.HELD_STATUSES)
-
-    async def _pairs(self, statuses: tuple[str, ...]) -> set[tuple[str, int]]:
-        """Return the (arxiv_id, version) pairs whose status is one of `statuses`."""
-        cursor = await self._conn.execute(prompts.KNOWN, (list(statuses),))
+    async def held(self, collection_id: UUID) -> set[tuple[str, int]]:
+        """Return the collection's pairs in the RAG, queued, or ingesting: none is listed again."""
+        cursor = await self._conn.execute(
+            prompts.KNOWN, (collection_id, list(prompts.HELD_STATUSES))
+        )
         return {(row["arxiv_id"], row["version"]) for row in await cursor.fetchall()}
 
     async def queue(self, papers: list[ArxivPaper], collection_id: UUID) -> list[ArxivPaper]:
@@ -90,6 +85,24 @@ class PaperRegistry:
             )
             for row in await cursor.fetchall()
         ]
+
+    async def held_count(self, collection_id: UUID) -> int:
+        """Return how many papers the collection holds: in the RAG, queued, or ingesting."""
+        cursor = await self._conn.execute(
+            prompts.HELD_COUNT, (collection_id, list(prompts.HELD_STATUSES))
+        )
+        return int((await cursor.fetchall())[0]["n"])
+
+    async def reconcile(self, collection_id: UUID, document_ids: list[UUID]) -> int:
+        """Mark the collection's papers whose RAG document is gone as deleted; return the count.
+
+        document_ids is every document the RAG lists for the collection. Only rows that are in the
+        RAG (ingested or duplicate) and name a document are checked; queued rows have none yet.
+        """
+        cursor = await self._conn.execute(
+            prompts.RECONCILE, (collection_id, list(prompts.DONE_STATUSES), document_ids)
+        )
+        return cursor.rowcount
 
     async def queued_today(self) -> int:
         """Return how many papers questions queued in the last day."""
@@ -122,7 +135,7 @@ class PaperRegistry:
             if outcome.status in prompts.DONE_STATUSES:
                 await self._conn.execute(
                     prompts.SUPERSEDE,
-                    (outcome.arxiv_id, outcome.version, list(prompts.DONE_STATUSES)),
+                    (outcome.arxiv_id, outcome.version, collection_id, list(prompts.DONE_STATUSES)),
                 )
 
 

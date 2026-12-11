@@ -33,12 +33,20 @@ class Registry(Protocol):
         """Close the connection."""
         ...
 
-    async def held(self) -> set[tuple[str, int]]:
-        """Return the (arxiv_id, version) pairs in the RAG, queued, or being ingested."""
+    async def held(self, collection_id: UUID) -> set[tuple[str, int]]:
+        """Return the collection's (arxiv_id, version) pairs in the RAG, queued, or ingesting."""
+        ...
+
+    async def held_count(self, collection_id: UUID) -> int:
+        """Return how many papers the collection holds: in the RAG, queued, or ingesting."""
         ...
 
     async def queued_today(self) -> int:
         """Return how many papers questions queued in the last day."""
+        ...
+
+    async def reconcile(self, collection_id: UUID, document_ids: list[UUID]) -> int:
+        """Mark papers whose RAG document is not in document_ids as deleted; return the count."""
         ...
 
     async def status_of(

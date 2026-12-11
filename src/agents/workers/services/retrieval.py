@@ -26,6 +26,7 @@ class RetrievalWorker:
             BoundSkill(contracts.SEARCH, self.search), BoundSkill(contracts.ASK, self.ask),
             BoundSkill(contracts.LIST_PAPERS, self.list_papers),
             BoundSkill(contracts.WHO_AM_I, self.who_am_i),
+            BoundSkill(contracts.GET_COLLECTION, self.get_collection),
         ]
 
     async def search(self, task: contracts.SearchTask) -> contracts.SearchReport:
@@ -44,6 +45,11 @@ class RetrievalWorker:
         """Return the collection's documents."""
         documents = await self._rag.list_documents(task.collection_id, request_id())
         return contracts.ListReport(documents=documents)
+
+    async def get_collection(self, task: contracts.CollectionTask) -> contracts.CollectionReport:
+        """Return whether the collection is a research collection (the RAG checks access)."""
+        collection = await self._rag.collection(task.collection_id, request_id())
+        return contracts.CollectionReport(research=collection.research)
 
     async def who_am_i(self, task: contracts.WhoTask) -> contracts.WhoReport:
         """Return the caller's verified user ID."""

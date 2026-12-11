@@ -33,6 +33,7 @@ PASSAGES = TypeAdapter(list[models.Passage])
 DOCUMENTS = TypeAdapter(list[models.DocumentOut])
 ANSWER = TypeAdapter(models.Answer)
 ME = TypeAdapter(models.MeOut)
+COLLECTION = TypeAdapter(models.CollectionOut)
 UPLOADS = TypeAdapter(list[models.UploadResult])
 INGESTED = TypeAdapter(list[models.IngestOut])
 INGEST_ONE = TypeAdapter(models.IngestOut)
@@ -56,6 +57,12 @@ class RagClient:
         """Return the caller's user ID; the RAG verifies the token to answer (401 if invalid)."""
         data = await self._call("me", "GET", "/me", request_id, idempotent=True)
         return _validate(ME, data, "me").user_id
+
+    async def collection(self, collection_id: UUID, request_id: str) -> models.CollectionOut:
+        """Return the collection, including whether it is a research collection."""
+        path = f"/collections/{collection_id}"
+        data = await self._call("collection", "GET", path, request_id, idempotent=True)
+        return _validate(COLLECTION, data, "collection")
 
     async def search(
         self, collection_id: UUID, query: str, top_k: int, request_id: str,

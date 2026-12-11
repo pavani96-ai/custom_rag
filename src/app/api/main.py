@@ -17,7 +17,7 @@ from app.observability import get_logger, metrics, start_log_context, tracing
 from app.rag.storage.chunk_store import close_async_chunk_stores
 
 # Methods and headers the web UI (another origin) sends to the API.
-CORS_METHODS = ["GET", "POST", "DELETE"]
+CORS_METHODS = ["GET", "POST", "PUT", "DELETE"]
 CORS_HEADERS = ["content-type", "x-request-id", "authorization"]
 
 settings = get_settings()

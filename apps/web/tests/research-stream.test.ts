@@ -12,9 +12,14 @@ import {
   dispatchResearchEvent,
   lastGrade,
   limitNote,
+  MAX_STORED_RUNS,
+  clearConversation,
+  forgetResearchSession,
   loadConversation,
+  loadRuns,
   meshChip,
   saveConversation,
+  saveRuns,
   timelineLines,
 } from "../lib/research-stream";
 
@@ -133,6 +138,7 @@ test("a collection's conversation ID is kept across the sign-in screen, and a ba
   const storage = {
     getItem: (key: string) => values.get(key) ?? null,
     setItem: (key: string, value: string) => void values.set(key, value),
+    removeItem: (key: string) => void values.delete(key),
   };
   const id = "3f2b8c1e-5d4a-4b7e-9c61-0a1b2c3d4e5f";
   assert.equal(loadConversation("col-1", storage), undefined);
@@ -141,4 +147,76 @@ test("a collection's conversation ID is kept across the sign-in screen, and a ba
   assert.equal(loadConversation("col-2", storage), undefined);
   values.set("knowledge-studio.mesh-conversation.col-3", "not-an-id");
   assert.equal(loadConversation("col-3", storage), undefined);
+  // "New question" forgets the ID, so the next question starts a new conversation.
+  clearConversation("col-1", storage);
+  assert.equal(loadConversation("col-1", storage), undefined);
+});
+
+/** A fake sessionStorage that can refuse writes over a size, like a full browser quota. */
+function fakeStorage(limit = Infinity) {
+  const values = new Map<string, string>();
+  return {
+    values,
+    get length() {
+      return values.size;
+    },
+    key: (index: number) => [...values.keys()][index] ?? null,
+    getItem: (key: string) => values.get(key) ?? null,
+    setItem: (key: string, value: string) => {
+      if (value.length > limit) {
+        throw new Error("QuotaExceededError");
+      }
+      values.set(key, value);
+    },
+    removeItem: (key: string) => void values.delete(key),
+  };
+}
+
+function finishedRun(id: number, answer = "An answer [1].") {
+  const done = {
+    answer,
+    citations: [
+      { marker: 1, chunk_id: "c", document_id: "d", filename: "a.pdf", page: 2, text: "passage" },
+    ],
+    limited_by: null,
+    trace_id: "t",
+  };
+  return { id, question: `q${id}`, statuses: [], done, startedAt: id, elapsedMs: 1200 };
+}
+
+test("finished runs come back after a reload; a working run, bad JSON and bad entries are skipped", () => {
+  const storage = fakeStorage();
+  const working = { ...finishedRun(3), done: null };
+  saveRuns("col-1", [finishedRun(1), finishedRun(2), working], storage);
+  assert.deepEqual(loadRuns("col-1", storage).map((run) => run.id), [1, 2]);
+  assert.equal(loadRuns("col-1", storage)[0].done?.citations[0].text, "passage");
+  assert.deepEqual(loadRuns("col-2", storage), []);
+  storage.values.set("knowledge-studio.mesh-runs.col-3", "{not json");
+  assert.deepEqual(loadRuns("col-3", storage), []);
+  storage.values.set("knowledge-studio.mesh-runs.col-4", JSON.stringify([{ id: 1 }, finishedRun(5)]));
+  assert.deepEqual(loadRuns("col-4", storage).map((run) => run.id), [5]);
+  saveRuns("col-1", [], storage);
+  assert.deepEqual(loadRuns("col-1", storage), []);
+});
+
+test("a tab keeps the latest runs only, and a full storage drops the oldest first", () => {
+  const storage = fakeStorage();
+  const many = Array.from({ length: MAX_STORED_RUNS + 5 }, (_, index) => finishedRun(index + 1));
+  saveRuns("col-1", many, storage);
+  const kept = loadRuns("col-1", storage);
+  assert.equal(kept.length, MAX_STORED_RUNS);
+  assert.equal(kept[0].id, 6);
+  const small = fakeStorage(JSON.stringify([finishedRun(8), finishedRun(9)]).length);
+  saveRuns("col-1", [finishedRun(7), finishedRun(8), finishedRun(9)], small);
+  assert.deepEqual(loadRuns("col-1", small).map((run) => run.id), [8, 9]);
+});
+
+test("signing out forgets every collection's runs and conversation but not other keys", () => {
+  const storage = fakeStorage();
+  saveRuns("col-1", [finishedRun(1)], storage);
+  saveRuns("col-2", [finishedRun(2)], storage);
+  saveConversation("col-1", "3f2b8c1e-5d4a-4b7e-9c61-0a1b2c3d4e5f", storage);
+  storage.values.set("other.key", "kept");
+  forgetResearchSession(storage);
+  assert.deepEqual([...storage.values.keys()], ["other.key"]);
 });

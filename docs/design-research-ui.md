@@ -100,7 +100,13 @@ one more model call).
 - **Answers:** each side's text with `[n]` buttons that open the shared source panel, then
   "Sources: N via RAG, M via Mesh" and the time of the slower side.
 - **One side failing** shows its message in its own card; the other side still answers.
-- Nothing is saved; the sidebar lists this session's questions.
+- **Kept in the tab, not on the server (owner, 2026-12-11):** the finished runs (question, steps,
+  answer and the cited passages, latest 20) and the conversation ID are kept per collection in the
+  tab's sessionStorage, so a reload or a move to another page shows the earlier answers instead of
+  asking the model again, and the screen matches what QueryMesh remembers. A run still working is
+  not kept. "New question" clears them for the collection; sign-out clears every collection's.
+  They go when the tab closes. The conversation ID is shared with the Unified ask page, the runs
+  are not. This replaces the earlier rule that answers are not saved.
 
 Left out of the mockup because the backend has no data for it: the Auto route / Vector / Keyword /
 Graph chips and the weight bar (the API sends no per-question weights), a single merged answer,

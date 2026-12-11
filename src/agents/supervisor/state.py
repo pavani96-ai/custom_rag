@@ -46,8 +46,8 @@ class Turn(BaseModel):
 
 Decision = Literal["enough", "rewrite"]
 # lookup and summary go to the RAG's own routed answer; multihop and research run the loop (a
-# multihop question searches by parts).
-Route = Literal["lookup", "summary", "multihop", "research"]
+# multihop question searches by parts); off_topic is refused with no search.
+Route = Literal["lookup", "summary", "multihop", "research", "off_topic"]
 
 
 class MeshState(TypedDict):

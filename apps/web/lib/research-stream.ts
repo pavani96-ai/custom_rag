@@ -197,10 +197,11 @@ const CONVERSATION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-
 export interface ConversationStorage {
   getItem(key: string): string | null;
   setItem(key: string, value: string): void;
+  removeItem(key: string): void;
 }
 
 /** The browser's sessionStorage, or null where it is missing or blocked. */
-function browserStorage(): ConversationStorage | null {
+export function browserStorage(): KeyedStorage | null {
   try {
     return typeof sessionStorage === "undefined" ? null : sessionStorage;
   } catch {
@@ -228,6 +229,104 @@ export function saveConversation(
   storage: ConversationStorage | null = browserStorage(),
 ): void {
   storage?.setItem(CONVERSATION_KEY_PREFIX + collectionId, conversationId);
+}
+
+/** Forget the collection's conversation ID, so the next question starts a new conversation. */
+export function clearConversation(
+  collectionId: string,
+  storage: ConversationStorage | null = browserStorage(),
+): void {
+  storage?.removeItem(CONVERSATION_KEY_PREFIX + collectionId);
+}
+
+/** One question of a research session with its steps so far and, when finished, its answer. */
+export interface ResearchRun {
+  id: number;
+  question: string;
+  statuses: ResearchStatus[];
+  done: ResearchDone | null;
+  startedAt: number;
+  elapsedMs: number | null;
+}
+
+/** sessionStorage key prefix of a collection's finished runs (owner, 2026-12-11). */
+export const RUNS_KEY_PREFIX = "knowledge-studio.mesh-runs.";
+/** sessionStorage key prefix of a collection's finished Unified ask runs (owner, 2026-12-11). */
+export const ASK_RUNS_KEY_PREFIX = "knowledge-studio.ask-runs.";
+/** A tab keeps this many of the latest finished runs; older ones drop off. */
+export const MAX_STORED_RUNS = 20;
+
+/** `Storage` with the two members needed to find every key (sessionStorage, or a fake). */
+export interface KeyedStorage extends ConversationStorage {
+  readonly length: number;
+  key(index: number): string | null;
+}
+
+/** True when a parsed value has the fields of a finished run. */
+function isStoredRun(value: unknown): value is ResearchRun {
+  const run = value as Partial<ResearchRun> | null;
+  return (
+    typeof run === "object" &&
+    run !== null &&
+    typeof run.id === "number" &&
+    typeof run.question === "string" &&
+    Array.isArray(run.statuses) &&
+    typeof run.done === "object" &&
+    run.done !== null &&
+    typeof run.done.answer === "string" &&
+    Array.isArray(run.done.citations)
+  );
+}
+
+/** The collection's finished runs kept for this tab (oldest first); empty when none or unreadable. */
+export function loadRuns(
+  collectionId: string,
+  storage: ConversationStorage | null = browserStorage(),
+): ResearchRun[] {
+  try {
+    const parsed: unknown = JSON.parse(storage?.getItem(RUNS_KEY_PREFIX + collectionId) ?? "[]");
+    return Array.isArray(parsed) ? parsed.filter(isStoredRun) : [];
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Keep the collection's latest finished runs for this tab so the list and answers survive a
+ * reload. A run still working is not kept. A full storage drops the oldest runs until it fits.
+ */
+export function saveRuns(
+  collectionId: string,
+  runs: ResearchRun[],
+  storage: ConversationStorage | null = browserStorage(),
+): void {
+  const key = RUNS_KEY_PREFIX + collectionId;
+  let kept = runs.filter((run) => run.done !== null).slice(-MAX_STORED_RUNS);
+  while (kept.length > 0) {
+    try {
+      storage?.setItem(key, JSON.stringify(kept));
+      return;
+    } catch {
+      kept = kept.slice(1);
+    }
+  }
+  storage?.removeItem(key);
+}
+
+/** Forget every collection's conversation ID and kept runs (sign-out). */
+export function forgetResearchSession(storage: KeyedStorage | null = browserStorage()): void {
+  const keys: string[] = [];
+  for (let index = 0; storage && index < storage.length; index += 1) {
+    const key = storage.key(index);
+    if (
+      key?.startsWith(RUNS_KEY_PREFIX) ||
+      key?.startsWith(ASK_RUNS_KEY_PREFIX) ||
+      key?.startsWith(CONVERSATION_KEY_PREFIX)
+    ) {
+      keys.push(key);
+    }
+  }
+  keys.forEach((key) => storage?.removeItem(key));
 }
 
 /** Ask one research question and stream its run. Resolves after the stream ends. */

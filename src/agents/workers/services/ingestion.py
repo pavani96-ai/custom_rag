@@ -7,6 +7,8 @@ not queued twice, and at most AGENT_MAX_NEW_PAPERS go in at once, within AGENT_M
 the same registry path.
 """
 
+from uuid import UUID
+
 from opentelemetry import trace
 
 from agents.llm.prompts import PAPER_OUT_OF_SCOPE
@@ -34,12 +36,13 @@ class IngestionWorker:
             BoundSkill(contracts.QUEUE_PAPERS, self.queue),
             BoundSkill(contracts.INGEST_PAPER, self.ingest_paper),
             BoundSkill(contracts.INGEST_STATUS, self.status),
+            BoundSkill(contracts.RECONCILE_PAPERS, self.reconcile),
         ]
 
     async def queue(self, task: contracts.QueueTask) -> contracts.QueueReport:
         """Queue the papers the registry does not hold, as many as the caps allow."""
         async with await self._discovery.open_registry() as registry:
-            allowed, room = await self._room(registry)
+            allowed, room = await self._room(registry, task.collection_id)
             papers = task.papers[:allowed]
             queued = await registry.queue(papers, task.collection_id) if papers else []
         trace.get_current_span().set_attribute("ingestion.queued", len(queued))
@@ -57,9 +60,9 @@ class IngestionWorker:
                 outcome="out_of_scope", paper=paper, note=PAPER_OUT_OF_SCOPE
             )
         async with await self._discovery.open_registry() as registry:
-            if (paper.arxiv_id, paper.version) in await registry.held():
+            if (paper.arxiv_id, paper.version) in await registry.held(task.collection_id):
                 return contracts.IngestPaperReport(outcome="already_held", paper=paper)
-            allowed, _ = await self._room(registry)
+            allowed, _ = await self._room(registry, task.collection_id)
             if allowed < 1:
                 return contracts.IngestPaperReport(outcome="cap_reached", paper=paper)
             queued = await registry.queue([paper], task.collection_id)
@@ -74,7 +77,20 @@ class IngestionWorker:
             records = await registry.status_of(arxiv_id, task.collection_id, version)
         return contracts.IngestStatusReport(records=records)
 
-    async def _room(self, registry: Registry) -> tuple[int, int]:
-        """Return how many papers may be queued now, and the room left under the daily cap."""
-        room = self._settings.agent_max_queued_per_day - await registry.queued_today()
+    async def reconcile(self, task: contracts.ReconcileTask) -> contracts.ReconcileReport:
+        """Mark papers whose RAG document was deleted, so they stop counting as held."""
+        async with await self._discovery.open_registry() as registry:
+            deleted = await registry.reconcile(task.collection_id, task.document_ids)
+        logger.info("papers_reconciled", deleted=deleted)
+        return contracts.ReconcileReport(deleted=deleted)
+
+    async def _room(self, registry: Registry, collection_id: UUID) -> tuple[int, int]:
+        """Return how many papers may be queued now, and the room left under the tighter cap.
+
+        Two caps apply: the papers questions may queue per day, and the papers one collection may
+        hold (AGENT_MAX_PAPERS_PER_COLLECTION).
+        """
+        daily = self._settings.agent_max_queued_per_day - await registry.queued_today()
+        held = await registry.held_count(collection_id)
+        room = min(daily, self._settings.agent_max_papers_per_collection - held)
         return max(0, min(self._settings.agent_max_new_papers, room)), room

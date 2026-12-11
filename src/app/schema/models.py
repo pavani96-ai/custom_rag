@@ -28,6 +28,8 @@ class CollectionIn(BaseModel):
     description: str = Field(default="", max_length=2000)
     instructions: str = Field(default="", max_length=8000)
     response_preferences: ResponsePreferences = Field(default_factory=ResponsePreferences)
+    # QueryMesh may answer over this collection and add arXiv papers to it.
+    research: bool = False
 
 
 class MeOut(BaseModel):
@@ -42,6 +44,13 @@ class CollectionOut(BaseModel):
     id: UUID
     workspace_id: UUID
     title: str
+    research: bool
+
+
+class CollectionResearchIn(BaseModel):
+    """Turn a collection's research flag on or off."""
+
+    research: bool
 
 
 class LinkUpload(BaseModel):

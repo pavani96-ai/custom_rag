@@ -42,6 +42,7 @@ const EMPTY_FORM: CollectionForm = {
   instructions: "",
   format: "auto",
   length: "standard",
+  research: false,
 };
 
 
@@ -184,6 +185,18 @@ export default function Home() {
                     value={form.description}
                     onChange={(event) => setForm({ ...form, description: event.target.value })}
                   />
+                </label>
+              </fieldset>
+
+              <fieldset>
+                <legend>Research</legend>
+                <label className="check-row">
+                  <input
+                    type="checkbox"
+                    checked={form.research}
+                    onChange={(event) => setForm({ ...form, research: event.target.checked })}
+                  />
+                  Research collection: Query Mesh may add arXiv papers to it
                 </label>
               </fieldset>
 

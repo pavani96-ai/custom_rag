@@ -416,6 +416,22 @@ def job_trace(name: str, input: Any, *, metadata: dict[str, str]) -> Iterator["S
             raise
 
 
+@contextmanager
+def trace_details(metadata: dict[str, str], user_id: str | None = None) -> Iterator[None]:
+    """Add the user and metadata to the open trace from here on; does nothing when tracing is off.
+
+    For a job whose user is known only after it started (the research run asks the RAG first, as
+    a step of its own trace). Spans opened before this point do not get them.
+    """
+    if _client is None:
+        yield
+        return
+    from langfuse import propagate_attributes
+
+    with propagate_attributes(user_id=user_id, metadata=metadata):
+        yield
+
+
 class StepHandle:
     """Sets a job trace's output; does nothing when tracing is off."""
 

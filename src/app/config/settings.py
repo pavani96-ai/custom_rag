@@ -377,6 +377,10 @@ class Settings(BaseSettings):
     rewrite_max_growth: int = Field(6, ge=1, le=50, validation_alias="REWRITE_MAX_GROWTH")
     # Characters of columns per table shown in the rewrite's catalog of the collection.
     catalog_column_chars: int = Field(300, ge=50, le=5000, validation_alias="CATALOG_COLUMN_CHARS")
+    # Most file names a no-evidence reply lists when it names what the collection holds.
+    no_evidence_documents: int = Field(
+        30, ge=1, le=200, validation_alias="NO_EVIDENCE_DOCUMENTS"
+    )
     # Most sub-questions the plan-and-execute pipeline runs for one question.
     plan_max_steps: int = Field(4, ge=1, le=6, validation_alias="PLAN_MAX_STEPS")
     # Most independent plan steps that run at the same time.
@@ -584,6 +588,11 @@ class Settings(BaseSettings):
     agent_max_queued_per_day: int = Field(
         20, ge=0, validation_alias="AGENT_MAX_QUEUED_PER_DAY"
     )
+    # Most arXiv papers QueryMesh holds in one collection (in the RAG, queued, or ingesting;
+    # owner, 2026-12-11): past it nothing more is queued. Papers uploaded by hand do not count.
+    agent_max_papers_per_collection: int = Field(
+        200, ge=1, validation_alias="AGENT_MAX_PAPERS_PER_COLLECTION"
+    )
     agent_queue_poll_seconds: float = Field(
         60.0, gt=0, validation_alias="AGENT_QUEUE_POLL_SECONDS"
     )
@@ -611,6 +620,9 @@ class Settings(BaseSettings):
         600, ge=100, validation_alias="AGENT_HISTORY_ANSWER_CHARS"
     )
     agent_summary_max_words: int = Field(120, ge=20, validation_alias="AGENT_SUMMARY_MAX_WORDS")
+    # Collection retention (owner, 2026-12-11): a collection is kept this many days from its
+    # creation, then the worker's daily task deletes it with all its data. 0 keeps them forever.
+    collection_retention_days: int = Field(60, ge=0, validation_alias="COLLECTION_RETENTION_DAYS")
     # QueryMesh run-state checkpoints (owner, 2026-12-09): the gateway saves each question's graph
     # state per step in the `agents` schema (AGENT_CHECKPOINTS=false turns it off). A checkpoint
     # holds the question and passages, so a run older than AGENT_CHECKPOINT_TTL_DAYS is deleted by

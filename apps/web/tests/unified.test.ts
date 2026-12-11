@@ -2,7 +2,17 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import type { AskAnswer, CitedPassage } from "../lib/api";
-import { papersCited, routeLabel, sourceLines, sourceTally, sqlStatements } from "../lib/unified";
+import {
+  type AskRun,
+  loadAskRuns,
+  papersCited,
+  routeLabel,
+  saveAskRuns,
+  sourceLines,
+  sourceTally,
+  sqlStatements,
+  waitingNote,
+} from "../lib/unified";
 
 /** A cited passage in a file and on a page, for the tests. */
 function cited(filename: string, page: number, id: number): CitedPassage {
@@ -35,4 +45,29 @@ test("source lines and paper counts drop repeats and keep first-cited order", ()
     { filename: "b.pdf", passages: 1 },
   ]);
   assert.equal(sourceTally(3, 2), "Sources: 3 via RAG, 2 via Mesh");
+});
+
+test("finished ask runs come back after leaving the page; a run still working is not kept", () => {
+  const values = new Map<string, string>();
+  const storage = {
+    getItem: (key: string) => values.get(key) ?? null,
+    setItem: (key: string, value: string) => void values.set(key, value),
+    removeItem: (key: string) => void values.delete(key),
+  };
+  const done = { state: "error", message: "off" } as const;
+  const finished: AskRun = {
+    id: 1, question: "q1", rag: done, statuses: [], mesh: done, startedAt: 1, elapsedMs: 5,
+  };
+  const working: AskRun = { ...finished, id: 2, question: "q2", rag: { state: "working" } };
+  saveAskRuns("c1", [finished, working], storage);
+  assert.deepEqual(loadAskRuns("c1", storage), [finished]);
+  assert.deepEqual(loadAskRuns("other", storage), []);
+  values.set("knowledge-studio.ask-runs.c1", "not json");
+  assert.deepEqual(loadAskRuns("c1", storage), []);
+});
+
+test("the waiting note names only the side still working", () => {
+  assert.equal(waitingNote(true, true), "Waiting for both sides…");
+  assert.equal(waitingNote(true, false), "Waiting for Custom RAG…");
+  assert.equal(waitingNote(false, true), "Waiting for Query Mesh…");
 });

@@ -67,6 +67,25 @@ class IngestStatusReport(Report):
     records: list[PaperRecord] = []
 
 
+class ReconcileTask(Task):
+    """The documents the RAG lists for the collection, to check the registry against."""
+
+    collection_id: UUID
+    document_ids: list[UUID]
+
+
+class ReconcileReport(Report):
+    """How many registry rows were marked deleted because their document is gone."""
+
+    deleted: int = 0
+
+
+RECONCILE_PAPERS = SkillSpec(
+    "ingestion", "reconcile_papers",
+    "Mark registry papers whose RAG document was deleted, so they are no longer held.",
+    ReconcileTask, ReconcileReport,
+)
+
 INGEST_PAPER = SkillSpec(
     "ingestion", "ingest_paper",
     "Queue one arXiv paper, by ID, for background ingestion; it is never queued twice.",

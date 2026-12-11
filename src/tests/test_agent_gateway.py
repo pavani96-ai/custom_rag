@@ -186,3 +186,29 @@ async def test_the_user_token_is_used_only_inside_its_scope() -> None:
     with user_token_scope("user-token"):
         assert await tokens.token() == "user-token"
     assert await tokens.token() == "service-token"
+
+
+async def test_a_collection_that_is_not_research_is_refused_before_anything_runs(
+    agent_settings: Settings,
+) -> None:
+    """Query Mesh runs on research collections only: another gets one error event, no search."""
+    seen: list[httpx.Request] = []
+    rag = build_rag_client(agent_settings, transport=rag_with([[1]], seen))
+    graph = build_research_graph(rag, agent_settings, models(ScriptedLlm(), ScriptedLlm()))
+    checked: list[object] = []
+
+    async def not_research(collection_id: object) -> bool:
+        """Say no, and note which collection was asked about."""
+        checked.append(collection_id)
+        return False
+
+    app = create_app(agent_settings, graph, research_check=not_research)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://gateway.test"
+    ) as client:
+        response = await client.post(
+            "/query/stream", json={"query": "What is CRAG?", "collection_id": COLLECTION_ID}
+        )
+    events = parse_events(response.text)
+    assert [name for name, _ in events] == ["error"] and "Research collection" in response.text
+    assert seen == [] and [str(item) for item in checked] == [COLLECTION_ID]

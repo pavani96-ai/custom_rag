@@ -8,6 +8,21 @@ export function canReingest(document: DocumentView): boolean {
   return document.status === "ready" || document.status === "failed";
 }
 
+/** A document can be deleted unless it is queued or running (the API refuses those). */
+export function canDelete(document: DocumentView): boolean {
+  return canReingest(document);
+}
+
+/** The question asked before a delete; the delete cannot be undone. */
+export function deleteConfirmation(filename: string): string {
+  return `Delete "${filename}"? Its text, tables, and stored file are removed from this collection. This cannot be undone.`;
+}
+
+/** The question asked before a whole collection is deleted; it cannot be undone. */
+export function collectionDeleteConfirmation(): string {
+  return "Delete this whole collection? Every document, its text and tables, and all conversations are removed. This cannot be undone.";
+}
+
 /** True while any document is still being indexed, so the panel keeps refreshing. */
 export function anyInProgress(documents: DocumentView[]): boolean {
   return documents.some((document) => !canReingest(document));

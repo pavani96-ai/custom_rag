@@ -23,7 +23,7 @@ class IngestOutcome(BaseModel):
 
 
 PaperStatus = Literal[
-    "queued", "ingesting", "ingested", "duplicate", "failed", "timeout", "superseded"
+    "queued", "ingesting", "ingested", "duplicate", "failed", "timeout", "superseded", "deleted"
 ]
 
 

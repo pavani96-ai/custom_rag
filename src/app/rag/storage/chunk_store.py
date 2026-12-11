@@ -16,6 +16,7 @@ from collections.abc import Iterator, Sequence
 from typing import Any
 
 from llama_index.core.schema import NodeWithScore, TextNode
+from llama_index.graph_stores.neo4j.neo4j_property_graph import BASE_ENTITY_LABEL
 from neo4j import AsyncDriver, AsyncGraphDatabase, Driver, GraphDatabase, Query
 from neo4j.exceptions import ClientError
 
@@ -75,6 +76,17 @@ DELETE_DOCUMENT = f"""
 MATCH (n:{CHUNK_LABEL} {{source_document_id: $document_id}})
 DETACH DELETE n
 RETURN count(*) AS deleted
+"""
+DELETE_COLLECTION = f"""
+MATCH (n:{CHUNK_LABEL} {{collection_id: $collection_id}})
+DETACH DELETE n
+RETURN count(*) AS deleted
+"""
+DELETE_GRAPH_DOCUMENT = """
+MATCH (d:GraphDocument {id: $document_id}) DETACH DELETE d
+"""
+DELETE_ORPHAN_ENTITIES = f"""
+MATCH (e:`{BASE_ENTITY_LABEL}`) WHERE NOT (e)<-[:MENTIONS]-(:{CHUNK_LABEL}) DETACH DELETE e
 """
 DELETE_IDS = f"""
 MATCH (n:{CHUNK_LABEL}) WHERE n.id IN $ids
@@ -271,6 +283,25 @@ class AsyncChunkStore:
     async def count(self, document_id: str) -> int:
         """Return how many chunks the document has."""
         return (await self.run(COUNT_CHUNKS, document_id=document_id))[0]["n"]
+
+    async def delete_document(self, document_id: str) -> int:
+        """Delete the document's chunks, its graph marker, and entities no chunk mentions now.
+
+        Return the number of chunks deleted. Safe to repeat: a second run deletes nothing.
+        """
+        deleted = (await self.run(DELETE_DOCUMENT, document_id=document_id))[0]["deleted"]
+        await self.run(DELETE_GRAPH_DOCUMENT, document_id=document_id)
+        await self.run(DELETE_ORPHAN_ENTITIES)
+        return deleted
+
+    async def delete_collection(self, collection_id: str) -> int:
+        """Delete every chunk still tagged with the collection, then entities nothing mentions.
+
+        Catches chunks whose document row is gone. Return the number deleted; safe to repeat.
+        """
+        deleted = (await self.run(DELETE_COLLECTION, collection_id=collection_id))[0]["deleted"]
+        await self.run(DELETE_ORPHAN_ENTITIES)
+        return deleted
 
     async def all_chunks(
         self, document_id: str, skip_references: bool = False

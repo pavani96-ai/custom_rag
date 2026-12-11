@@ -168,7 +168,7 @@ services:
         PIP_INDEX_URL: ${PIP_INDEX_URL:-https://pypi.org/simple}
     image: rag-agents:local
     environment:
-      <<: *generation-env
+      <<: [*generation-env, *langfuse-env]
       APP_MODE: local
       RAG_BASE_URL: http://api:8000
       # The paper registry (agents.papers) that `make ingest` reads and writes as role agents_rw.
@@ -222,6 +222,7 @@ services:
     <<: *agent-worker
     entrypoint: ["python", "-m", "agents.workers.serve", "retrieval"]
     environment:
+      <<: *langfuse-env
       APP_MODE: local
       AGENT_WORKER_URLS: *agent-worker-urls
       RAG_BASE_URL: http://api:8000
@@ -237,7 +238,7 @@ services:
     <<: *agent-worker
     entrypoint: ["python", "-m", "agents.workers.serve", "grader"]
     environment:
-      <<: *generation-env
+      <<: [*generation-env, *langfuse-env]
       APP_MODE: local
       AGENT_WORKER_URLS: *agent-worker-urls
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
@@ -253,7 +254,7 @@ services:
     <<: *agent-worker
     entrypoint: ["python", "-m", "agents.workers.serve", "synthesizer"]
     environment:
-      <<: *generation-env
+      <<: [*generation-env, *langfuse-env]
       APP_MODE: local
       AGENT_WORKER_URLS: *agent-worker-urls
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
@@ -269,7 +270,7 @@ services:
     <<: *agent-worker
     entrypoint: ["python", "-m", "agents.workers.serve", "discovery"]
     environment:
-      <<: *generation-env
+      <<: [*generation-env, *langfuse-env]
       APP_MODE: local
       AGENT_WORKER_URLS: *agent-worker-urls
       DATABASE_URL: postgresql://rag:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/rag
@@ -289,6 +290,7 @@ services:
     <<: *agent-worker
     entrypoint: ["python", "-m", "agents.workers.serve", "ingestion"]
     environment:
+      <<: *langfuse-env
       APP_MODE: local
       AGENT_WORKER_URLS: *agent-worker-urls
       DATABASE_URL: postgresql://rag:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/rag
@@ -316,7 +318,7 @@ services:
     image: rag-agents:local
     entrypoint: ["python", "-m", "uvicorn", "agents.interfaces.gateway:create_default_app", "--factory", "--host", "0.0.0.0", "--port", "8100"]
     environment:
-      <<: *generation-env
+      <<: [*generation-env, *langfuse-env]
       APP_MODE: local
       # true: refuse a request with no bearer token (the web app then needs sign-in on).
       GATEWAY_REQUIRE_SIGN_IN: ${GATEWAY_REQUIRE_SIGN_IN:-false}
@@ -432,7 +434,7 @@ services:
     # Two child processes at most, and each child is replaced after about 1.5 GB (value in KB),
     # so memory from large PDFs goes back to the OS. The container cap stops runaway growth.
     command: >-
-      celery -A app.workers.celery_app worker --loglevel=INFO
+      celery -A app.workers.celery_app worker --beat -s /tmp/celerybeat-schedule --loglevel=INFO
       --concurrency=2 --max-memory-per-child=1500000
     mem_limit: 3g
     environment:

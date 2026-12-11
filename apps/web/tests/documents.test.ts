@@ -6,11 +6,20 @@
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 
-import { listDocuments, reingestDocument, type DocumentView } from "../lib/api";
+import {
+  deleteCollection,
+  deleteDocument,
+  listDocuments,
+  reingestDocument,
+  type DocumentView,
+} from "../lib/api";
 import {
   addFilesToCollection,
   anyInProgress,
+  canDelete,
   canReingest,
+  collectionDeleteConfirmation,
+  deleteConfirmation,
   statusLabel,
 } from "../lib/documents";
 
@@ -92,4 +101,41 @@ test("addFilesToCollection queues stored files and reports the rest", async () =
     "same.pdf: already in this collection.",
     "bad.exe: not supported",
   ]);
+});
+
+test("delete calls the document route with DELETE and throws the server message", async () => {
+  let requested = "";
+  let method = "";
+  globalThis.fetch = async (input, init) => {
+    requested = String(input);
+    method = String(init?.method);
+    return new Response(null, { status: 204 });
+  };
+  await deleteDocument("http://api.test", "c1", "d1");
+  assert.equal(requested, "http://api.test/collections/c1/documents/d1");
+  assert.equal(method, "DELETE");
+
+  globalThis.fetch = async () =>
+    new Response(JSON.stringify({ detail: "This document is being indexed." }), { status: 409 });
+  await assert.rejects(deleteDocument("http://api.test", "c1", "d1"), /being indexed/);
+});
+
+test("a busy document cannot be deleted, and the confirmation names the file", () => {
+  assert.equal(canDelete(document("ready")), true);
+  assert.equal(canDelete(document("processing")), false);
+  assert.match(deleteConfirmation("a.pdf"), /"a\.pdf"/);
+});
+
+test("deleting a collection calls DELETE on the collection route", async () => {
+  let requested = "";
+  let method = "";
+  globalThis.fetch = async (input, init) => {
+    requested = String(input);
+    method = String(init?.method);
+    return new Response(null, { status: 204 });
+  };
+  await deleteCollection("http://api.test", "c1");
+  assert.equal(requested, "http://api.test/collections/c1");
+  assert.equal(method, "DELETE");
+  assert.match(collectionDeleteConfirmation(), /whole collection/);
 });

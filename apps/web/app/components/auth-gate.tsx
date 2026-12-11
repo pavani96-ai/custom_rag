@@ -9,6 +9,7 @@
 import { type ReactNode, useEffect, useRef } from "react";
 
 import { AUTH_COPY, clearToken, displayName } from "../../lib/auth";
+import { forgetResearchSession } from "../../lib/research-stream";
 import { type GoogleIdApi, renderGoogleButton } from "../../lib/google-identity";
 import {
   useGoogle,
@@ -69,6 +70,7 @@ export function AccountBar() {
   }
   const signOut = () => {
     window.google?.accounts.id.disableAutoSelect();
+    forgetResearchSession();
     clearToken();
   };
   return (

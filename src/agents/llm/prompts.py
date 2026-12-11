@@ -41,7 +41,8 @@ covered, name it in "missing".
 
 Set new_papers to true only when what is missing is probably in papers this collection does not
 hold at all (a paper, method, or result the passages never mention), so a search of arXiv could
-supply it. Otherwise set it to false."""
+supply it. Do not set it for a general question about a concept or term (for example "what is
+fine-tuning"): a missing definition is not a missing paper. Otherwise set it to false."""
 
 REWRITE_PROMPT = """You write a better search query for a question over scientific papers.
 {data_note}
@@ -110,8 +111,11 @@ Choose one:
   all of one paper.
 - "multihop": the answer links several facts that sit in different places or papers, so each
   part needs its own search (for example "which method that X builds on also does Y?").
-- "research": anything else: papers compared, a method explained from its parts, or evidence
-  gathered and checked."""
+- "research": anything else about the papers: papers compared, a method explained from its parts,
+  or evidence gathered and checked.
+- "off_topic": clearly not about scientific papers or research at all: an everyday request,
+  personal advice, a request for harm or violence, or anything a search of papers cannot answer.
+  A question about a technical term or method used in research is not off_topic."""
 
 ANSWER_PROMPT = """Answer the question using only the numbered passages below.
 {data_note}
@@ -177,6 +181,10 @@ SIGN_IN_REQUIRED = "Sign in to continue."
 SIGN_IN_REJECTED = "Your sign-in was not accepted. Sign in again."
 ACCESS_DENIED = "You do not have permission to do that in this collection."
 REFUSED_STATUSES = {401: SIGN_IN_REJECTED, 403: ACCESS_DENIED}
+NOT_A_RESEARCH_COLLECTION = (
+    "Query Mesh is turned off for this collection, because it adds arXiv papers to the "
+    "collection it answers over. Turn on \"Research collection\" for it first."
+)
 RUN_FAILED = "The research run could not be completed."
 
 # What the gateway's CORS middleware lets the web app send.
@@ -211,33 +219,39 @@ WITH old AS (
 )
 SELECT count(DISTINCT thread_id) AS threads FROM dropped
 """
-KNOWN = "SELECT arxiv_id, version FROM agents.papers WHERE status = ANY(%s)"
+KNOWN = """
+SELECT arxiv_id, version FROM agents.papers WHERE collection_id = %s AND status = ANY(%s)
+"""
 UPSERT = """
 INSERT INTO agents.papers (arxiv_id, version, collection_id, rag_document_id, status, error)
 VALUES (%s, %s, %s, %s, %s, %s)
-ON CONFLICT (arxiv_id, version) DO UPDATE SET
-    collection_id = EXCLUDED.collection_id, rag_document_id = EXCLUDED.rag_document_id,
-    status = EXCLUDED.status, error = EXCLUDED.error, ingested_at = now()
+ON CONFLICT (arxiv_id, version, collection_id) DO UPDATE SET
+    rag_document_id = EXCLUDED.rag_document_id, status = EXCLUDED.status,
+    error = EXCLUDED.error, ingested_at = now()
 """
 QUEUE = """
 INSERT INTO agents.papers (arxiv_id, version, collection_id, status, source, paper)
 VALUES (%s, %s, %s, 'queued', 'question', %s)
-ON CONFLICT (arxiv_id, version) DO UPDATE SET
-    collection_id = EXCLUDED.collection_id, status = 'queued', source = 'question',
-    paper = EXCLUDED.paper, error = NULL, ingested_at = now()
-WHERE agents.papers.status IN ('failed', 'timeout')
+ON CONFLICT (arxiv_id, version, collection_id) DO UPDATE SET
+    status = 'queued', source = 'question', paper = EXCLUDED.paper, error = NULL,
+    ingested_at = now()
+WHERE agents.papers.status IN ('failed', 'timeout', 'deleted')
 RETURNING arxiv_id
 """
 # Rows a question queued in the last day (the time of the last change, so a paper that finished
 # today counts today: a slight overcount, never an undercount).
+# Papers a collection holds (in the RAG, queued, or ingesting), for its cap.
+HELD_COUNT = """
+SELECT count(*) AS n FROM agents.papers WHERE collection_id = %s AND status = ANY(%s)
+"""
 QUEUED_TODAY = """
 SELECT count(*) AS n FROM agents.papers
 WHERE source = 'question' AND ingested_at > now() - interval '1 day'
 """
 CLAIM = """
 UPDATE agents.papers SET status = 'ingesting', ingested_at = now()
-WHERE (arxiv_id, version) IN (
-    SELECT arxiv_id, version FROM agents.papers
+WHERE (arxiv_id, version, collection_id) IN (
+    SELECT arxiv_id, version, collection_id FROM agents.papers
     WHERE paper IS NOT NULL AND (
         status = 'queued'
         OR (status = 'ingesting' AND ingested_at < now() - make_interval(secs => %s))
@@ -251,9 +265,15 @@ SELECT arxiv_id, version, status, error, rag_document_id FROM agents.papers
 WHERE arxiv_id = %s AND collection_id = %s AND (%s::int IS NULL OR version = %s)
 ORDER BY version DESC
 """
+# Mark the rows whose RAG document is no longer in the collection (it was deleted).
+RECONCILE = """
+UPDATE agents.papers SET status = 'deleted'
+WHERE collection_id = %s AND status = ANY(%s) AND rag_document_id IS NOT NULL
+    AND rag_document_id <> ALL(%s)
+"""
 SUPERSEDE = """
 UPDATE agents.papers SET status = 'superseded'
-WHERE arxiv_id = %s AND version < %s AND status = ANY(%s)
+WHERE arxiv_id = %s AND version < %s AND collection_id = %s AND status = ANY(%s)
 """
 
 # The Celery tasks and queue of the papers scheduler (`agents/papers/scheduler.py`).
@@ -289,3 +309,18 @@ CHECKED = "Checked: kept {kept} of {found}"
 SEARCHED_AGAIN = "Searched again with a new question"
 DISCOVERED = "Queued {added} new {noun} from arXiv for ingestion"
 NOTHING_NEW = "No new papers found on arXiv"
+# The whole answer when the question is classified off_topic: nothing is searched.
+OFF_TOPIC_ANSWER = (
+    "This question is not about the research papers in this collection, so nothing was "
+    "searched. Ask about the papers, their methods, or their results."
+)
+# The whole answer when the grader asked Discovery for papers: the question is not answered from
+# the passages found, so nothing is written from them.
+PAPERS_QUEUED = (
+    "The answer to this question is not in the passages of this collection. I am adding {count} "
+    "new {noun} from arXiv to the collection:\n{papers}\nAsk this question again in a few "
+    "minutes, once they are indexed. Check that these are the papers you wanted."
+)
+# One queued paper in that notice: its title, arXiv ID with version, and the page to open it.
+PAPER_LABEL = "{title} (arXiv:{versioned_id}, https://arxiv.org/abs/{versioned_id})"
+PAPER_LINE = "- {label}"

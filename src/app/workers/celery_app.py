@@ -4,6 +4,7 @@ from typing import Any
 
 from billiard.process import current_process
 from celery import Celery, signals
+from celery.schedules import crontab
 
 from app.config.settings import get_settings
 from app.observability import get_logger, start_log_context, tracing
@@ -20,6 +21,12 @@ def create_celery() -> Celery:
     )
     app.conf.worker_hijack_root_logger = False
     app.conf.task_track_started = True
+    # Daily at 03:00 UTC (the worker runs with --beat): delete collections past the retention.
+    app.conf.beat_schedule = {
+        "expire-collections": {
+            "task": "ingestion.expire_collections", "schedule": crontab(hour=3, minute=0),
+        },
+    }
     return app
 
 

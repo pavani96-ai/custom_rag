@@ -67,7 +67,7 @@ class GraderWorker:
             update = {"delegated": True, "tool_calls_used": 1, "peer_error": str(exc)}
             return report.model_copy(update=update)
         update = {
-            "delegated": True, "pending_papers": found.queued_titles,
+            "delegated": True, "pending_papers": found.queued_papers,
             "tool_calls_used": 1 + found.tool_calls_used,
             "cost_usd": report.cost_usd + found.cost_usd,
         }

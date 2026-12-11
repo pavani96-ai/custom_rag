@@ -2,8 +2,10 @@
 
 /**
  * Research mode for one collection (QueryMesh). Sends a question to the gateway, shows each
- * step of the run as it finishes, then the cited answer. Nothing is saved: the sidebar lists
- * this browser session's questions only. Design: docs/design-research-ui.md.
+ * step of the run as it finishes, then the cited answer. Nothing is saved on the server: the
+ * finished runs and the conversation ID are kept in this tab's sessionStorage, so a reload shows
+ * the earlier answers and a follow-up is answered with them in mind. Sign-out or "New question"
+ * clears them. Design: docs/design-research-ui.md.
  */
 
 import { type FormEvent, type KeyboardEvent, useEffect, useState } from "react";
@@ -11,31 +13,27 @@ import { type FormEvent, type KeyboardEvent, useEffect, useState } from "react";
 import {
   apiBase,
   type CitedPassage,
-  collectionTitle as fetchCollectionTitle,
+  collectionInfo,
   resolveWorkspaceId,
+  setCollectionResearch,
 } from "../../lib/api";
 import {
-  type ResearchDone,
-  type ResearchStatus,
+  type ResearchRun,
   EXAMPLE_QUESTIONS,
   citedPassages,
+  clearConversation,
   gatewayBase,
   limitNote,
+  loadConversation,
+  loadRuns,
+  saveConversation,
+  saveRuns,
   streamResearch,
 } from "../../lib/research-stream";
 import { AnswerText, SourcePanel } from "../components/answer";
+import { DocumentsPanel } from "../components/documents-panel";
 import { RunView } from "../components/run-trail";
 import { StudioShell } from "../components/studio-shell";
-
-/** One question of this session with its steps so far and, when finished, its answer. */
-interface Run {
-  id: number;
-  question: string;
-  statuses: ResearchStatus[];
-  done: ResearchDone | null;
-  startedAt: number;
-  elapsedMs: number | null;
-}
 
 /** Read the collection ID from the page URL, or an empty string when it is missing. */
 function collectionFromUrl(): string {
@@ -53,11 +51,15 @@ function submitOnEnter(event: KeyboardEvent<HTMLTextAreaElement>): void {
 export default function ResearchPage() {
   const [collectionId, setCollectionId] = useState("");
   const [collectionTitle, setCollectionTitle] = useState("");
-  const [runs, setRuns] = useState<Run[]>([]);
+  // Whether Query Mesh may use this collection; null until the collection has loaded.
+  const [research, setResearch] = useState<boolean | null>(null);
+  const [runs, setRuns] = useState<ResearchRun[]>([]);
   const [selected, setSelected] = useState<CitedPassage | null>(null);
   const [draft, setDraft] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // QueryMesh keeps this conversation's earlier turns behind this ID.
+  const [conversationId, setConversationId] = useState<string | undefined>(undefined);
 
   const base = apiBase();
 
@@ -65,24 +67,62 @@ export default function ResearchPage() {
     setCollectionId(collectionFromUrl());
   }, []);
 
+  // The collection whose kept runs are on screen; nothing is saved before they are restored
+  // (state, not a ref, so the first save runs on the render that holds the restored runs).
+  const [restoredFor, setRestoredFor] = useState("");
+
+  // A reload, or the sign-in screen that an expired token brings up, carries on the same
+  // conversation: its ID and its finished runs come back from this tab's sessionStorage.
+  useEffect(() => {
+    if (collectionId) {
+      setConversationId(loadConversation(collectionId));
+      setRuns(loadRuns(collectionId));
+      setRestoredFor(collectionId);
+    }
+  }, [collectionId]);
+
+  // Keep the finished runs (the ones still working are skipped) for the next reload.
+  useEffect(() => {
+    if (collectionId && restoredFor === collectionId) {
+      saveRuns(collectionId, runs);
+    }
+  }, [collectionId, restoredFor, runs]);
+
   useEffect(() => {
     if (!collectionId) {
       return;
     }
     const workspaceId = resolveWorkspaceId(process.env.NEXT_PUBLIC_WORKSPACE_ID);
-    // The name is a label only: when it cannot load, the page works without it.
-    fetchCollectionTitle(base, workspaceId, collectionId)
-      .then(setCollectionTitle)
+    // The name is a label only. When the flag cannot load the page still works: the gateway
+    // refuses a collection that is not a research collection.
+    collectionInfo(base, workspaceId, collectionId)
+      .then((info) => {
+        setCollectionTitle(info.title);
+        setResearch(info.research);
+      })
       .catch(() => setCollectionTitle(""));
   }, [base, collectionId]);
 
   /** Replace the run with this ID by the result of `change`. */
-  function updateRun(id: number, change: (run: Run) => Run): void {
+  function updateRun(id: number, change: (run: ResearchRun) => ResearchRun): void {
     setRuns((previous) => previous.map((run) => (run.id === id ? change(run) : run)));
   }
 
-  /** Start an empty session list; earlier answers leave the screen. */
+  /** Turn the collection's research flag on or off; the gateway answers only when it is on. */
+  async function changeResearch(on: boolean): Promise<void> {
+    setError(null);
+    try {
+      const updated = await setCollectionResearch(base, collectionId, on);
+      setResearch(updated.research);
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "The setting could not be changed.");
+    }
+  }
+
+  /** Start an empty session list and a new conversation; earlier answers leave the screen. */
   function startNewQuestion(): void {
+    clearConversation(collectionId);
+    setConversationId(undefined);
     setRuns([]);
     setSelected(null);
     setError(null);
@@ -108,12 +148,17 @@ export default function ResearchPage() {
     try {
       await streamResearch(
         gatewayBase(),
-        { query, collection_id: collectionId },
+        { query, collection_id: collectionId, conversation_id: conversationId },
         {
           onStatus: (status) =>
             updateRun(id, (run) => ({ ...run, statuses: [...run.statuses, status] })),
-          onDone: (done) =>
-            updateRun(id, (run) => ({ ...run, done, elapsedMs: Date.now() - startedAt })),
+          onDone: (done) => {
+            if (done.conversation_id) {
+              setConversationId(done.conversation_id);
+              saveConversation(collectionId, done.conversation_id);
+            }
+            updateRun(id, (run) => ({ ...run, done, elapsedMs: Date.now() - startedAt }));
+          },
         },
       );
     } catch (caught) {
@@ -155,6 +200,15 @@ export default function ResearchPage() {
           >
             New question
           </button>
+          <label className="check-row">
+            <input
+              type="checkbox"
+              checked={research === true}
+              disabled={research === null || busy}
+              onChange={(event) => void changeResearch(event.target.checked)}
+            />
+            Research collection
+          </label>
           <h2 className="sidebar-heading">This session</h2>
           <ul className="conversation-list">
             {runs.length === 0 ? <li className="empty">No questions yet.</li> : null}
@@ -166,7 +220,13 @@ export default function ResearchPage() {
               </li>
             ))}
           </ul>
-          <p className="session-note">Research answers are not saved.</p>
+          <p className="session-note">Answers stay in this browser tab until you sign out.</p>
+          <DocumentsPanel
+            base={base}
+            collectionId={collectionId}
+            canAdd={false}
+            note="Query Mesh adds arXiv papers to this collection, which Custom RAG shares. Deleting a paper removes it from both."
+          />
         </nav>
 
         <main className="chat-main">
@@ -218,6 +278,13 @@ export default function ResearchPage() {
 
           <div className="composer">
             {error ? <p role="alert">{error}</p> : null}
+            {research === false ? (
+              <p className="limit-note" role="note">
+                Query Mesh is off for this collection, because it adds arXiv papers to the
+                collection it answers over. Tick "Research collection" in the sidebar to turn it
+                on, or open a research collection.
+              </p>
+            ) : null}
             <form onSubmit={handleSend} className="chat-form">
               <textarea
                 aria-label="Research question"
@@ -228,7 +295,11 @@ export default function ResearchPage() {
                 onKeyDown={submitOnEnter}
                 placeholder="Ask a research question about these papers"
               />
-              <button type="submit" className="button-primary" disabled={busy || !draft.trim()}>
+              <button
+                type="submit"
+                className="button-primary"
+                disabled={busy || !draft.trim() || research === false}
+              >
                 {busy ? "Researching…" : "Ask"}
               </button>
             </form>

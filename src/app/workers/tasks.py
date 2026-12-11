@@ -1,8 +1,10 @@
 """Ingestion Celery tasks: heartbeat and the per-document indexing job."""
 
+import asyncio
 from collections.abc import Iterator
 from contextlib import contextmanager
 
+from app.api import collection_delete
 from app.config.settings import Settings, get_settings
 from app.db.database import Db, connect_db
 from app.observability.logs import get_logger
@@ -19,6 +21,7 @@ from app.workers.celery_app import celery_app
 logger = get_logger(__name__)
 INDEX_TASK_NAME = "ingestion.index_document"
 GRAPH_TASK_NAME = "ingestion.build_graph"
+EXPIRE_TASK_NAME = "ingestion.expire_collections"
 
 
 @celery_app.task(name="ingestion.heartbeat")
@@ -26,6 +29,12 @@ def heartbeat(message: str = "ok") -> dict[str, str]:
     """Log a heartbeat so the JSON logs and Flower show the worker is running."""
     logger.info("ingestion_heartbeat", message=message)
     return {"status": "ok", "message": message}
+
+
+@celery_app.task(name=EXPIRE_TASK_NAME)
+def expire_collections() -> int:
+    """Delete collections older than the retention (daily, from the worker's beat)."""
+    return asyncio.run(collection_delete.purge_expired(get_settings()))
 
 
 @celery_app.task(name="ingestion.index_document")

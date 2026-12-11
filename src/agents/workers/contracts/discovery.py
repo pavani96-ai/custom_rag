@@ -20,10 +20,10 @@ class FindTask(Task):
 
 
 class FindReport(Report):
-    """How many arXiv hits there were and the titles that were queued."""
+    """How many arXiv hits there were and the papers that were queued (title, ID, link)."""
 
     found: int = 0
-    queued_titles: list[str] = []
+    queued_papers: list[str] = []
 
 
 FIND_PAPERS = SkillSpec(

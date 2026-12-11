@@ -1,7 +1,7 @@
 """Tests for discovery in the research loop: the arXiv search, the discover step, its routing."""
 
-from datetime import datetime
-from uuid import UUID
+from datetime import UTC, datetime
+from uuid import UUID, uuid4
 
 import httpx
 import pytest
@@ -18,10 +18,19 @@ from agents.papers.arxiv.client import arxiv_search_query
 from agents.papers.arxiv.models import ArxivPaper
 from agents.papers.discovery import Discovery
 from agents.retrieval.factory import build_rag_client
+from agents.retrieval.models import DocumentOut
 from agents.supervisor.research import build_research_graph, route_after_grade, stream_research
 from agents.supervisor.schemas import ResearchDone, ResearchStatus
-from agents.workers.contracts import FIND_PAPERS, Budget, FindReport, FindTask
-from agents.workers.runtime import LocalMesh
+from agents.workers.contracts import (
+    FIND_PAPERS,
+    LIST_PAPERS,
+    Budget,
+    FindReport,
+    FindTask,
+    ListReport,
+    ListTask,
+)
+from agents.workers.runtime import BoundSkill, LocalMesh
 from agents.workers.services.discovery import DiscoveryWorker
 from agents.workers.services.ingestion import IngestionWorker
 from app.config.settings import Settings
@@ -95,16 +104,36 @@ async def test_search_asks_for_the_best_matches_and_returns_the_papers() -> None
 
 
 BUDGET = Budget(tool_calls_left=20, cost_left_usd=0.5)
+LABEL = "A Paper (arXiv:2411.00002v1, https://arxiv.org/abs/2411.00002v1)"
+
+
+def listing(document_ids: list[UUID]) -> list[BoundSkill]:
+    """A retrieval worker that lists these documents for the collection."""
+
+    async def list_papers(task: ListTask) -> ListReport:
+        """Return one ready document per ID."""
+        documents = [
+            DocumentOut(
+                document_id=document_id, filename=f"{document_id}.pdf", status="ready",
+                updated_at=datetime(2026, 12, 11, tzinfo=UTC),
+            )
+            for document_id in document_ids
+        ]
+        return ListReport(documents=documents)
+
+    return [BoundSkill(LIST_PAPERS, list_papers)]
 
 
 async def find_papers(
-    settings: Settings, arxiv: SearchArxiv, registry: FakeRegistry, keywords: str = "crag"
+    settings: Settings, arxiv: SearchArxiv, registry: FakeRegistry, keywords: str = "crag",
+    document_ids: list[UUID] | None = None,
 ) -> FindReport:
     """Run the discovery worker, and the ingestion worker it delegates to, in one process."""
     mesh, discovery = LocalMesh(), Discovery(arxiv, open_in(registry))
     llm = ScriptedLlm(ArxivQuery(query=keywords))
     mesh.register(DiscoveryWorker(discovery, llm, settings, mesh).skills())
     mesh.register(IngestionWorker(discovery, settings).skills())
+    mesh.register(listing(document_ids or []))
     task = FindTask(
         budget=BUDGET, collection_id=COLLECTION, question="What is CRAG?", missing="CRAG"
     )
@@ -121,9 +150,20 @@ async def test_discover_skips_held_papers_and_queues_only_the_cap(
     report = await find_papers(settings, arxiv, registry)
 
     assert [p.arxiv_id for p in registry.queued] == ["2411.00002"]
-    assert report.found == 3 and report.queued_titles == ["A Paper"] and registry.recorded == []
+    assert report.found == 3 and report.queued_papers == [LABEL] and registry.recorded == []
     assert arxiv.searches == [("crag", ["cs.CL"], settings.agent_discovery_candidates)]
-    assert report.tool_calls_used == 1 and report.cost_usd == 0.01
+    assert report.tool_calls_used == 3 and report.cost_usd == 0.01
+
+
+async def test_discover_reconciles_the_registry_with_the_documents_the_rag_lists(
+    agent_settings: Settings,
+) -> None:
+    """Before it decides what is held, discovery gives the registry the RAG's real document IDs."""
+    ids = [uuid4(), uuid4()]
+    registry = FakeRegistry(set())
+    hits = SearchArxiv([paper("2411.00002")])
+    await find_papers(agent_settings, hits, registry, document_ids=ids)
+    assert registry.reconciled == [ids]
 
 
 async def test_discover_queues_nothing_past_the_daily_limit(agent_settings: Settings) -> None:
@@ -136,14 +176,30 @@ async def test_discover_queues_nothing_past_the_daily_limit(agent_settings: Sett
 
     full = FakeRegistry(set(), queued_today=3)
     report = await find_papers(settings, SearchArxiv(hits), full)
-    assert report.queued_titles == [] and full.queued == []
+    assert report.queued_papers == [] and full.queued == []
+
+
+async def test_discover_queues_nothing_past_the_collections_paper_cap(
+    agent_settings: Settings,
+) -> None:
+    """A collection holding AGENT_MAX_PAPERS_PER_COLLECTION papers gets no more queued."""
+    settings = agent_settings.model_copy(update={"agent_max_papers_per_collection": 3})
+    hits = [paper("2411.00004"), paper("2411.00005"), paper("2411.00006")]
+    held = {("2411.00001", 1), ("2411.00002", 1)}
+    registry = FakeRegistry(held)
+    await find_papers(settings, SearchArxiv(hits), registry)
+    assert [p.arxiv_id for p in registry.queued] == ["2411.00004"]
+
+    full = FakeRegistry(held | {("2411.00003", 1)})
+    report = await find_papers(settings, SearchArxiv(hits), full)
+    assert report.queued_papers == [] and full.queued == []
 
 
 async def test_a_failed_arxiv_search_queues_no_papers(agent_settings: Settings) -> None:
     """The search error is logged, not raised, and nothing is queued."""
     registry = FakeRegistry(set())
     report = await find_papers(agent_settings, SearchArxiv([], fails=True), registry)
-    assert report.queued_titles == [] and report.found == 0 and registry.queued == []
+    assert report.queued_papers == [] and report.found == 0 and registry.queued == []
 
 
 async def test_a_worker_with_no_budget_left_refuses_the_task(agent_settings: Settings) -> None:
@@ -200,8 +256,8 @@ async def steps_of(
 async def test_a_grade_that_asks_for_papers_queues_them_and_answers_without_waiting(
     agent_settings: Settings,
 ) -> None:
-    """Not enough and the paper is not held: it is queued, and the run answers at once, naming
-    the paper that is on its way instead of searching again."""
+    """Not enough and the paper is not held: it is queued, and the run answers at once with a
+    notice naming the paper on its way (no written answer, no writer call)."""
     arxiv, registry = SearchArxiv([paper("2411.00002")]), FakeRegistry(set())
     grader = ScriptedLlm(missing_grade(), ArxivQuery(query="CRAG corrective retrieval"))
     writer = ScriptedLlm(DraftAnswer(answerable=True, text="Partly [1]."))
@@ -213,8 +269,11 @@ async def test_a_grade_that_asks_for_papers_queues_them_and_answers_without_wait
     assert texts[3] == "Queued 1 new paper from arXiv for ingestion"
     assert arxiv.searches[0][0] == "CRAG corrective retrieval"
     assert [p.arxiv_id for p in registry.queued] == ["2411.00002"]
-    assert done.answer.pending_papers == ["A Paper"]
+    assert done.answer.pending_papers == [LABEL]
     assert done.answer.limited_by == "papers"
+    assert writer.prompts == [] and done.answer.citations == []
+    assert "not in the passages" in done.answer.text
+    assert f"- {LABEL}" in done.answer.text.splitlines()
 
 
 async def test_discovery_runs_once_per_question(agent_settings: Settings) -> None:

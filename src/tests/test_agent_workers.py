@@ -44,6 +44,7 @@ from app.config.settings import Settings
 pytestmark = pytest.mark.anyio
 COLLECTION = UUID(COLLECTION_ID)
 BUDGET = contracts.Budget(tool_calls_left=20, cost_left_usd=0.5)
+LABEL = "A Paper (arXiv:2411.00002v1, https://arxiv.org/abs/2411.00002v1)"
 
 
 class HostRouter(httpx.AsyncBaseTransport):
@@ -244,7 +245,7 @@ async def test_the_grader_delegates_to_discovery_over_a2a(agent_settings: Settin
             can_discover=True,
         )
         report = await RemoteMesh(agent_settings, transport=router).call(contracts.GRADE, task)
-    assert report.delegated and report.pending_papers == ["A Paper"]
+    assert report.delegated and report.pending_papers == [LABEL]
     assert report.tool_calls_used == 2 and report.cost_usd == pytest.approx(0.02)
     assert [p.arxiv_id for p in registry.queued] == ["2411.00002"]
 
@@ -286,11 +287,12 @@ async def test_a_bad_a2a_task_is_refused(agent_settings: Settings) -> None:
             await peers.call(bad, task)
 
 
-async def test_one_research_question_visits_five_agents_as_one_trace(
+async def test_a_question_that_needs_papers_visits_four_agents_as_one_trace(
     agent_settings: Settings, spans: InMemorySpanExporter
 ) -> None:
     """Milestone 4's check: a research question runs through retrieval, the grader, discovery,
-    ingestion, and the synthesizer, with two A2A hops, all under the question's one trace."""
+    and ingestion, with two A2A hops, all under the question's one trace. The synthesizer is not
+    called: with papers queued the answer is the notice, not a written answer."""
     settings = agent_settings.model_copy(update={"agent_workers": "remote"})
     registry = FakeRegistry(set())
     discovery = Discovery(SearchArxiv([paper("2411.00002")]), open_in(registry))
@@ -306,16 +308,19 @@ async def test_one_research_question_visits_five_agents_as_one_trace(
                 done = event
     assert isinstance(done, ResearchDone)
     assert steps == ["start", "retrieve", "grade", "discover"]
-    assert done.answer.pending_papers == ["A Paper"] and done.answer.limited_by == "papers"
+    assert done.answer.pending_papers == [LABEL] and done.answer.limited_by == "papers"
     assert [p.arxiv_id for p in registry.queued] == ["2411.00002"]
 
     finished = spans.get_finished_spans()
     trace_ids = {format(s.context.trace_id, "032x") for s in finished if s.name != "question"}
     assert trace_ids == {done.trace_id}
     served = {s.attributes["worker.name"] for s in finished if s.name.startswith("worker.")}
-    assert served == set(WORKER_NAMES)
+    assert served == set(WORKER_NAMES) - {"synthesizer"} and writer.prompts == []
     hops = {s.name: s for s in finished if s.name.startswith("a2a.send.")}
-    assert set(hops) == {"a2a.send.discovery.find_papers", "a2a.send.ingestion.queue_papers"}
+    assert set(hops) == {
+        "a2a.send.discovery.find_papers", "a2a.send.ingestion.queue_papers",
+        "a2a.send.retrieval.list_papers",
+    }
     for name, hop in hops.items():
         worker_span = next(
             s for s in finished
@@ -368,6 +373,18 @@ async def test_a_simple_lookup_goes_straight_to_the_rags_own_answer(
     assert steps == ["start", "classify"]
     assert [r.url.path.rsplit("/", 1)[1] for r in seen] == ["ask"]
     assert done.answer.text == "CRAG is X [1]." and done.answer.citations[0].marker == 1
+
+
+async def test_an_off_topic_question_is_refused_before_any_search(
+    agent_settings: Settings,
+) -> None:
+    """A question classified "off_topic" ends after the classify call: no search, no grading,
+    no writer call, and the fixed refusal."""
+    seen: list[httpx.Request] = []
+    steps, done = await lookup_run(agent_settings, "off_topic", seen)
+    assert steps == ["start", "classify"] and seen == []
+    assert done.answer.limited_by == "not_research" and done.answer.citations == []
+    assert "not about the research papers" in done.answer.text
 
 
 async def test_a_research_question_still_runs_the_loop_when_the_route_is_on(

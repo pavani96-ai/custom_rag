@@ -203,6 +203,7 @@ class FakeRegistry:
         self.claimable: list[tuple[UUID, ArxivPaper]] = []
         self.claims: list[tuple[int, float]] = []
         self.recorded: list[IngestOutcome] = []
+        self.reconciled: list[list[UUID]] = []
 
     async def connect(self, settings: Settings) -> "FakeRegistry":
         """Stand in for PaperRegistry.connect."""
@@ -215,7 +216,7 @@ class FakeRegistry:
     async def __aexit__(self, *exc: object) -> None:
         """Close nothing."""
 
-    async def held(self) -> set[tuple[str, int]]:
+    async def held(self, collection_id: object) -> set[tuple[str, int]]:
         """Return the pairs already ingested or queued."""
         return self.known | {(paper.arxiv_id, paper.version) for paper in self.queued}
 
@@ -230,6 +231,15 @@ class FakeRegistry:
         ]
         wanted = [r for r in rows if r.arxiv_id == arxiv_id and version in (None, r.version)]
         return sorted(wanted, key=lambda r: -r.version)
+
+    async def reconcile(self, collection_id: object, document_ids: list[UUID]) -> int:
+        """Record the document IDs the RAG listed."""
+        self.reconciled.append(document_ids)
+        return 0
+
+    async def held_count(self, collection_id: object) -> int:
+        """Return how many papers the collection holds."""
+        return len(await self.held(collection_id))
 
     async def queued_today(self) -> int:
         """Return the papers questions queued today."""

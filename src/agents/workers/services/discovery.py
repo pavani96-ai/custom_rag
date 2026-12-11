@@ -9,11 +9,11 @@ prompt, so a hostile abstract cannot steer the loop.
 
 from opentelemetry import trace
 
-from agents.exceptions import ArxivError
+from agents.exceptions import ArxivError, RagError, WorkerError
 from agents.llm.client import AgentLlm
 from agents.llm.grading import write_arxiv_query
-from agents.llm.prompts import CATEGORY_OUT_OF_SCOPE
-from agents.papers.arxiv.models import split_ref
+from agents.llm.prompts import CATEGORY_OUT_OF_SCOPE, PAPER_LABEL
+from agents.papers.arxiv.models import ArxivPaper, split_ref
 from agents.papers.discovery import Discovery
 from agents.papers.registry import not_ingested
 from agents.workers import contracts
@@ -23,6 +23,11 @@ from app.observability.logs import get_logger
 
 logger = get_logger(__name__)
 tracer = trace.get_tracer(__name__)
+
+
+def paper_label(paper: ArxivPaper) -> str:
+    """Return what the user sees for a queued paper: title, arXiv ID with version, and its page."""
+    return PAPER_LABEL.format(title=paper.title, versioned_id=paper.versioned_id)
 
 
 class DiscoveryWorker:
@@ -68,7 +73,7 @@ class DiscoveryWorker:
         return contracts.GetPaperReport(paper=paper)
 
     async def find(self, task: contracts.FindTask) -> contracts.FindReport:
-        """Search arXiv for what is missing and have the new papers queued; return their titles."""
+        """Search arXiv for what is missing and have the new papers queued; return what to show."""
         keywords, cost = await write_arxiv_query(
             self._llm, task.question, task.missing, self._settings
         )
@@ -80,18 +85,46 @@ class DiscoveryWorker:
         except ArxivError as exc:
             logger.warning("discovery_search_failed", error=str(exc))
             return contracts.FindReport(cost_usd=cost)
+        checks = await self._reconcile(task)
         async with await self._discovery.open_registry() as registry:
-            new = not_ingested(found, await registry.held())
+            new = not_ingested(found, await registry.held(task.collection_id))
         new = new[: self._settings.agent_max_new_papers]
         trace.get_current_span().set_attribute("discovery.found", len(found))
         if not new:
             return contracts.FindReport(found=len(found), cost_usd=cost)
         queue = contracts.QueueTask(
-            budget=task.budget.after(1, cost), collection_id=task.collection_id, papers=new
+            budget=task.budget.after(1 + checks, cost), collection_id=task.collection_id, papers=new
         )
         queued = await self._peers.call(contracts.QUEUE_PAPERS, queue)
         logger.info("discovery_searched", found=len(found), queued=len(queued.queued))
         return contracts.FindReport(
-            found=len(found), queued_titles=[paper.title for paper in queued.queued],
-            cost_usd=cost + queued.cost_usd, tool_calls_used=1 + queued.tool_calls_used,
+            found=len(found), queued_papers=[paper_label(paper) for paper in queued.queued],
+            cost_usd=cost + queued.cost_usd,
+            tool_calls_used=1 + checks + queued.tool_calls_used,
         )
+
+    async def _reconcile(self, task: contracts.FindTask) -> int:
+        """Mark registry papers whose RAG document was deleted. Return the tool calls spent.
+
+        The registry is checked against the collection's real document list before it decides
+        what is held (owner, 2026-12-11). If the list cannot be read the registry is left as it
+        is: a paper deleted in the RAG then still counts as held until the next question.
+        """
+        budget = task.budget.after(1, 0.0)
+        try:
+            listed = await self._peers.call(
+                contracts.LIST_PAPERS,
+                contracts.ListTask(budget=budget, collection_id=task.collection_id),
+            )
+            ids = [document.document_id for document in listed.documents]
+            await self._peers.call(
+                contracts.RECONCILE_PAPERS,
+                contracts.ReconcileTask(
+                    budget=budget.after(1, 0.0), collection_id=task.collection_id,
+                    document_ids=ids,
+                ),
+            )
+        except (RagError, WorkerError) as exc:
+            logger.warning("reconcile_failed", error=type(exc).__name__)
+            return 0
+        return 2

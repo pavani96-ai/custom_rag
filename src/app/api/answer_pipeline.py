@@ -25,6 +25,7 @@ from app.rag.memory import memory
 from app.rag.prompts import prompts
 from app.rag.providers.embedder import Embedder
 from app.rag.providers.llm import GENERATION_ERRORS
+from app.rag.services import hybrid_pipeline
 from app.rag.services.hybrid_pipeline import _answer_llm, answer_deltas, retrieve_for_question
 from app.schema import models
 from app.utils import chat_stream
@@ -111,7 +112,7 @@ async def _record_memory_safely(
 async def turn_events(
     *, llm: LLM | None, settings: Settings, conversation_id: UUID, question: str,
     contents: str, sources: list[models.CitedPassage], instruction: str,
-    clock: StageClock | None = None,
+    clock: StageClock | None = None, empty_reply: str = prompts.INSUFFICIENT_EVIDENCE,
 ) -> AsyncIterator[str]:
     """Stream one answer as server-sent events, then save the turn only if its citations hold."""
     clock = clock or StageClock()
@@ -120,7 +121,9 @@ async def turn_events(
         yield chat_stream.sse_frame("status", {"text": writing_status(sources)})
     parts: list[str] = []
     try:
-        async for frame in _stream_deltas(llm, contents, sources, instruction, clock, parts):
+        async for frame in _stream_deltas(
+        llm, contents, sources, instruction, clock, parts, empty_reply
+    ):
             yield frame
     except GENERATION_ERRORS as caught:
         metrics.record_provider_error("gemini", caught)
@@ -155,12 +158,14 @@ def _counted_noun(count: int, noun: str) -> str:
 
 async def _stream_deltas(
     llm: LLM | None, contents: str, sources: list[models.CitedPassage], instruction: str,
-    clock: StageClock, parts: list[str],
+    clock: StageClock, parts: list[str], empty_reply: str,
 ) -> AsyncIterator[str]:
     """Stream text deltas as SSE frames; every raw delta is also added to `parts`."""
     marker_filter = chat_stream.CitationMarkerFilter()
     with timed_stage("generation"):
-        async for delta in answer_deltas(llm, contents, sources, instruction):
+        async for delta in answer_deltas(
+            llm, contents, sources, instruction, empty_reply
+        ):
             parts.append(delta)
             visible = marker_filter.feed(delta)
             if visible:
@@ -293,6 +298,9 @@ async def chat_events(
     )
     clock.mark("retrieval")
     question = _with_standalone(body.query, query)
+    empty_reply = prompts.INSUFFICIENT_EVIDENCE
+    if not sources:
+        empty_reply = await hybrid_pipeline.no_evidence_reply(db, collection_id, settings)
     return turn_events(
         llm=_answer_llm(settings) if sources else None,
         instruction=prompts.with_style(
@@ -303,7 +311,7 @@ async def chat_events(
         contents=chat_stream.build_contents(
             question, turn.history, sources, turn.summary
         ), sources=sources,
-        clock=clock,
+        clock=clock, empty_reply=empty_reply,
     )
 
 

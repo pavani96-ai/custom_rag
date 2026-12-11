@@ -12,8 +12,16 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, status
 from fastapi.responses import Response, StreamingResponse
 
-from app.api import answer_pipeline, auth, question_router, upload_pipeline
+from app.api import (
+    answer_pipeline,
+    auth,
+    collection_delete,
+    document_delete,
+    question_router,
+    upload_pipeline,
+)
 from app.config.settings import Settings, get_settings
+from app.db import collections as collection_db
 from app.db import conversations
 from app.db.collections import insert_collection, list_collections, list_documents
 from app.db.connection import get_db
@@ -69,6 +77,45 @@ async def list_workspace_collections(
     """List the workspace's collections, newest first. Any workspace member may read."""
     await auth.authorize_workspace_read(db, workspace_id, user_id)
     return await list_collections(db, workspace_id)
+
+
+def _found(collection: dict | None) -> dict:
+    """Return the collection row, or raise 404 when it vanished after the access check."""
+    if collection is None:
+        raise HTTPException(status_code=404, detail="Unknown collection.")
+    return collection
+
+
+@router.get("/collections/{collection_id}", response_model=models.CollectionOut)
+async def get_one_collection(
+    collection_id: UUID, db: AsyncDb = Depends(get_db),
+    user_id: UUID = Depends(auth.current_user_id),
+) -> dict:
+    """Return one collection, so QueryMesh can check its research flag."""
+    await auth.authorize_collection(db, collection_id, user_id)
+    return _found(await collection_db.get_collection(db, collection_id))
+
+
+@router.delete("/collections/{collection_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def remove_collection(
+    collection_id: UUID, db: AsyncDb = Depends(get_db),
+    storage: ObjectStorage = Depends(get_storage), settings: Settings = Depends(get_settings),
+    user_id: UUID = Depends(auth.current_user_id),
+) -> Response:
+    """Delete a collection with all its documents, text, tables, and conversations."""
+    await auth.authorize_collection(db, collection_id, user_id, write=True)
+    await collection_delete.delete_collection(db, storage, settings, collection_id)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.put("/collections/{collection_id}/research", response_model=models.CollectionOut)
+async def set_research(
+    collection_id: UUID, body: models.CollectionResearchIn, db: AsyncDb = Depends(get_db),
+    user_id: UUID = Depends(auth.current_user_id),
+) -> dict:
+    """Turn the collection's research flag on or off. Owners and editors only."""
+    await auth.authorize_collection(db, collection_id, user_id, write=True)
+    return _found(await collection_db.set_collection_research(db, collection_id, body.research))
 
 
 @router.post("/collections/{collection_id}/uploads", response_model=list[models.UploadResult])
@@ -139,6 +186,20 @@ async def reingest_document(
     """Index a stored document again from its original, replacing its chunks and tables."""
     await auth.authorize_collection(db, collection_id, user_id, write=True)
     return await upload_pipeline.retry_one(db, settings, collection_id, document_id, reingest=True)
+
+
+@router.delete(
+    "/collections/{collection_id}/documents/{document_id}", status_code=status.HTTP_204_NO_CONTENT
+)
+async def remove_document(
+    collection_id: UUID, document_id: UUID, db: AsyncDb = Depends(get_db),
+    storage: ObjectStorage = Depends(get_storage), settings: Settings = Depends(get_settings),
+    user_id: UUID = Depends(auth.current_user_id),
+) -> Response:
+    """Delete a document: its chunks, graph links, tables, stored original, and database row."""
+    await auth.authorize_collection(db, collection_id, user_id, write=True)
+    await document_delete.delete_document(db, storage, settings, collection_id, document_id)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @router.get("/collections/{collection_id}/documents", response_model=list[models.DocumentOut])

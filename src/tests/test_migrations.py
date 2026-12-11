@@ -17,6 +17,9 @@ def test_migrations_are_ordered_and_named() -> None:
         "0008_collection_roles.sql", "0009_drop_collection_role.sql", "0010_summary_trees.sql",
         "0011_drop_summary_trees.sql", "0012_document_summaries.sql", "0013_document_titles.sql",
         "0014_agents_registry.sql", "0015_agents_queue.sql", "0016_agents_checkpoints.sql",
+        "0017_agents_papers_per_collection.sql", "0018_collection_research.sql",
+        "0019_agents_papers_deleted.sql",
+        "0020_research_backfill.sql",
     ]
 
 
