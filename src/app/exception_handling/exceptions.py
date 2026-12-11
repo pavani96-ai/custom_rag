@@ -27,3 +27,7 @@ class DatasetLimitError(ValueError):
 
 class UnsafeQueryError(ValueError):
     """The model's SQL is not allowed. The message is sent back to the model for a retry."""
+
+
+class StaleIndexError(Exception):
+    """A stored chunk lacks fields the current layout needs: its document was indexed earlier."""

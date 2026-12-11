@@ -459,4 +459,8 @@ ROUTER_UNAVAILABLE = (
 )
 ROUTER_INVALID = "The question router gave an answer that could not be used. Please try again."
 SAVE_FAILED = "The answer could not be saved."
+STALE_INDEX = (
+    "This collection was indexed with an older layout and cannot be searched. "
+    "Re-ingest its documents (delete each one and upload it again), or start a new collection."
+)
 INVALID_CITED_ANSWER = "Gemini returned an invalid cited answer."

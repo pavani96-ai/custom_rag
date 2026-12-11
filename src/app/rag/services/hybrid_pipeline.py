@@ -19,7 +19,7 @@ from app.config.settings import Settings
 from app.db.collections import ready_document_ids, ready_documents
 from app.db.conversations import collection_prompt_settings
 from app.db.database import AsyncDb
-from app.exception_handling.exceptions import EmbeddingError, RerankError
+from app.exception_handling.exceptions import EmbeddingError, RerankError, StaleIndexError
 from app.guardrails.untrusted import drop_excluded, model_text
 from app.observability.logs import get_logger
 from app.observability.metrics import llm_stage, record_provider_error
@@ -106,7 +106,12 @@ async def _run_search(
         store, embedder, collection_id, document_ids, body.top_k, body.query, settings,
         multihop=body.multihop,
     )
-    return drop_excluded([retrieval.to_passage(match) for match in matches], settings)
+    try:
+        passages = [retrieval.to_passage(match) for match in matches]
+    except StaleIndexError as exc:
+        logger.warning("stale_index", collection_id=collection_id)
+        raise HTTPException(status_code=409, detail=prompts.STALE_INDEX) from exc
+    return drop_excluded(passages, settings)
 
 
 async def rerank_sources(

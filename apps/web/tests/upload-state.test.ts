@@ -9,6 +9,7 @@ import { resolveWorkspaceId } from "../lib/api";
 import {
   applyJobStatus,
   applyUploadResults,
+  canCreateWithoutFiles,
   isFinished,
   markIngestFailed,
   markQueued,
@@ -106,4 +107,10 @@ test("picking more files keeps the earlier picks and skips exact repeats", () =>
     ["a.pdf", "b.pdf"],
   );
   assert.equal(first.length, 1);
+});
+
+test("a collection may start with no files only when it is a research collection", () => {
+  assert.equal(canCreateWithoutFiles(0, false), false);
+  assert.equal(canCreateWithoutFiles(0, true), true);
+  assert.equal(canCreateWithoutFiles(2, false), true);
 });

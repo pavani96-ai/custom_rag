@@ -215,3 +215,22 @@ async def test_rerank_waits_out_a_rate_limit(monkeypatch: pytest.MonkeyPatch) ->
     ranked = await run_rerank_with(monkeypatch, failures=2)
     assert [n.node.node_id for n in ranked] == ["a", "b"]
     assert RateLimitedRerank.calls == 3
+
+
+@pytest.mark.asyncio
+async def test_search_over_an_old_layout_collection_says_to_reingest(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A chunk with no chunk ID gives a 409 that tells the user to re-ingest, not a 500."""
+    from fastapi import HTTPException
+
+    from app.rag.prompts import prompts
+
+    old = NodeWithScore(node=TextNode(text="old", metadata={"collection_id": "c"}), score=0.5)
+    monkeypatch.setattr(hybrid_pipeline.retrieval, "fused_search", AsyncMock(return_value=[old]))
+    monkeypatch.setattr(hybrid_pipeline, "get_async_chunk_store", Mock())
+    body = SearchIn(query="q")
+    with pytest.raises(HTTPException) as caught:
+        await hybrid_pipeline._run_search("c", ["d"], body, Mock(), get_settings())
+    assert caught.value.status_code == 409
+    assert caught.value.detail == prompts.STALE_INDEX

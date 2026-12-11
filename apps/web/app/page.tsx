@@ -19,6 +19,7 @@ import {
 import {
   applyJobStatus,
   applyUploadResults,
+  canCreateWithoutFiles,
   isFinished,
   markIngestFailed,
   markQueued,
@@ -131,8 +132,8 @@ export default function Home() {
       setError("Workspace is not configured. Set NEXT_PUBLIC_WORKSPACE_ID in .env and rebuild.");
       return;
     }
-    if (files.length === 0) {
-      setError("Choose at least one file.");
+    if (!canCreateWithoutFiles(files.length, form.research)) {
+      setError("Choose at least one file, or tick Research collection to start empty.");
       return;
     }
     setBusy(true);
@@ -141,6 +142,10 @@ export default function Home() {
       const collection = await createCollection(base, workspaceId, form);
       setChatCollectionId(collection.id);
       setMenuKey((key) => key + 1);
+      if (files.length === 0) {
+        window.location.href = `/research?collection=${collection.id}`;
+        return;
+      }
       const uploading = pendingRows(files.map((file) => file.name));
       setRows(uploading.map((row) => ({ ...row, state: "uploading", message: "Uploading." })));
       const results = await uploadFiles(base, collection.id, files);

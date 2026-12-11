@@ -11,7 +11,7 @@ from llama_index.core.schema import NodeWithScore, QueryBundle, TextNode
 from pydantic import ConfigDict
 
 from app.config.settings import Settings
-from app.exception_handling.exceptions import RerankError
+from app.exception_handling.exceptions import RerankError, StaleIndexError
 from app.observability.logs import get_logger
 from app.observability.metrics import record_provider_retry, record_rate_limited
 from app.observability.tracing import record_step, timed_stage
@@ -143,14 +143,21 @@ def weighted_fusion(
 
 
 def to_passage(match: NodeWithScore) -> Passage:
-    """Convert a retrieved node into the public passage model."""
+    """Convert a retrieved node into the public passage model.
+
+    Raises StaleIndexError for a chunk indexed under the older layout, which has no chunk ID,
+    filename, or page.
+    """
     meta = match.node.metadata
-    return Passage(
-        chunk_id=meta["chunk_id"], document_id=meta["source_document_id"],
-        filename=meta["filename"], page=meta["page"], text=match.node.get_content(),
-        score=match.get_score(), injection_risk=bool(meta.get("injection_risk", False)),
-        chunk_index=meta.get("chunk_index"), document_title=meta.get("document_title") or "",
-    )
+    try:
+        return Passage(
+            chunk_id=meta["chunk_id"], document_id=meta["source_document_id"],
+            filename=meta["filename"], page=meta["page"], text=match.node.get_content(),
+            score=match.get_score(), injection_risk=bool(meta.get("injection_risk", False)),
+            chunk_index=meta.get("chunk_index"), document_title=meta.get("document_title") or "",
+        )
+    except KeyError as error:
+        raise StaleIndexError(str(error)) from error
 
 
 async def rerank_passages(
