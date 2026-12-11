@@ -242,6 +242,21 @@ Stages (each ends with tests green):
 - [ ] **N4. Remove OpenSearch.** Dependencies, Compose, Terraform, settings, tests, docs, architecture diagram text.
 - [ ] **N5. Prove.** Reingest the eval collections, rerun the evals (`V4_PASSES=1`, `--no-judge`), compare recall and routes with the last run.
 
+## Queued: does the graph help multihop? (owner, 2026-12-11)
+
+The 2026-12-11 multihop A/B (28 rows, one run per arm, hand-graded) could not tell: with the passage check on, graph weight 0.5 scored 26/28 (evidence recall 0.946) and graph off 27/28 (0.887); with the graph on and the check off it scored 22/28. Not run: graph on against off with the check off. To decide: those two arms plus the two checked arms, 2–3 runs each, on the multihop rows (about $1 per arm per run, `--no-judge`, run by a subagent; the owner says when). Until then the graph stays at 0.5 and the check stays on. No row-by-row tuning.
+
+## Idea, not started: a small local model (owner, 2026-12-11)
+
+A learning project for after the custom RAG and QueryMesh are done. Replace one small-model task, now a Gemini call, with a model the owner fine-tunes, aligns, quantizes, and serves locally. Nothing here is built.
+
+- **Targets:** the router (one typed call), the corrective passage check (`rag/services/sufficiency.py`), the follow-up rewrite, the QueryMesh grader. Start with the router or the passage check: short structured outputs with a clear right answer.
+- **Data:** Gemini as the teacher; inputs and outputs from the `llm_usage` logs and Langfuse traces, labelled routes from the v4 eval, and generated extra questions (135 rows are too few). DPO pairs come from graded eval rows, or from cases where the check helped versus hurt; whether a narrow router needs DPO at all is open.
+- **Steps:** QLoRA fine-tune of a 0.5–1.5B model (Qwen2.5 or Llama-3.2 class), DPO, quantize (GGUF, AWQ, or GPTQ), serve (llama.cpp, vLLM, or Ollama) behind an OpenAI-style endpoint. `build_gemini` gains a second provider option.
+- **Proof:** the v4 eval compares the Gemini small model with the local model on accuracy, latency, and cost per question.
+- **Hardware (checked 2026-12-11):** RTX 4050 laptop GPU with 6 GB VRAM, about 15 GB RAM with WSL capped at 12 GB (`.wslconfig`), 170 GB free disk. Fits QLoRA up to about 1.5B and 4-bit inference of 3B to 7B. Stop the Compose stack while training. Use a separate Python environment and a `finetune/` folder outside `src/`; rent a cloud GPU for anything bigger.
+- **Decision needed first:** "every stage model is Gemini" is a recorded project decision; changing it goes into CHANGELOG and the docs.
+
 ## Built outside the milestones
 
 These were added at the owner's request and are documented in [architecture.md](architecture.md).

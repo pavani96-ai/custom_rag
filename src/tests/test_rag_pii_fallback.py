@@ -125,3 +125,49 @@ def test_the_models_back_each_other_up_and_the_switch_and_judge_opt_out(monkeypa
     assert not isinstance(build_llm(settings, fallback=False), FallbackLLM)
     off = settings.model_copy(update={"model_fallback": False})
     assert not isinstance(build_llm(off), FallbackLLM)
+
+
+def test_a_model_is_built_once_and_reused(monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    """Building a client costs a Vertex call, so the same arguments reuse one model."""
+    built: list[str] = []
+
+    def fake_build(settings, model, config, timeout_ms=None):  # type: ignore[no-untyped-def]
+        """Count the builds instead of calling Gemini."""
+        built.append(model)
+        return FakeModel()
+
+    monkeypatch.setattr(llm_module, "build_gemini", fake_build)
+    settings = Settings(gemini_model="big", gemini_summary_model="small")
+    first = build_llm(settings, fallback=False)
+    assert build_llm(settings, fallback=False) is first and built == ["big"]
+    assert build_llm(settings, "small", fallback=False) is not first
+    assert build_llm(settings.model_copy(), fallback=False) is not first
+
+
+def test_warm_up_builds_the_models_the_request_path_asks_for(monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    """After warm-up the answer, memory, table SQL and summary callers build nothing more."""
+    from uuid import uuid4
+
+    from app.rag.memory.memory import build_memory
+    from app.rag.services import hybrid_pipeline, summary_pipeline
+
+    built: list[str] = []
+
+    def fake_build(settings, model, config, timeout_ms=None):  # type: ignore[no-untyped-def]
+        """Count the builds instead of calling Gemini."""
+        built.append(model)
+        return FakeModel()
+
+    monkeypatch.setattr(llm_module, "build_gemini", fake_build)
+    settings = Settings(gemini_model="big", gemini_summary_model="small")
+    llm_module.warm_models(settings)
+    count = len(built)
+    assert count > 0
+    hybrid_pipeline._answer_llm(settings)
+    summary_pipeline.summary_llm(settings)
+    build_memory(settings, uuid4())
+    llm_module.build_plan_llm(
+        settings, settings.table_sql_thinking_level, settings.table_sql_model,
+        settings.table_sql_model_timeout_ms,
+    )
+    assert len(built) == count

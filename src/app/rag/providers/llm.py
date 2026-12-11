@@ -35,6 +35,10 @@ GENERATION_ERRORS = (
 )
 
 
+# Built models by (settings id, model, thinking level, timeout, fallback); see `build_llm`.
+_MODELS: dict[tuple[Any, ...], tuple[Settings, LLM]] = {}
+
+
 def build_llm(
     settings: Settings, model: str | None = None, thinking_level: ThinkingLevel = "low",
     timeout_ms: int | None = None, fallback: bool = True,
@@ -47,7 +51,26 @@ def build_llm(
     GENERATION_TIMEOUT_MS. With MODEL_FALLBACK (and `fallback=True`) the model asks the other
     model once when the provider is out: ingestion and the eval judge pass `fallback=False`
     (the worker retries its tasks, and judge grades must come from one model).
+
+    The model is built once per settings object and arguments, then reused: the SDK asks Vertex
+    for the model's metadata when a client is built, about 3 s each time (2026-12-11 measurement),
+    and that blocking call stalls the event loop. A client keeps one HTTP session per event loop,
+    so sharing it between requests is safe.
     """
+    key = (id(settings), model, thinking_level, timeout_ms, fallback)
+    cached = _MODELS.get(key)
+    if cached is None:
+        # The settings object is kept with the model so its id is never reused by another.
+        built = _new_llm(settings, model, thinking_level, timeout_ms, fallback)
+        cached = _MODELS[key] = (settings, built)
+    return cached[1]
+
+
+def _new_llm(
+    settings: Settings, model: str | None, thinking_level: ThinkingLevel, timeout_ms: int | None,
+    fallback: bool,
+) -> LLM:
+    """Build the Gemini model (and its fallback) that `build_llm` caches."""
     chosen = model or settings.gemini_model
     config = thinking_config(thinking_level)
     try:
@@ -202,6 +225,29 @@ def thinking_config(level: ThinkingLevel | None) -> types.GenerateContentConfig 
         return None
     return types.GenerateContentConfig(
         thinking_config=types.ThinkingConfig(thinking_level=level.upper())
+    )
+
+
+def warm_models(settings: Settings) -> None:
+    """Build the models a question uses most, so no question waits for a client to be built.
+
+    Each call mirrors an arguments set used on the request path (answer, summary and memory,
+    rewrite and passage check, table SQL, summary answer); a test checks that those callers then
+    find their model already built. Rarer stages still build theirs on first use.
+    """
+    small = settings.gemini_summary_model
+    build_llm(settings, thinking_level=settings.answer_thinking_level)
+    build_llm(settings, small)
+    build_llm(settings, settings.rewrite_model or small, settings.rewrite_thinking_level)
+    build_llm(settings, settings.sufficiency_model or small, settings.rewrite_thinking_level)
+    build_plan_llm(
+        settings, settings.table_sql_thinking_level, settings.table_sql_model,
+        settings.table_sql_model_timeout_ms,
+    )
+    build_llm(
+        settings, model=settings.summary_answer_model or settings.gemini_model,
+        thinking_level=settings.summary_thinking_level,
+        timeout_ms=settings.summary_answer_timeout_ms,
     )
 
 

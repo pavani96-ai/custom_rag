@@ -6,7 +6,7 @@ import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
 from opentelemetry.trace import Span
@@ -14,6 +14,7 @@ from opentelemetry.trace import Span
 from app.api.routes import router
 from app.config.settings import get_settings
 from app.observability import get_logger, metrics, start_log_context, tracing
+from app.rag.providers import llm
 from app.rag.storage.chunk_store import close_async_chunk_stores
 
 # Methods and headers the web UI (another origin) sends to the API.
@@ -34,6 +35,10 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     """Install metrics at start (Prometheus locally, push in cloud); send queued traces at stop."""
     metrics.setup_metrics("rag-api")
     metrics.register_api_gauges(settings)
+    try:
+        llm.warm_models(settings)
+    except (HTTPException, *llm.GENERATION_ERRORS) as caught:
+        logger.warning("model_warmup_failed", error_type=type(caught).__name__)
     yield
     await close_async_chunk_stores()
     tracing.shutdown_langfuse()
