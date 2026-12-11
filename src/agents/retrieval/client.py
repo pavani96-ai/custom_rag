@@ -70,7 +70,7 @@ class RagClient:
     ) -> list[models.Passage]:
         """Return reranked passages for the query (read-only, so timeouts are retried).
 
-        multihop asks the RAG to split the question into parts and search each one.
+        multihop asks the RAG to check the first search and search for any fact it lacks.
         """
         body = models.SearchRequest(query=query, top_k=top_k, multihop=multihop).model_dump()
         path = f"/collections/{collection_id}/search"

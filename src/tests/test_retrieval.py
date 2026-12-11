@@ -148,10 +148,10 @@ async def test_search_reranks_forty_candidates_to_top_k(monkeypatch: pytest.Monk
     assert [p.chunk_id for p in result] == [p.chunk_id for p in expected]
 
 
-async def test_a_multihop_search_takes_the_split_question_path(
+async def test_a_multihop_search_takes_the_checked_question_path(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """/search with multihop uses the router's split search and cuts it to top_k; without it the
+    """/search with multihop uses the router's checked search and cuts it to top_k; without it the
     plain search runs."""
     sources = [CitedPassage(source_id=n, passage=passage_at(n), rerank_score=0.0) for n in range(9)]
     asked: list[bool] = []

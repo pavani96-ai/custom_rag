@@ -1,7 +1,7 @@
 """Hybrid route: scoped search (vector + BM25 + graph), rerank, and a cited answer.
 
 Search runs over the collection's ready documents (or the router's named document); a multihop
-question is split into parts first.
+question's passages are checked after the first search and a missing fact is searched for.
 Functions here raise HTTPException for upstream failures (search or generation down).
 """
 
@@ -28,10 +28,11 @@ from app.observability.tracing import timed_stage
 from app.rag.prompts import prompts
 from app.rag.providers import profiles
 from app.rag.providers.embedder import Embedder
-from app.rag.providers.llm import GENERATION_ERRORS, ajson_chat, build_llm, make_messages
+from app.rag.providers.llm import GENERATION_ERRORS, build_llm, make_messages
 from app.rag.providers.reranker import VERTEX_RANK_PROVIDER
 from app.rag.retrieval import retrieval
 from app.rag.routing.catalog import files_line, no_evidence_text
+from app.rag.services import sufficiency
 from app.rag.storage.chunk_store import get_async_chunk_store
 from app.schema import models
 from app.utils.chat_stream import stream_answer, strip_citation_markers
@@ -80,7 +81,7 @@ async def search_reranked(
     """Return the top body.top_k passages: fused candidates, reranked against the question.
 
     A multihop request (the QueryMesh agents send one for a question that links several facts)
-    takes the router's path: the question split, each part searched and reranked, the rankings
+    takes the router's path: the passage check and a search for what is missing, the rankings
     taken in turn (retrieve_sources), cut to top_k.
     """
     if body.multihop:
@@ -161,7 +162,7 @@ async def rerank_sources(
 async def rerank_part_sources(
     searches: list[tuple[str, list[models.Passage]]], settings: Settings, multihop: bool = False,
 ) -> list[models.CitedPassage]:
-    """Rerank a split question's searches, each against its own question. 503 on failure."""
+    """Rerank a question's searches, each against its own question. 503 on failure."""
     passages = [passage for _, found in searches for passage in found]
     if not passages:
         return []
@@ -280,25 +281,30 @@ async def retrieve_for_question(
 
 async def retrieve_sources(
     db: AsyncDb, collection_id: UUID, body: models.SearchIn, embedder: Embedder, settings: Settings,
-    split: bool = True,
+    check: bool = True,
 ) -> list[models.CitedPassage]:
-    """Search and rerank for body.query; a split question also searches each of its parts.
+    """Search and rerank for body.query; a multihop question's passages are then checked.
 
-    split allows the question split (rag/retrieval/question_parts.py) for a multihop question;
-    a plan step passes False, since the planner already wrote it as one sub-question.
+    When the check (rag/services/sufficiency.py) names facts the passages lack, each is searched
+    and reranked on its own and the rankings are taken in turn with the question's. check allows
+    that for a multihop question; a plan step passes False, since the planner already wrote it
+    as one narrow sub-question.
     """
     candidates = body.model_copy(update={"top_k": settings.rerank_candidates})
-    splitting = split and wants_split(settings, body)
-    parts = await split_question(settings, body.query) if splitting else []
     passages = await search_passages(db, collection_id, candidates, embedder, settings)
-    if not parts:
-        return await rerank_sources(
-            passages, body.query, settings.answer_top_k, settings, body.multihop
-        )
+    sources = await rerank_sources(
+        passages, body.query, settings.answer_top_k, settings, body.multihop
+    )
+    if not (check and body.multihop):
+        return sources
+    missing = await sufficiency.missing_questions(settings, body.query, sources)
+    if not missing:
+        return sources
     found = await gather_all(*(
-        _part_passages(db, collection_id, candidates, part, embedder, settings) for part in parts
+        _part_passages(db, collection_id, candidates, part, embedder, settings)
+        for part in missing
     ))
-    searches = [(body.query, passages), *zip(parts, found, strict=True)]
+    searches = [(body.query, passages), *zip(missing, found, strict=True)]
     return await rerank_part_sources(searches, settings, body.multihop)
 
 
@@ -306,7 +312,7 @@ async def _part_passages(
     db: AsyncDb, collection_id: UUID, candidates: models.SearchIn, part: str, embedder: Embedder,
     settings: Settings,
 ) -> list[models.Passage]:
-    """Search one part of a split question, for QUESTION_PART_CANDIDATES candidates."""
+    """Search one missing fact as its own question, for QUESTION_PART_CANDIDATES candidates."""
     body = candidates.model_copy(update={"query": part, "top_k": settings.question_part_candidates})
     return await search_passages(db, collection_id, body, embedder, settings)
 
@@ -325,14 +331,14 @@ async def answer_deltas(
 
 async def answer_documents(
     db: AsyncDb, embedder: Embedder, collection_id: UUID, body: models.SearchIn,
-    include_contexts: bool, settings: Settings, split: bool = True,
+    include_contexts: bool, settings: Settings, check: bool = True,
 ) -> models.Answer:
     """Answer from the document passages: search, rerank, then a cited answer.
 
-    split allows the question split for a multihop question (retrieve_sources); plan steps
+    check allows the passage check for a multihop question (retrieve_sources); plan steps
     pass False.
     """
-    sources = await retrieve_sources(db, collection_id, body, embedder, settings, split)
+    sources = await retrieve_sources(db, collection_id, body, embedder, settings, check)
     if not sources:
         return models.Answer(
             answer=await no_evidence_reply(db, collection_id, settings), sources=[],
@@ -359,52 +365,3 @@ async def no_evidence_reply(db: AsyncDb, collection_id: UUID, settings: Settings
     """Return the no-evidence reply with the collection's file names (owner, 2026-12-11)."""
     documents = await ready_documents(db, collection_id)
     return no_evidence_text(documents, settings.no_evidence_documents)
-
-
-# Question split: a multihop question becomes short parts, each searched and reranked.
-
-def wants_split(settings: Settings, body: models.SearchIn) -> bool:
-    """True for a multihop question when the question split is on."""
-    return settings.question_split_enabled and body.multihop
-
-
-async def split_question(settings: Settings, question: str) -> list[str]:
-    """Return the question's parts as search questions, or none when the call fails.
-
-    Parts equal to the question are dropped, so an empty list means: search the question only.
-    """
-    try:
-        with timed_stage("question_split"):
-            reply = await _ask_model(settings, question)
-    except Exception as caught:  # any provider error: search the question as it is
-        logger.warning("question_split_failed", error_type=type(caught).__name__)
-        return []
-    parts = clean_parts(reply, question, settings.question_split_max_parts)
-    logger.info("question_split", parts=len(parts))
-    return parts
-
-
-def clean_parts(reply: str, question: str, max_parts: int) -> list[str]:
-    """Return the reply's distinct non-empty parts unlike the question, up to max_parts."""
-    try:
-        parsed = models.QuestionParts.model_validate_json(reply)
-    except ValidationError:
-        logger.warning("question_split_unusable")
-        return []
-    parts: list[str] = []
-    for part in parsed.parts:
-        text = " ".join(part.split())
-        if text and text.casefold() != question.casefold() and text not in parts:
-            parts.append(text)
-    return parts[:max_parts]
-
-
-async def _ask_model(settings: Settings, question: str) -> str:
-    """Send the split prompt to the small model and return its JSON reply."""
-    model = settings.question_split_model or settings.gemini_summary_model
-    llm = build_llm(settings, model, settings.rewrite_thinking_level)
-    prompt = prompts.QUESTION_SPLIT_PROMPT.format(
-        max_parts=settings.question_split_max_parts, question=json.dumps(question)
-    )
-    with llm_stage("question_split"):
-        return await ajson_chat(llm, prompt, models.QuestionParts)

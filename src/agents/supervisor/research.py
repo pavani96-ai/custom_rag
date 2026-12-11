@@ -13,7 +13,7 @@ missing-papers search to Discovery, and Discovery the queueing to Ingestion, ove
 delegation: no supervisor hop); the supervisor sees only the grade report, which names the
 titles queued. With AGENT_LOOKUP_ROUTE on (the default), a first step classifies the question:
 a simple lookup or a summary goes straight to the RAG's own answer, a multihop question runs
-the loop with a split search, the rest runs the loop, and a question that is not about the
+the loop with a checked search, the rest runs the loop, and a question that is not about the
 papers at all (off_topic, including a request for harm) is refused after that one call, with no
 search; a question that only asks which papers
 exist is answered from the document list.

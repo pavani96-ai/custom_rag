@@ -525,7 +525,7 @@ async def _document_step(
     question = fill_question(step.question, values)
     step_body = body.model_copy(update={"query": question})
     answer = await answer_documents(
-        db, embedder, collection_id, step_body, True, settings, split=False
+        db, embedder, collection_id, step_body, True, settings, check=False
     )
     contexts = tuple(answer.retrieved_contexts or ())
     if not answer.sources or prompts.INSUFFICIENT_EVIDENCE in answer.answer:

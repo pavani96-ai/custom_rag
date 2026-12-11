@@ -116,10 +116,10 @@ class SearchIn(BaseModel):
 
     query: str = Field(min_length=1, max_length=2000)
     top_k: int = Field(default=5, ge=1, le=40)
-    # Set by the router for a question that needs several linked facts: the question is split
-    # into parts, each searched and reranked, and the graph branch reads more chunks with its
-    # multihop weight. /search honors it too (the QueryMesh agents send it). Plain callers leave
-    # it off.
+    # Set by the router for a question that needs several linked facts: a small model checks the
+    # first search's passages and a missing fact is searched for on its own, and the graph branch
+    # reads more chunks with its multihop weight. /search honors it too (the QueryMesh agents
+    # send it). Plain callers leave it off.
     multihop: bool = False
     # Search only this ready document (the router sets it when the question names a document).
     document_id: UUID | None = None
@@ -332,10 +332,11 @@ class SummaryFocus(BaseModel):
     generic: bool
 
 
-class QuestionParts(BaseModel):
-    """The short search questions a multi-part question splits into, one per fact it asks for."""
+class Sufficiency(BaseModel):
+    """The check of a multihop question's passages: enough, or the facts still missing."""
 
-    parts: list[str]
+    sufficient: bool
+    missing: list[str]
 
 
 class QueryPlan(BaseModel):

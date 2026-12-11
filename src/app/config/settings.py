@@ -427,20 +427,25 @@ class Settings(BaseSettings):
     plan_synthesis_thinking_level: ThinkingLevel = Field(
         "low", validation_alias="PLAN_SYNTHESIS_THINKING_LEVEL"
     )
-    # Multi-part questions (router multihop "yes"): a small model splits the question
-    # into at most QUESTION_SPLIT_MAX_PARTS short search questions; each is searched for
-    # QUESTION_PART_CANDIDATES candidates and reranked on its own, and the rankings are taken in
-    # turn with the whole question's. 2026-12-08: seven novel misses ranked 44 to past 200 for the
+    # Multihop questions (router multihop "yes"): after the first search a small model checks
+    # that the passages show every fact the question needs; a missing fact becomes a short search
+    # question (at most SUFFICIENCY_MAX_MISSING), searched for QUESTION_PART_CANDIDATES
+    # candidates and reranked on its own, and the rankings are taken in turn (owner, 2026-12-11;
+    # replaces the question split). 2026-12-08: seven novel misses ranked 44 to past 200 for the
     # whole question (under any vector/keyword weights) and 1 to 7 for the part on its own.
-    # QUESTION_SPLIT_MODEL empty means GEMINI_SUMMARY_MODEL.
-    question_split_enabled: bool = Field(True, validation_alias="QUESTION_SPLIT_ENABLED")
-    question_split_max_parts: int = Field(
-        4, ge=1, le=6, validation_alias="QUESTION_SPLIT_MAX_PARTS"
+    # Off means a multihop question is searched once. SUFFICIENCY_MODEL empty means
+    # GEMINI_SUMMARY_MODEL; each passage is shown to the check up to SUFFICIENCY_PASSAGE_CHARS.
+    sufficiency_check: bool = Field(True, validation_alias="SUFFICIENCY_CHECK")
+    sufficiency_max_missing: int = Field(
+        3, ge=1, le=6, validation_alias="SUFFICIENCY_MAX_MISSING"
     )
+    sufficiency_passage_chars: int = Field(
+        700, ge=100, le=4000, validation_alias="SUFFICIENCY_PASSAGE_CHARS"
+    )
+    sufficiency_model: str = Field("", validation_alias="SUFFICIENCY_MODEL")
     question_part_candidates: int = Field(
         20, ge=1, le=100, validation_alias="QUESTION_PART_CANDIDATES"
     )
-    question_split_model: str = Field("", validation_alias="QUESTION_SPLIT_MODEL")
     # Model that rewrites a follow-up into a question that stands on its own, before routing.
     # Empty means GEMINI_SUMMARY_MODEL. Called only when the turn has earlier messages.
     rewrite_model: str = Field("", validation_alias="REWRITE_MODEL")
@@ -677,7 +682,7 @@ class Settings(BaseSettings):
     # listens (JSON; Compose overrides the hosts). The timeouts bound one MCP tool call and one
     # A2A hop; connecting gets its own short limit. AGENT_LOOKUP_ROUTE is the supervisor's
     # classification of a question (one small-model call): a lookup or a summary goes to the
-    # RAG's own answer, a multihop question runs the loop with a split search, the rest runs
+    # RAG's own answer, a multihop question runs the loop with a checked search, the rest runs
     # the loop (on since 2026-12-11, owner; set it false to skip the call).
     agent_workers: Literal["local", "remote"] = Field("local", validation_alias="AGENT_WORKERS")
     agent_worker_urls: dict[str, str] = Field(
